@@ -165,6 +165,19 @@ fn build_engine() -> Engine {
     engine.register_fn("to_float", |x: i64| x as f64);
     engine.register_fn("to_int", |x: f64| x as i64);
 
+    // XML/SVG helpers
+    engine.register_fn("xml_escape", |s: ImmutableString| -> String {
+        s.replace('&', "&amp;")
+         .replace('<', "&lt;")
+         .replace('>', "&gt;")
+         .replace('"', "&quot;")
+         .replace('\'', "&apos;")
+    });
+
+    engine.register_fn("fmt_f", |x: f64, decimals: i64| -> String {
+        format!("{:.prec$}", x, prec = decimals.max(0) as usize)
+    });
+
     // -----------------------------------------------------------------------
     // Color functions (palette crate) — return CSS/hex strings for SVG
     // -----------------------------------------------------------------------
@@ -452,6 +465,8 @@ pub fn metadata() -> String {
             { "name": "copysign","sig": "copysign(x: f64, y: f64) -> f64", "doc": "x with the sign of y." },
             { "name": "to_float","sig": "to_float(x: i64) -> f64", "doc": "Integer to float." },
             { "name": "to_int",  "sig": "to_int(x: f64) -> i64",  "doc": "Float to integer (truncates toward zero)." },
+            { "name": "xml_escape", "sig": "xml_escape(s: string) -> string", "doc": "Escape &, <, >, \", ' for XML/SVG text content. Use on raw text before embedding in SVG elements." },
+            { "name": "fmt_f", "sig": "fmt_f(x: f64, decimals: i64) -> string", "doc": "Format float to N decimal places. e.g. fmt_f(3.14159, 2) → \"3.14\"." },
             { "name": "hsl",    "sig": "hsl(h: f64, s: f64, l: f64) -> string", "doc": "HSL to hex. h=0-360, s=0-100, l=0-100. Returns \"#rrggbb\"." },
             { "name": "hsla",   "sig": "hsla(h: f64, s: f64, l: f64, a: f64) -> string", "doc": "HSL+alpha to hex. a=0.0-1.0. Returns \"#rrggbbaa\"." },
             { "name": "rgb",    "sig": "rgb(r: f64, g: f64, b: f64) -> string", "doc": "RGB to hex. 0-255 per channel. Returns \"#rrggbb\"." },
