@@ -381,7 +381,15 @@ SVG Pattern
   }
   svg(\`<svg xmlns="http://www.w3.org/2000/svg" width="\${WIDTH}" height="\${HEIGHT}" viewBox="0 0 \${WIDTH} \${HEIGHT}">\${body}</svg>\`);
 
-  XML comments (<!-- -->) are unsupported in SVG output.
+  SVG output MUST be well-formed XML — the server validates with xmlparse()
+  and rejects malformed content. No XML comments (<!-- -->).
+
+  xml_escape(s)          Escape &, <, >, ", ' for text content.
+                         ALWAYS use on user-facing text in <text> elements:
+                         \`<text>\${xml_escape("R&D")}</text>\` → R&amp;D
+  fmt_f(x, decimals)     Format float to N decimal places.
+                         Use for clean SVG coordinates instead of raw floats:
+                         fmt_f(3.14159, 2) → "3.14"
 
 Color Functions (palette crate)
   hsl(h, s, l)              → "#rrggbb"   h=0-360, s/l=0-100
