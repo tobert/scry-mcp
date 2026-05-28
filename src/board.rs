@@ -11,6 +11,7 @@ use tokio::sync::{RwLock, broadcast};
 pub struct Snapshot {
     pub svg: String,
     pub png: Vec<u8>,
+    pub alt: String,
     pub timestamp: DateTime<Utc>,
 }
 
@@ -20,6 +21,7 @@ pub struct Board {
     pub height: u32,
     pub svg: String,
     pub png: Vec<u8>,
+    pub alt: String,
     pub namespace: Py<PyDict>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

@@ -28,6 +28,10 @@ pub struct WhiteboardParams {
     pub width: Option<u32>,
     /// Board height in pixels (default 600)
     pub height: Option<u32>,
+    /// Optional alt text describing the visual. Embedded as <desc> in the SVG
+    /// and as an iTXt Description chunk in the PNG. Surfaced last in the tool
+    /// response for easy copy/paste. Max 2000 bytes.
+    pub alt: Option<String>,
 }
 
 #[derive(Clone)]
@@ -45,7 +49,7 @@ impl ScryServer {
 
     #[tool(
         name = "whiteboard",
-        description = "Execute Python code to generate SVG visuals on a named board. Call svg('<svg>...</svg>') in your code to set the board's SVG content, which gets rendered to PNG automatically. Variables persist between calls to the same board. Returns the rendered PNG image and a gallery URL."
+        description = "Execute Python code to generate SVG visuals on a named board. Call svg('<svg>...</svg>') in your code to set the board's SVG content, which gets rendered to PNG automatically. Variables persist between calls to the same board. Optional `alt` parameter provides accessible text — embedded as <desc> in the SVG and as iTXt metadata in the PNG, and surfaced last in tool output for easy copy/paste. Returns the rendered PNG image and a gallery URL."
     )]
     // NOTE: tool description above is static; actual response adapts based on --port/--output-dir
     async fn whiteboard(
@@ -56,6 +60,7 @@ impl ScryServer {
         let code = params.code;
         let w = params.width.unwrap_or(800);
         let h = params.height.unwrap_or(600);
+        let alt = params.alt.unwrap_or_default();
 
         // Validate inputs
         if let Err(msg) = validate_board_name(&name) {
@@ -76,6 +81,13 @@ impl ScryServer {
             return Ok(CallToolResult::error(vec![Content::text(format!(
                 "Code too large ({} bytes, max {MAX_CODE_LEN})",
                 code.len()
+            ))]));
+        }
+        const MAX_ALT_LEN: usize = 2000;
+        if alt.len() > MAX_ALT_LEN {
+            return Ok(CallToolResult::error(vec![Content::text(format!(
+                "Alt text too long ({} bytes, max {MAX_ALT_LEN})",
+                alt.len()
             ))]));
         }
 
@@ -105,6 +117,7 @@ impl ScryServer {
                         height: h,
                         svg: String::new(),
                         png: Vec::new(),
+                        alt: String::new(),
                         namespace: ns,
                         created_at: now,
                         updated_at: now,
@@ -144,8 +157,27 @@ impl ScryServer {
             }
         };
 
+        // Validate the SVG is well-formed XML before doing anything else with
+        // it. This catches model mistakes (unescaped &, `--` in comments,
+        // unclosed tags) with a clearer error than the renderer would give.
+        if let Err(e) = render::validate_xml(&svg_content) {
+            return Ok(CallToolResult::error(vec![Content::text(e.to_string())]));
+        }
+
+        // Inject <desc> into the SVG so the alt text travels with the asset.
+        let final_svg = if alt.is_empty() {
+            svg_content
+        } else {
+            match render::inject_svg_desc(&svg_content, &alt) {
+                Ok(s) => s,
+                Err(e) => {
+                    return Ok(CallToolResult::error(vec![Content::text(e.to_string())]));
+                }
+            }
+        };
+
         // Render SVG to PNG
-        let png_bytes = match render::svg_to_png(&svg_content) {
+        let png_bytes = match render::svg_to_png(&final_svg) {
             Ok(png) => png,
             Err(e) => {
                 // Render errors are also tool-level so the model can fix its SVG
@@ -153,6 +185,14 @@ impl ScryServer {
                     "SVG render failed: {e}"
                 ))]));
             }
+        };
+
+        // Inject PNG iTXt Description chunk so the alt text rides along in
+        // image metadata too (visible in `exiftool`, screen readers, etc.).
+        let png_bytes = if alt.is_empty() {
+            png_bytes
+        } else {
+            render::inject_png_itxt(&png_bytes, "Description", &alt)
         };
 
         let png_base64 = BASE64.encode(&png_bytes);
@@ -177,11 +217,13 @@ impl ScryServer {
                     board.history.push(Snapshot {
                         svg: board.svg.clone(),
                         png: board.png.clone(),
+                        alt: board.alt.clone(),
                         timestamp: board.updated_at,
                     });
                 }
-                board.svg = svg_content.clone();
+                board.svg = final_svg.clone();
                 board.png = png_bytes;
+                board.alt = alt.clone();
                 board.namespace = namespace;
                 board.width = w;
                 board.height = h;
@@ -211,21 +253,21 @@ impl ScryServer {
                 Ok(()) => png_path = Some(png_file),
                 Err(e) => tracing::warn!("Failed to write {}: {e}", png_file.display()),
             }
-            match std::fs::write(&svg_file, &svg_content) {
+            match std::fs::write(&svg_file, &final_svg) {
                 Ok(()) => svg_path = Some(svg_file),
                 Err(e) => tracing::warn!("Failed to write {}: {e}", svg_file.display()),
             }
         }
 
         // Build response
-        let svg_snippet = if svg_content.len() > 200 {
+        let svg_snippet = if final_svg.len() > 200 {
             let mut end = 200;
-            while end > 0 && !svg_content.is_char_boundary(end) {
+            while end > 0 && !final_svg.is_char_boundary(end) {
                 end -= 1;
             }
-            format!("{}...", &svg_content[..end])
+            format!("{}...", &final_svg[..end])
         } else {
-            svg_content
+            final_svg
         };
 
         let mut header = format!("Board: {name}\nSize: {w}x{h}");
@@ -244,6 +286,10 @@ impl ScryServer {
             text_parts.push(format!("--- stdout ---\n{}", result.stdout));
         }
         text_parts.push(format!("--- SVG (snippet) ---\n{svg_snippet}"));
+        // Alt last so it's easy to copy/paste from the tool output.
+        if !alt.is_empty() {
+            text_parts.push(format!("--- Alt ---\n{alt}"));
+        }
 
         Ok(CallToolResult::success(vec![
             Content::image(png_base64, "image/png"),
@@ -265,6 +311,7 @@ impl ScryServer {
             created: String,
             updated: String,
             history_len: usize,
+            alt: String,
             png: Vec<u8>,
         }
 
@@ -286,6 +333,7 @@ impl ScryServer {
                     created: b.created_at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
                     updated: b.updated_at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
                     history_len: b.history.len(),
+                    alt: b.alt.clone(),
                     png: b.png.clone(),
                 })
                 .collect()
@@ -299,6 +347,9 @@ impl ScryServer {
             );
             if let Some(ref url) = b.url {
                 info.push_str(&format!("\nURL: {url}"));
+            }
+            if !b.alt.is_empty() {
+                info.push_str(&format!("\nAlt: {}", b.alt));
             }
             content.push(Content::text(info));
             if !b.png.is_empty() {
