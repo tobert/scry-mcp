@@ -615,16 +615,42 @@ impl Archive {
         let nb = ensure_dir_at(&notebooks, &enc, &nb_path)?;
         let dir = ensure_dir_at(&nb, OUTPUTS_DIR, &out_path)?;
         let mut paths = Vec::with_capacity(files.len());
+        let saved = |paths: &Vec<PathBuf>| {
+            format!(
+                "{} of {} output file(s) were written to {} before this",
+                paths.len(),
+                files.len(),
+                out_path.display()
+            )
+        };
         for (name, bytes) in files {
             if name.is_empty() || name.contains('/') || name.starts_with('.') {
-                bail!("refusing to save an output named {name:?}");
+                bail!(
+                    "refusing to save an output named {name:?}; {}",
+                    saved(&paths)
+                );
             }
             let path = out_path.join(name);
-            write_atomic(&dir, name, bytes, &path)?;
+            // Archived bytes are never replaced. A cell number is reused
+            // only after a lost cell log entry (see README).
+            if path.symlink_metadata().is_ok() {
+                bail!(
+                    "refusing to replace archived output {} (was this cell number used \
+                     before?); {}",
+                    path.display(),
+                    saved(&paths)
+                );
+            }
+            write_atomic(&dir, name, bytes, &path).with_context(|| saved(&paths))?;
             paths.push(path);
         }
         fsync_dir(&dir, &out_path)?;
         Ok(paths)
+    }
+
+    /// Where version `version` of board `board` keeps its `ext` file.
+    pub fn version_path(&self, board: &str, version: u64, ext: &str) -> PathBuf {
+        self.board_dir_path(board).join(version_file(version, ext))
     }
 
     /// Where board `name`'s versions are (or will be).

@@ -1248,3 +1248,53 @@ async fn worker_startup_latency_per_builtin_loadout() {
     }
     assert!(matches!(set.status("svg", false), Some(Status::Available)));
 }
+
+#[tokio::test]
+async fn whiteboard_list_fits_thumbnails_to_the_inline_budget() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let rig = Rig::new(worker_config(), options()).await;
+    for i in 0..9 {
+        let r = rig.run(&format!("b{i}"), VALID_SVG_CODE).await;
+        assert!(!is_error(&r), "{r}");
+    }
+    let list = to_json(
+        &rig.client
+            .call_tool(rmcp::model::CallToolRequestParams::new("whiteboard_list"))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(images(&list).len(), 8, "{list}");
+    let text = result_text(&list);
+    assert!(
+        text.contains("Image: Not shown inline: a result shows at most 8 images"),
+        "{text}"
+    );
+    rig.done().await;
+}
+
+#[tokio::test]
+async fn image_numbers_count_the_board_image_and_mimebundle_extras_are_noted() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let (png, _) = test_images();
+    let rig = Rig::new(worker_config(), options()).await;
+    let code = format!(
+        "class B:\n    def _repr_mimebundle_(self, include=None, exclude=None):\n        \
+         return {{'image/png': \"{png}\", 'application/vnd.fancy+json': {{}}, 'text/plain': 'B'}}\n\
+         display(B())\n{VALID_SVG_CODE}"
+    );
+    let r = rig.run("num", &code).await;
+    assert!(!is_error(&r), "{r}");
+    let text = result_text(&r);
+    assert!(
+        text.contains("Shown: image 1 below"),
+        "the board is image 1: {text}"
+    );
+    assert!(text.contains("image/png 12x8, image 2 below"), "{text}");
+    assert_eq!(images(&r).len(), 2);
+    let notices = sc(&r)["notices"].to_string();
+    assert!(
+        notices.contains("skipped unsupported type(s) 'application/vnd.fancy+json'"),
+        "{notices}"
+    );
+    rig.done().await;
+}

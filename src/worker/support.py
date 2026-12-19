@@ -176,11 +176,21 @@ def _bundle(obj):
                 produced = mimebundle(include=None, exclude=None)
                 if isinstance(produced, tuple):
                     produced = produced[0]
+                bundle = {}
+                skipped = []
                 for mime, value in (produced or {}).items():
-                    if mime in KNOWN_MIMES:
-                        value = _normalize(mime, value)
-                        if value is not None:
-                            data[mime] = value
+                    if mime not in KNOWN_MIMES:
+                        skipped.append(mime)
+                        continue
+                    value = _normalize(mime, value)
+                    if value is not None:
+                        bundle[mime] = value
+                if skipped:
+                    _notice(
+                        f"{_describe(obj)}._repr_mimebundle_(): skipped unsupported "
+                        f"type(s) {', '.join(map(repr, skipped))}"
+                    )
+                data = bundle
             except Exception as e:
                 _notice(f"{_describe(obj)}._repr_mimebundle_() raised {type(e).__name__}: {e}; skipped")
         for method, mime in _REPRS:

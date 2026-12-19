@@ -164,9 +164,9 @@ pub fn output_sections(result: &RunOutput) -> Vec<String> {
 
 /// One section per displayed object, in order: its text, or a line for
 /// the image shown below; plus notes.
-pub fn display_sections(outputs: &[Output]) -> Vec<String> {
+pub fn display_sections(outputs: &[Output], images_before: usize) -> Vec<String> {
     let mut sections = Vec::new();
-    let mut image_no = 0;
+    let mut image_no = images_before;
     let last = outputs.iter().map(|o| o.index).max().unwrap_or(0);
     for index in 1..=last {
         let item: Vec<&Output> = outputs.iter().filter(|o| o.index == index).collect();
@@ -265,7 +265,7 @@ pub fn namespace_notice(
             "scry was restarted since its last cell, and Python state is never restored"
         }
         Some(super::Fresh::Closed) => "it was closed (notebook_close) since its last cell",
-        Some(super::Fresh::Requested) => "this call asked for a restart (restart: true)",
+        Some(super::Fresh::Requested) => "a restart was requested (restart: true)",
     };
     Some(format!(
         "NOTE: {noun} '{name}' has a new, empty Python namespace: {why}. This call ran in \
@@ -346,6 +346,8 @@ pub struct CellReport<'a> {
     pub notice: Option<String>,
     pub result: &'a RunOutput,
     pub outputs: &'a [Output],
+    /// Image blocks that come before the display images (the board's).
+    pub images_before: usize,
     /// Notes from the worker and the server.
     pub notices: Vec<String>,
 }
@@ -372,7 +374,7 @@ impl CellReport<'_> {
         parts.extend(self.notice.clone());
         parts.extend(lead);
         parts.extend(output_sections(self.result));
-        parts.extend(display_sections(self.outputs));
+        parts.extend(display_sections(self.outputs, self.images_before));
         parts.extend(self.notices_section());
         parts.extend(trailer);
         parts.join("\n\n")
@@ -413,7 +415,7 @@ impl CellReport<'_> {
         parts.extend(self.notice.clone());
         parts.extend(lead);
         parts.extend(output_sections(self.result));
-        parts.extend(display_sections(self.outputs));
+        parts.extend(display_sections(self.outputs, self.images_before));
         parts.extend(trailer);
         parts.extend(self.notices_section());
         parts.extend(error.map(str::to_string));

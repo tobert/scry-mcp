@@ -854,8 +854,8 @@ impl ScryServer {
         (
             outputs,
             Some(format!(
-                "ARCHIVE ERROR: the cell's display outputs were NOT saved to the archive: \
-                 {failure}. They are shown here only."
+                "ARCHIVE ERROR: saving the cell's display outputs failed: {failure}. The cell \
+                 log does not reference any of them; they are shown here only."
             )),
         )
     }
@@ -1124,7 +1124,11 @@ impl ScryServer {
                     board_failure = Some(msg);
                 }
                 Err(BoardFailure::Archive(msg)) => {
-                    entry.archive_error = Some(msg.clone());
+                    // Keep an outputs failure logged above, too.
+                    entry.archive_error = Some(match entry.archive_error.take() {
+                        Some(earlier) => format!("{earlier}\n{msg}"),
+                        None => msg.clone(),
+                    });
                     board_failure = Some(msg);
                 }
             }
@@ -1139,6 +1143,7 @@ impl ScryServer {
             notice,
             result: &result,
             outputs: &outputs,
+            images_before: usize::from(board_image.as_ref().is_some_and(|b| b.inline)),
             notices,
         };
         let failure = if !result.outcome.is_ok() {
@@ -1536,8 +1541,38 @@ impl ScryServer {
                 .collect()
         }; // read lock released
 
+        // Thumbnails are full board images: fit them to the same inline
+        // budget as a cell's result, saying what was left out.
+        let images: Vec<Option<Output>> = board_data
+            .iter()
+            .map(|b| {
+                (!b.png.is_empty()).then(|| {
+                    let size = display::image_dimensions(&b.png, "image/png")
+                        .unwrap_or((b.width, b.height));
+                    let path = self
+                        .archive()
+                        .map(|a| a.version_path(&b.name, b.version, "png"));
+                    Output::board_png(b.png.to_vec(), size, path)
+                })
+            })
+            .collect();
+        let images = tokio::task::spawn_blocking(move || {
+            let mut images = images;
+            let mut used = Usage::default();
+            for o in images.iter_mut().flatten() {
+                display::fit_image(o, Budget::default(), &mut used);
+            }
+            images
+        })
+        .await;
+        let images = match images {
+            Ok(i) => i,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => panic!("fitting thumbnails to the inline budget was cancelled: {e}"),
+        };
+
         let mut content = Vec::new();
-        for b in board_data {
+        for (b, image) in board_data.into_iter().zip(images) {
             let mut info = format!(
                 "Board: {}\nVersion: {}\nSize: {}x{}\nCreated: {}\nUpdated: {}\nHistory: {} \
                  earlier versions in memory",
@@ -1549,9 +1584,15 @@ impl ScryServer {
             if !b.alt.is_empty() {
                 info.push_str(&format!("\nAlt: {}", b.alt));
             }
+            if let Some(note) = image.as_ref().and_then(|i| i.note.as_ref()) {
+                info.push_str(&format!("\nImage: {note}"));
+            }
             content.push(ContentBlock::text(info));
-            if !b.png.is_empty() {
-                content.push(ContentBlock::image(BASE64.encode(&b.png), "image/png"));
+            if let Some(img) = image.filter(|i| i.inline) {
+                content.push(ContentBlock::image(
+                    BASE64.encode(img.inline_bytes()),
+                    "image/png",
+                ));
             }
         }
 
@@ -1656,6 +1697,9 @@ fn board_text(b: &BoardInfo) -> String {
     }
     if let (Some(png), Some(svg)) = (&b.png_path, &b.svg_path) {
         s.push_str(&format!("\nPNG: {png}\nSVG: {svg}"));
+    }
+    if b.inline {
+        s.push_str("\nShown: image 1 below");
     }
     if let Some(note) = &b.note {
         s.push_str(&format!("\nImage: {note}"));
@@ -1796,6 +1840,7 @@ mod tests {
             notice: namespace_notice("board", "b", result.restarted.as_ref(), None, 0, None),
             result: &result,
             outputs: &[],
+            images_before: 0,
             notices: vec![],
         };
         let r = report.failure("SVG render failed: boom".into());

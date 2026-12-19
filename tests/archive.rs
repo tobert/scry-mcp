@@ -1237,6 +1237,15 @@ fn display_outputs_are_saved_under_the_notebook() {
             "{bad}: {err:#}"
         );
     }
+    // Archived bytes are never replaced.
+    let err = archive
+        .save_outputs("n/b", &[("3-1.png".into(), b"other".as_slice())])
+        .expect_err("an existing output is not replaced");
+    assert!(
+        format!("{err:#}").contains("refusing to replace archived output"),
+        "{err:#}"
+    );
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), b"png");
     // A partial write left by a crash is cleaned up on the next start.
     std::fs::write(out.join(".tmp.3-9.png.123"), b"partial").unwrap();
     drop(archive);

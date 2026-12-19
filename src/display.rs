@@ -149,7 +149,7 @@ const TEXT_PREFERENCE: &[&str] = &[
     "text/plain",
 ];
 
-fn image_dimensions(bytes: &[u8], mime: &str) -> Result<(u32, u32), String> {
+pub fn image_dimensions(bytes: &[u8], mime: &str) -> Result<(u32, u32), String> {
     let format = match mime {
         "image/png" => image::ImageFormat::Png,
         _ => image::ImageFormat::Jpeg,
@@ -167,10 +167,13 @@ pub fn prepare(cell: u64, items: Vec<DisplayItem>) -> Vec<Output> {
     for (i, item) in items.into_iter().enumerate() {
         let index = i + 1;
         let first = outputs.len();
-        let has_raster = item
-            .data
-            .iter()
-            .any(|d| matches!(d.mime.as_str(), "image/png" | "image/jpeg"));
+        // An item with a usable raster shows that; its SVG is only archived.
+        let has_raster = item.data.iter().any(|d| {
+            matches!(d.mime.as_str(), "image/png" | "image/jpeg")
+                && d.bytes
+                    .as_deref()
+                    .is_some_and(|b| image_dimensions(b, &d.mime).is_ok())
+        });
         for d in item.data {
             let data = match (d.text, d.bytes) {
                 (Some(t), _) => t.into_bytes(),
@@ -238,6 +241,13 @@ pub fn prepare(cell: u64, items: Vec<DisplayItem>) -> Vec<Output> {
                         Ok(()) => {}
                     }
                 }
+                _ if std::str::from_utf8(&out.data).is_err() => {
+                    out.valid = false;
+                    out.add_note(format!(
+                        "Not valid UTF-8, so not shown as {} (the bytes are archived).",
+                        out.mime
+                    ));
+                }
                 _ => {}
             }
             outputs.push(out);
@@ -248,7 +258,7 @@ pub fn prepare(cell: u64, items: Vec<DisplayItem>) -> Vec<Output> {
             img.inline = true;
         } else {
             for mime in TEXT_PREFERENCE {
-                if let Some(t) = item_outputs.iter_mut().find(|o| o.mime == *mime) {
+                if let Some(t) = item_outputs.iter_mut().find(|o| o.mime == *mime && o.valid) {
                     t.inline = true;
                     break;
                 }
@@ -278,7 +288,9 @@ fn downscale(bytes: &[u8], mime: &str, limit: usize) -> Result<(Vec<u8>, u32, u3
     for _ in 0..8 {
         w = ((img.width() as f64 * scale) as u32).max(1);
         h = ((img.height() as f64 * scale) as u32).max(1);
+        // `resize` keeps the aspect ratio within w x h.
         let small = img.resize(w, h, image::imageops::FilterType::Triangle);
+        (w, h) = (small.width(), small.height());
         let mut out = Cursor::new(Vec::new());
         match format {
             image::ImageFormat::Png => small
@@ -348,6 +360,7 @@ pub struct Usage {
 
 /// Fit one inline image into what's left of `budget`, or leave it out.
 pub fn fit_image(o: &mut Output, budget: Budget, used: &mut Usage) {
+    let note_before = o.note.clone();
     if used.images >= budget.images {
         o.inline = false;
         o.add_note(format!(
@@ -388,6 +401,8 @@ pub fn fit_image(o: &mut Output, budget: Budget, used: &mut Usage) {
     if used.bytes + size > budget.total {
         o.inline = false;
         o.inline_data = None;
+        // Nothing is shown, so a note about downscaling it would mislead.
+        o.note = note_before;
         o.add_note(format!(
             "Not shown inline: the result already carries {} of images (limit {}); {}.",
             mib(used.bytes),
@@ -542,6 +557,64 @@ mod tests {
             out[2].note
         );
         assert!(out[3].inline);
+    }
+
+    #[test]
+    fn an_invalid_raster_does_not_stop_the_svg_rendering() {
+        let out = prepare(
+            1,
+            vec![item(
+                DisplayKind::Display,
+                vec![
+                    MimeData::text("image/svg+xml", SVG),
+                    MimeData::bytes("image/png", b"junk".to_vec()),
+                ],
+            )],
+        );
+        let shown: Vec<_> = out
+            .iter()
+            .filter(|o| o.inline)
+            .map(|o| o.file.as_str())
+            .collect();
+        assert_eq!(shown, ["1-1.svg.png"], "{out:#?}");
+    }
+
+    #[test]
+    fn text_that_is_not_utf8_is_noted_not_shown_empty() {
+        let out = prepare(
+            1,
+            vec![item(
+                DisplayKind::Display,
+                vec![
+                    MimeData::bytes("text/markdown", vec![0xff, 0xfe]),
+                    MimeData::text("text/plain", "fallback"),
+                ],
+            )],
+        );
+        assert!(!out[0].inline);
+        assert!(out[0].note.as_deref().unwrap().contains("Not valid UTF-8"));
+        assert!(out[1].inline, "the next text is shown instead");
+    }
+
+    #[test]
+    fn a_downscaled_image_left_out_for_the_total_has_no_downscale_note() {
+        let mut out = prepare(
+            1,
+            vec![item(
+                DisplayKind::Display,
+                vec![MimeData::bytes("image/png", png(600, 600, true))],
+            )],
+        );
+        let budget = Budget {
+            per_image: 200_000,
+            total: 1000,
+            ..Budget::default()
+        };
+        apply_budget(&mut out, budget, &mut Usage::default());
+        let note = out[0].note.as_deref().unwrap();
+        assert!(!out[0].inline);
+        assert!(!note.contains("Downscaled"), "{note}");
+        assert!(note.contains("Not shown inline"), "{note}");
     }
 
     #[test]

@@ -109,10 +109,39 @@ fn read_msg(r: &mut impl io::Read) -> Result<Option<ToWorker>, String> {
     }
 }
 
-/// Encode a `Done` frame's JSON that fits the protocol limit: display
-/// outputs are dropped from the end (saying so) until it does, and if the
-/// SVG alone is too big, the cell fails saying why. Never sends a frame
-/// the server will reject.
+/// Longest traceback a `Done` frame carries; the middle of a longer one is
+/// cut, saying so (the exception line is at the end).
+const MAX_TRACEBACK: usize = 1024 * 1024;
+/// Longest notice a `Done` frame carries.
+const MAX_NOTICE: usize = 64 * 1024;
+
+/// `s` cut to about `max` bytes: its head and tail, with a marker saying how
+/// much of the middle is gone.
+fn cut_middle(s: &mut String, max: usize, what: &str) {
+    if s.len() <= max {
+        return;
+    }
+    let floor = |s: &str, mut i: usize| {
+        while !s.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    };
+    let head = floor(s, max / 2);
+    let tail = floor(s, s.len() - max / 2).max(head);
+    let cut = tail - head;
+    *s = format!(
+        "{}\n[... scry cut {cut} bytes from the middle of this {what} ...]\n{}",
+        &s[..head],
+        &s[tail..]
+    );
+}
+
+/// Encode a `Done` frame's JSON that fits the protocol limit. Overlong
+/// tracebacks and notices are cut in the middle (saying so); display
+/// outputs are dropped from the end (saying so) until the rest fits; if the
+/// SVG alone is too big, the cell fails saying why. An `Err` here kills the
+/// worker, so it is only for results that can't be encoded at all.
 fn encode_done(id: u64, mut result: protocol::CellResult) -> Result<Vec<u8>, String> {
     // Room for the frame header, the kind byte and the notices we add.
     const LIMIT: usize = protocol::MAX_FRAME - 64 * 1024;
@@ -123,34 +152,60 @@ fn encode_done(id: u64, mut result: protocol::CellResult) -> Result<Vec<u8>, Str
         })
         .map_err(|e| format!("encoding result: {e}"))
     };
-    let mut json = encode(&result)?;
-    let mut dropped = 0;
-    while json.len() >= LIMIT && !result.outputs.is_empty() {
-        result.outputs.pop();
-        dropped += 1;
-        json = encode(&result)?;
+    if let Some(e) = result.error.as_mut() {
+        cut_middle(&mut e.traceback, MAX_TRACEBACK, "traceback");
     }
+    for n in &mut result.notices {
+        cut_middle(n, MAX_NOTICE, "notice");
+    }
+    // Measure each output once: the frame is the rest plus the outputs and
+    // the commas between them.
+    let outputs = std::mem::take(&mut result.outputs);
+    let mut base = encode(&result)?.len();
+    if base >= LIMIT {
+        // Only the SVG can still be this big (the error and notices are
+        // capped above, and a cell with an error keeps no SVG).
+        let svg = result.svg.take().map_or(0, |s| s.len());
+        result.error = Some(protocol::CellError {
+            traceback: format!(
+                "scry: the cell's svg() content is {svg} bytes; with the rest of the \
+                 cell's result that is over the {}-byte protocol limit, so the board \
+                 was not updated",
+                protocol::MAX_FRAME
+            ),
+            keyboard_interrupt: false,
+        });
+        base = encode(&result)?.len();
+    }
+    let mut total = base;
+    let mut keep = 0;
+    for item in &outputs {
+        let size = serde_json::to_vec(item)
+            .map_err(|e| format!("encoding a display output: {e}"))?
+            .len()
+            + 1;
+        if total + size >= LIMIT {
+            break;
+        }
+        total += size;
+        keep += 1;
+    }
+    let dropped = outputs.len() - keep;
+    result.outputs = outputs;
+    result.outputs.truncate(keep);
     if dropped > 0 {
         result.notices.push(format!(
             "{dropped} display output(s) were dropped: together they exceeded the \
              {}-byte limit for one cell's results",
             protocol::MAX_FRAME
         ));
-        json = encode(&result)?;
     }
-    if json.len() >= LIMIT {
-        let error = protocol::CellError {
-            traceback: format!(
-                "scry: the cell's result is {} bytes, over the {}-byte protocol limit \
-                 (is the SVG enormous?)",
-                json.len(),
-                protocol::MAX_FRAME
-            ),
-            keyboard_interrupt: false,
-        };
-        result.svg = None;
-        result.error = Some(error);
-        json = encode(&result)?;
+    let json = encode(&result)?;
+    if json.len() >= protocol::MAX_FRAME {
+        return Err(format!(
+            "a cell result of {} bytes is still over the protocol limit after trimming",
+            json.len()
+        ));
     }
     Ok(json)
 }
@@ -218,5 +273,88 @@ fn serve(input: UnixStream, writer: &FrameWriter) -> Result<(), String> {
         writer
             .send(KIND_MSG, &json)
             .map_err(|e| format!("sending result: {e}"))?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::{DisplayItem, DisplayKind, MimeData};
+
+    fn item(bytes: usize) -> DisplayItem {
+        DisplayItem {
+            kind: DisplayKind::Display,
+            data: vec![MimeData {
+                mime: "text/plain".into(),
+                text: Some("x".repeat(bytes)),
+                bytes: None,
+            }],
+        }
+    }
+
+    fn decode(json: &[u8]) -> protocol::CellResult {
+        match serde_json::from_slice(json).unwrap() {
+            FromWorker::Done { result, .. } => result,
+            other => panic!("not a Done frame: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_huge_traceback_is_cut_not_fatal() {
+        let result = protocol::CellResult {
+            error: Some(protocol::CellError {
+                traceback: format!("Traceback\n{}\nValueError: end", "x".repeat(70 << 20)),
+                keyboard_interrupt: false,
+            }),
+            notices: vec!["n".repeat(1 << 20)],
+            ..Default::default()
+        };
+        let json = encode_done(1, result).expect("still encodes");
+        assert!(json.len() < protocol::MAX_FRAME);
+        let r = decode(&json);
+        let tb = r.error.unwrap().traceback;
+        assert!(tb.starts_with("Traceback\n"), "head kept");
+        assert!(
+            tb.ends_with("ValueError: end"),
+            "the exception line is kept"
+        );
+        assert!(tb.contains("scry cut") && tb.len() <= MAX_TRACEBACK + 200);
+        assert!(r.notices[0].contains("scry cut") && r.notices[0].len() <= MAX_NOTICE + 200);
+    }
+
+    #[test]
+    fn outputs_are_dropped_from_the_end_with_a_notice() {
+        let result = protocol::CellResult {
+            outputs: (0..5).map(|_| item(20 << 20)).collect(),
+            ..Default::default()
+        };
+        let r = decode(&encode_done(1, result).unwrap());
+        assert_eq!(r.outputs.len(), 3);
+        assert!(
+            r.notices[0].starts_with("2 display output(s) were dropped"),
+            "{:?}",
+            r.notices
+        );
+    }
+
+    #[test]
+    fn an_svg_over_the_limit_fails_the_cell_saying_so() {
+        let result = protocol::CellResult {
+            svg: Some("s".repeat(protocol::MAX_FRAME)),
+            outputs: vec![item(10)],
+            ..Default::default()
+        };
+        let r = decode(&encode_done(1, result).unwrap());
+        assert!(r.svg.is_none());
+        assert_eq!(
+            r.outputs.len(),
+            1,
+            "outputs that fit without the SVG are kept"
+        );
+        let tb = r.error.unwrap().traceback;
+        assert!(
+            tb.contains("svg() content is") && tb.contains("board was not updated"),
+            "{tb}"
+        );
     }
 }

@@ -313,7 +313,9 @@ Two known gaps with cell ids: an id is `board#n`, and board names may
 contain `#`, so read the notebook and number from `_meta` (`scry/cell`) or
 the log rather than splitting the id. And if a cell's log entry fails to
 save (the result says so) and scry restarts before another entry is saved
-for that notebook, its number is given out again.
+for that notebook, its number is given out again. Archived display outputs
+are never replaced: if a reused number would overwrite one, that cell's
+outputs are not saved and its result says so.
 
 Durability: every file is written to a temporary name, fsynced, renamed into
 place, and its directory fsynced. A board version's SVG and PNG are durable
@@ -495,8 +497,10 @@ carries at most 8 images, at most 5 MiB each (kaijutsu's per-image limit)
 and 12 MiB in all (the board image first). An image over 5 MiB is
 downscaled to fit; images beyond the count or total are left out. Either
 way the output gets a note saying what happened and where the full image is
-archived (or that there is no archive). At most 100 outputs per cell are
-kept, and text over 64 KiB is cut in the result (whole in the archive).
+archived (or that there is no archive). `whiteboard_list` fits its
+thumbnails to the same budget. At most 100 displayed objects per cell are
+kept (each may carry several MIME types), and text over 64 KiB is cut in the
+result (whole in the archive).
 
 **Result.** Text content (cell id, loadout, notices, stdout, stderr, each
 output, the board, the error last) and image content, plus
