@@ -155,3 +155,199 @@ async fn shutdown_reports_an_unreaped_worker_as_abandoned() {
         "{last:?}"
     );
 }
+
+// --- the spawn phase ---------------------------------------------------------
+
+use crate::exec::hooks::{Gate, SpawnHold};
+
+/// The spawner thread is shared by the whole test process: tests that hold
+/// it take turns.
+static SPAWNER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Opens the gate when dropped, so a failing test can't leave the shared
+/// spawner thread blocked.
+struct ReleaseOnDrop(Arc<Gate>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+fn gated(script: &Script, at: SpawnHold) -> (WorkerConfig, Arc<Gate>, ReleaseOnDrop) {
+    let gate = Arc::new(Gate::default());
+    let mut config = script.config();
+    config.hooks.spawn_gate = Some((at, gate.clone()));
+    (config, gate.clone(), ReleaseOnDrop(gate))
+}
+
+fn temp_path(tag: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("scry-unit-{}-{n}-{tag}", std::process::id()))
+}
+
+fn read_pid(path: &Path) -> u32 {
+    let text = std::fs::read_to_string(path).expect("pid file");
+    text.trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("a pid in {text:?}"))
+}
+
+/// Not running: gone, or a zombie (e.g. reparented, awaiting its reaper).
+fn pid_not_running(pid: u32) -> bool {
+    !pid_exists(pid) || is_zombie(pid)
+}
+
+fn count(n: &AtomicUsize) -> usize {
+    n.load(Ordering::SeqCst)
+}
+
+/// A shutdown that begins while the spawner thread is still forking a
+/// worker doesn't wait for it: the create gives up at once, the spawn is
+/// reported unfinished, and once the fork completes, the child nobody wants
+/// is killed with its process group and reaped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_gives_up_on_a_spawn_in_progress_and_kills_the_late_child() {
+    let _serial = SPAWNER.lock().await;
+    let leader_file = temp_path("leader");
+    let child_file = temp_path("child");
+    let script = Script::new(
+        "late.sh",
+        &format!(
+            "#!/bin/sh\n\
+             echo $$ > {l}.tmp && mv {l}.tmp {l}\n\
+             sleep 1000 &\n\
+             echo $! > {c}.tmp && mv {c}.tmp {c}\n\
+             exec sleep 1000\n",
+            l = leader_file.display(),
+            c = child_file.display()
+        ),
+    );
+    let (config, gate, _release) = gated(&script, SpawnHold::AfterSpawn);
+    let ex = Arc::new(WorkerExecutor::new(config));
+    let create = {
+        let ex = ex.clone();
+        tokio::spawn(async move { ex.create("a").await })
+    };
+    assert!(eventually(T, || gate.reached()).await, "the spawn is held");
+    assert!(
+        eventually(T, || child_file.exists()).await,
+        "the forked worker started a process in its group"
+    );
+    let leader = read_pid(&leader_file);
+    let grandchild = read_pid(&child_file);
+
+    let within = Duration::from_secs(1);
+    let started = Instant::now();
+    let report = bounded("shutdown", T, ex.shutdown(within)).await;
+    assert!(
+        started.elapsed() < within + SLACK,
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(report.unfinished, ["a"], "{report:?}");
+    assert!(
+        report.closed.is_empty() && report.abandoned.is_empty(),
+        "{report:?}"
+    );
+    // The create gave up when shutdown began, not when the spawner let go.
+    let err = bounded("the create", SLACK, create)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, ExecError::ShuttingDown), "{err:?}");
+    assert!(!pid_not_running(leader) && !pid_not_running(grandchild));
+
+    gate.release();
+    assert!(
+        eventually(T, || !pid_exists(leader)).await,
+        "the late child was killed and reaped"
+    );
+    assert!(
+        eventually(T, || pid_not_running(grandchild)).await,
+        "the late child's process group was killed"
+    );
+    assert!(
+        eventually(T, || ex.notebooks().is_empty()).await,
+        "the name is released once the late child is reaped"
+    );
+    let again = bounded("a second shutdown", T, ex.shutdown(within)).await;
+    assert!(
+        again.closed.is_empty() && again.abandoned.is_empty() && again.unfinished.is_empty(),
+        "{again:?}"
+    );
+    let _ = std::fs::remove_file(&leader_file);
+    let _ = std::fs::remove_file(&child_file);
+}
+
+/// Spawn jobs whose requester gave up (shutdown, or the spawn timeout)
+/// while they waited in the spawner's queue are skipped, never forked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_spawns_whose_requester_gave_up_never_run() {
+    let _serial = SPAWNER.lock().await;
+    let sleeper = Script::new("sleeper.sh", "#!/bin/sh\nexec sleep 1000\n");
+    // Holds the spawner thread, so the jobs below queue behind it.
+    let (config, gate, _release) = gated(&sleeper, SpawnHold::AfterSpawn);
+    let holder = Arc::new(WorkerExecutor::new(config));
+    let held = {
+        let ex = holder.clone();
+        tokio::spawn(async move { ex.create("held").await })
+    };
+    assert!(
+        eventually(T, || gate.reached()).await,
+        "the spawner is held"
+    );
+
+    // Given up by shutdown.
+    let by_shutdown = Arc::new(WorkerExecutor::new(sleeper.config()));
+    let b_hooks = by_shutdown.config().hooks.clone();
+    let b = {
+        let ex = by_shutdown.clone();
+        tokio::spawn(async move { ex.create("b").await })
+    };
+    assert!(eventually(T, || count(&b_hooks.queued) == 1).await);
+    let report = bounded("shutdown", T, by_shutdown.shutdown(Duration::from_secs(1))).await;
+    assert_eq!(report.unfinished, ["b"], "{report:?}");
+    let err = bounded("create b", SLACK, b).await.unwrap().unwrap_err();
+    assert!(matches!(err, ExecError::ShuttingDown), "{err:?}");
+
+    // Given up by the spawn timeout.
+    let mut config = sleeper.config();
+    config.startup_timeout = Duration::from_millis(300);
+    let by_timeout = WorkerExecutor::new(config);
+    let c_hooks = by_timeout.config().hooks.clone();
+    let err = bounded("create c", T, by_timeout.create("c"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ExecError::Spawn { message, .. } if message.contains("did not complete")),
+        "{err:?}"
+    );
+    assert_eq!(count(&c_hooks.queued), 1);
+
+    // A sentinel queued last: once it is forked, the spawner (FIFO) has
+    // dealt with b and c.
+    let sentinel = WorkerExecutor::new(sleeper.config());
+    let s_hooks = sentinel.config().hooks.clone();
+    let s = sentinel.create("s");
+    tokio::pin!(s);
+    tokio::select! {
+        r = &mut s => panic!("the sentinel finished before the spawner was released: {r:?}"),
+        ok = eventually(T, || count(&s_hooks.queued) == 1) => assert!(ok),
+    }
+    gate.release();
+    tokio::select! {
+        r = &mut s => panic!("the sentinel never readies, yet: {r:?}"),
+        ok = eventually(T, || count(&s_hooks.spawned) == 1) => assert!(ok),
+    }
+    assert_eq!(count(&b_hooks.spawned), 0, "b was skipped, not forked");
+    assert_eq!(count(&c_hooks.spawned), 0, "c was skipped, not forked");
+
+    for ex in [&*holder, &*by_shutdown, &by_timeout, &sentinel] {
+        let report = bounded("shutdown", T, ex.shutdown(Duration::from_secs(5))).await;
+        assert!(report.unfinished.is_empty(), "{report:?}");
+    }
+    let held = held.await.unwrap().unwrap_err();
+    assert!(matches!(held, ExecError::ShuttingDown), "{held:?}");
+}

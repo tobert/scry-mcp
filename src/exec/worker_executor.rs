@@ -500,6 +500,69 @@ async fn reap_late(
     }
 }
 
+/// Kill a child forked for a requester that gave up: SIGKILL it and its
+/// process group while it is still our unreaped child (so neither its pid
+/// nor its pgid can name anyone else), then reap it on `runtime`, holding
+/// `claim` until it is reaped or recorded as lingering.
+pub(super) fn kill_late_child(
+    mut child: Child,
+    runtime: Option<&tokio::runtime::Handle>,
+    claim: Arc<SpawnClaim>,
+) {
+    let Some(pid) = child.id() else {
+        return; // already reaped: nothing left to kill
+    };
+    if let Err(e) = child.start_kill() {
+        tracing::error!(pid, "SIGKILL to a late-forked worker failed: {e}");
+    }
+    killpg(pid, libc::SIGKILL);
+    let Some(runtime) = runtime else {
+        tracing::warn!(
+            pid,
+            "no runtime to reap a late-forked worker on; tokio's orphan reaper will"
+        );
+        return; // kill_on_drop hands the child to the orphan reaper
+    };
+    runtime.spawn(async move {
+        let notebook = claim.notebook.as_str();
+        match tokio::time::timeout(REAP_TIMEOUT, child.wait()).await {
+            Ok(Ok(status)) => tracing::info!(
+                notebook,
+                pid,
+                "reaped a worker forked after its requester gave up: {}",
+                describe_status(status)
+            ),
+            Ok(Err(e)) => {
+                tracing::error!(
+                    notebook,
+                    pid,
+                    "waiting for a late-forked worker failed: {e}; it can't be confirmed reaped"
+                );
+                claim.tasks.linger(notebook);
+                std::mem::forget(child);
+            }
+            Err(_) => {
+                tracing::error!(
+                    notebook,
+                    pid,
+                    "a late-forked worker did not exit within {REAP_TIMEOUT:?} of SIGKILL; \
+                     still waiting for it in the background"
+                );
+                let id = claim.tasks.linger(notebook);
+                tokio::spawn(reap_late(
+                    child,
+                    Stall::default(),
+                    claim.tasks.clone(),
+                    id,
+                    notebook.to_string(),
+                    pid,
+                ));
+            }
+        }
+        drop(claim);
+    });
+}
+
 pub(super) fn killpg(pgid: u32, sig: libc::c_int) {
     if unsafe { libc::killpg(pgid as libc::pid_t, sig) } != 0 {
         let e = io::Error::last_os_error();
@@ -666,17 +729,49 @@ impl Registry {
 
 type Notebooks = Arc<Mutex<Registry>>;
 
-/// The executor's books: its detached tasks (creates, runs, teardowns), so
-/// `shutdown()` can wait for them, and its *lingering* workers: SIGKILLed
-/// but not confirmed reaped, by notebook name.
+/// The executor's books, so `shutdown()` can wait for and report on them:
+/// - its detached tasks (creates, runs, teardowns, and spawn jobs on the
+///   spawner thread);
+/// - spawn jobs by notebook name, from submission until the spawner thread
+///   is done with them (handed the child over, skipped the job, or killed
+///   and reaped a child whose requester gave up): see [`SpawnClaim`];
+/// - *lingering* workers by notebook name: SIGKILLed, not confirmed reaped.
 #[derive(Default)]
 struct Tasks {
     count: AtomicUsize,
     idle: Notify,
+    spawning: Mutex<HashMap<String, usize>>,
     lingering: Mutex<HashMap<u64, String>>,
     next_linger: AtomicU64,
-    /// Notified whenever a lingering worker is reaped.
-    reaped: Notify,
+    /// Notified whenever a spawn job ends or a lingering worker is reaped.
+    settled: Notify,
+}
+
+/// One spawn job's place in the books, for as long as anyone holds it: the
+/// spawner thread until it is done with the job, the requester until it has
+/// the child. Counts as an executor task.
+pub(super) struct SpawnClaim {
+    tasks: Arc<Tasks>,
+    notebook: String,
+    _task: TaskGuard,
+}
+
+impl Drop for SpawnClaim {
+    fn drop(&mut self) {
+        let mut spawning = self
+            .tasks
+            .spawning
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = spawning.get_mut(&self.notebook) {
+            *n -= 1;
+            if *n == 0 {
+                spawning.remove(&self.notebook);
+            }
+        }
+        drop(spawning);
+        self.tasks.settled.notify_waiters();
+    }
 }
 
 struct TaskGuard(Arc<Tasks>);
@@ -714,7 +809,7 @@ impl Tasks {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
-        self.reaped.notify_waiters();
+        self.settled.notify_waiters();
     }
 
     /// Whether `notebook` has a worker that isn't confirmed reaped.
@@ -726,13 +821,51 @@ impl Tasks {
             .any(|n| n == notebook)
     }
 
-    /// Wait until every worker `notebook` had is confirmed reaped.
-    async fn until_reaped(&self, notebook: &str) {
+    fn claim_spawn(self: &Arc<Self>, notebook: &str) -> SpawnClaim {
+        *self
+            .spawning
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(notebook.to_string())
+            .or_default() += 1;
+        SpawnClaim {
+            tasks: self.clone(),
+            notebook: notebook.to_string(),
+            _task: self.enter(),
+        }
+    }
+
+    /// Notebooks with a spawn job the spawner thread isn't done with.
+    fn spawning(&self) -> Vec<String> {
+        self.spawning
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn is_spawning(&self, notebook: &str) -> bool {
+        self.spawning
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(notebook)
+    }
+
+    /// Whether `notebook` may still have a process: one being forked, or
+    /// one not confirmed reaped.
+    fn holds_processes(&self, notebook: &str) -> bool {
+        self.is_spawning(notebook) || self.has_lingering(notebook)
+    }
+
+    /// Wait until `notebook` has no process being forked and every worker
+    /// it had is confirmed reaped.
+    async fn until_settled(&self, notebook: &str) {
         loop {
-            let notified = self.reaped.notified();
+            let notified = self.settled.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if !self.has_lingering(notebook) {
+            if !self.holds_processes(notebook) {
                 return;
             }
             notified.await;
@@ -741,8 +874,8 @@ impl Tasks {
 }
 
 /// Release a notebook's name and slot once every worker it had is confirmed
-/// reaped: now, or (if one lingers) from a background task when it is. The
-/// slot's state must already be final (`Gone`).
+/// reaped and no spawn job for it is in progress: now, or from a background
+/// task once that's so. The slot's state must already be final (`Gone`).
 fn release_slot(tasks: &Arc<Tasks>, notebooks: &Notebooks, notebook: &str, slot: &Arc<Slot>) {
     let release = |notebooks: &Notebooks, slot: &Arc<Slot>, notebook: &str| {
         notebooks
@@ -751,19 +884,27 @@ fn release_slot(tasks: &Arc<Tasks>, notebooks: &Notebooks, notebook: &str, slot:
             .release(notebook, slot);
         slot.gone.send_replace(Teardown::Released);
     };
-    if !tasks.has_lingering(notebook) {
+    if !tasks.holds_processes(notebook) {
         release(notebooks, slot, notebook);
         return;
     }
-    tracing::error!(
-        notebook,
-        "a worker of this notebook is not confirmed reaped; its name stays reserved until it is"
-    );
+    if tasks.has_lingering(notebook) {
+        tracing::error!(
+            notebook,
+            "a worker of this notebook is not confirmed reaped; its name stays reserved until it is"
+        );
+    } else {
+        tracing::warn!(
+            notebook,
+            "a worker of this notebook is still being forked; its name stays reserved until \
+             the spawner is done with it"
+        );
+    }
     slot.gone.send_replace(Teardown::Lingering);
     let (tasks, notebooks, slot) = (tasks.clone(), notebooks.clone(), slot.clone());
     let notebook = notebook.to_string();
     tokio::spawn(async move {
-        tasks.until_reaped(&notebook).await;
+        tasks.until_settled(&notebook).await;
         release(&notebooks, &slot, &notebook);
     });
 }
@@ -972,9 +1113,24 @@ async fn spawn_worker(
     // The command (and with it our copies of the worker's ends) is
     // dropped on the spawner thread right after the fork, so the pipes
     // and socket see EOF when the worker's side closes.
-    // Bounded too: a wedged fork must not hold the notebook forever. A child
-    // that appears after we gave up is dropped, and so killed.
-    let child = match tokio::time::timeout(config.startup_timeout, spawner::spawn(cmd)).await {
+    // Bounded, and abandoned at shutdown: a wedged fork must not hold the
+    // notebook (or shutdown) forever. Dropping `pending` gives the job up:
+    // the spawner skips it if it is still queued, and a child forked after
+    // that is killed with its group and reaped (see the spawner docs).
+    let mut pending = spawner::submit(
+        cmd,
+        tasks.claim_spawn(notebook),
+        #[cfg(test)]
+        config.hooks.clone(),
+    )
+    .map_err(|e| io_err("queueing the spawn", e))?;
+    let spawned = tokio::select! {
+        biased;
+        _ = shutting_down(shutdown) => return Err(ExecError::ShuttingDown),
+        r = tokio::time::timeout(config.startup_timeout, pending.child()) => r,
+    };
+    drop(pending);
+    let mut child = match spawned {
         Ok(Ok(child)) => child,
         Ok(Err(e)) if e.raw_os_error() == Some(ERRNO_PARENT_GONE) => {
             return Err(spawn_err(
@@ -994,14 +1150,22 @@ async fn spawn_worker(
         .ok_or_else(|| spawn_err("worker exited before its pid was read".into()))?;
     // Still our unreaped child (nothing waits on it yet), so the pid can't
     // have been reused.
-    let exit = pidfd_open(pid)
+    let exit = match pidfd_open(pid)
         // SAFETY: the OwnedFd is moved into the AsyncFd, which keeps it
         // open (and unreplaced) for as long as it is registered.
         .and_then(|fd| {
             unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
                 .map_err(io::Error::from)
-        })
-        .map_err(|e| io_err("opening a pidfd for the worker", e))?;
+        }) {
+        Ok(exit) => exit,
+        Err(e) => {
+            // Without a Worker there is no kill_and_reap: kill its group
+            // here, while it's unreaped; kill_on_drop does the leader.
+            let _ = child.start_kill();
+            killpg(pid, libc::SIGKILL);
+            return Err(io_err("opening a pidfd for the worker", e));
+        }
+    };
     let ours = tokio::net::UnixStream::from_std(ours)
         .map_err(|e| io_err("registering the protocol socket", e))?;
     let (read_half, write_half) = ours.into_split();
@@ -1817,9 +1981,12 @@ impl Executor for WorkerExecutor {
                 };
                 match tokio::time::timeout_at(deadline, stopped).await {
                     Ok(()) => {
-                        // Only confirmed reaps count as closed; a lingering
-                        // worker keeps its slot (release_slot).
-                        if self.tasks.has_lingering(&name) {
+                        // Only confirmed reaps count as closed. A worker still
+                        // being forked, or lingering, keeps its slot
+                        // (release_slot).
+                        if self.tasks.is_spawning(&name) {
+                            report.unfinished.push(name.clone());
+                        } else if self.tasks.has_lingering(&name) {
                             report.abandoned.push(name.clone());
                         } else {
                             report.closed.push(name.clone());
@@ -1830,6 +1997,13 @@ impl Executor for WorkerExecutor {
                         tracing::error!(notebook = name, "shutdown: worker not stopped in time");
                         report.unfinished.push(name);
                     }
+                }
+            }
+            // Spawns for notebooks no longer in the registry (their create
+            // already gave up) are unfinished too.
+            for name in self.tasks.spawning() {
+                if !report.unfinished.contains(&name) {
+                    report.unfinished.push(name);
                 }
             }
             report.closed.sort();

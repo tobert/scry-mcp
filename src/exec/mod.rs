@@ -321,7 +321,9 @@ pub trait Executor: Send + Sync {
 
     /// Stop everything, within `within`: refuse new calls
     /// ([`ExecError::ShuttingDown`]), skip queued ones, abandon workers that
-    /// are still starting, interrupt running cells (SIGINT, then SIGKILL
+    /// are still starting or still being forked (a fork that outlasts
+    /// `within` is reported unfinished; its child is killed and reaped when
+    /// the fork returns), interrupt running cells (SIGINT, then SIGKILL
     /// after the grace period, as for a deadline:
     /// [`InterruptCause::Shutdown`]; the grace period is cut short to end
     /// by `within / 2`), then kill and reap every worker. Only confirmed

@@ -26,7 +26,9 @@ Python's KeyboardInterrupt only for the running cell. After a grace period the s
 the worker's process group. Only the task driving a cell ever signals or reaps its worker;
 `interrupt()`, client cancellation and dropped `run()` futures just notify that task. This
 keeps signals from reaching a reaped (and possibly reused) pid. Workers are forked from one long-lived thread
-(`src/exec/spawner.rs`) because PDEATHSIG follows the forking *thread*.
+(`src/exec/spawner.rs`) because PDEATHSIG follows the forking *thread*. A requester that gives up
+(shutdown, spawn timeout) drops its `Pending`: a queued job is skipped, and a child forked for
+nobody is SIGKILLed with its group, then reaped.
 
 Integration tests that run Python must use the real binary as the worker:
 `WorkerConfig::new(env!("CARGO_BIN_EXE_scry-mcp"))` (see tests/common). In a test,
