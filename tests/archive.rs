@@ -214,6 +214,21 @@ fn a_foreign_directory_is_not_taken_over() {
     assert!(!tmp.path().join("lock").exists());
 }
 
+/// A first start that died between writing `format`'s temporary file and
+/// renaming it must not leave a directory scry then calls foreign.
+#[test]
+fn a_partial_first_start_does_not_brick_the_state_dir() {
+    let tmp = private_dir();
+    std::fs::write(tmp.path().join("lock"), "").unwrap();
+    std::fs::write(tmp.path().join(".tmp.format"), "scry-arch").unwrap();
+    let (_archive, _) = Archive::open(tmp.path()).expect("a partial format is ours");
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("format")).unwrap(),
+        "scry-archive 1\n"
+    );
+    assert!(!tmp.path().join(".tmp.format").exists());
+}
+
 #[test]
 fn an_unknown_format_is_refused() {
     let tmp = private_dir();
@@ -468,9 +483,21 @@ fn a_torn_final_line_is_set_aside_and_earlier_entries_are_kept() {
         good,
         "truncated to the good part"
     );
-    let aside = dir.join(format!("notebooks/nb/cells.jsonl.torn-{}", good.len()));
+    let prefix = format!("cells.jsonl.torn-{}-", good.len());
+    let asides: Vec<PathBuf> = std::fs::read_dir(dir.join("notebooks/nb"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(&prefix)
+        })
+        .collect();
+    assert_eq!(asides.len(), 1, "{asides:?}");
     assert_eq!(
-        std::fs::read(&aside).unwrap(),
+        std::fs::read(&asides[0]).unwrap(),
         torn,
         "torn bytes kept aside"
     );
@@ -613,6 +640,45 @@ async fn the_cell_log_records_every_outcome() {
         log[6]
     );
     assert!(log[6]["board_version"].is_null());
+}
+
+/// rmcp cancels the request's token (it doesn't drop the handler), so a
+/// cancelled cell is logged, as `cancelled`, before the next call on the
+/// board runs.
+#[tokio::test]
+async fn a_cancelled_cell_is_logged_as_cancelled() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    let (server, _archive) = archived_server(&dir, open_config(), Duration::from_secs(600)).await;
+    let client = client_for(server).await;
+    assert!(!is_error(&call(&client, "cx", "x = 3").await));
+    let running = Marker::new("archive-cancel");
+    let spin = format!("{}\nwhile True: pass", running.touch_py());
+    {
+        let call = client.call_tool(whiteboard_call("cx", &spin));
+        tokio::pin!(call);
+        tokio::select! {
+            r = &mut call => panic!("the spin cell finished on its own: {r:?}"),
+            _ = running.wait(Duration::from_secs(30)) => {}
+        }
+        // Dropped here: rmcp sends notifications/cancelled.
+    }
+    let r = call(&client, "cx", "print('x =', x)").await;
+    assert_eq!(cell_id(&r), "cx#3");
+    client.cancel().await.expect("cancel");
+    let log = read_log(&dir, "cx");
+    let statuses: Vec<_> = log.iter().map(|e| e["status"].clone()).collect();
+    assert_eq!(statuses, ["ok", "cancelled", "ok"]);
+    assert_eq!(log[1]["code"], spin);
+    assert!(
+        log[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("output was not captured"),
+        "{}",
+        log[1]
+    );
 }
 
 // --- restarts: fresh namespaces, pointers to the archive, continuing ids ---------------

@@ -26,7 +26,7 @@
 //! metadata is not loaded. Each cell entry is one `write` of one line on an
 //! `O_APPEND` descriptor, then `fdatasync`; a failed write is truncated
 //! away. A torn last line found at startup (a crash mid-append) is logged
-//! as an error and moved aside into `cells.jsonl.torn-<offset>`; earlier
+//! as an error and moved aside into `cells.jsonl.torn-<offset>-<time>`; earlier
 //! entries are untouched. Anything else unreadable stops startup with an
 //! error naming the file: scry won't append to a log it can't read.
 //!
@@ -467,12 +467,16 @@ impl Archive {
             .with_context(|| format!("cannot open state dir {}", root.display()))?;
         drop(pinned);
 
+        // Refuse a foreign directory before creating anything in it. The
+        // lock file and a partial `format` (a first start that died before
+        // its rename) are ours, not foreign: a racing first start must reach
+        // the lock and get the clear "is using" error.
         let format_path = root.join(FORMAT_FILE);
-        let format = read_at(&dir, FORMAT_FILE, &format_path)?;
-        if format.is_none() {
+        let partial_format = format!("{TMP_PREFIX}{FORMAT_FILE}");
+        if read_at(&dir, FORMAT_FILE, &format_path)?.is_none() {
             let foreign: Vec<_> = list_dir(&dir, &root)?
                 .into_iter()
-                .filter(|n| n != LOCK_FILE)
+                .filter(|n| n != LOCK_FILE && *n != partial_format)
                 .collect();
             if !foreign.is_empty() {
                 bail!(
@@ -488,12 +492,14 @@ impl Archive {
             socket::lock_file_at(&dir, OsStr::new(LOCK_FILE), &lock_path, "state dir", || {
                 format!(
                     "another scry-mcp process is using the state dir {} (its lock {} is held). \
-                 Stop it, or give this one a different --state-dir.",
+                     Stop it, or give this one a different --state-dir.",
                     root.display(),
                     lock_path.display()
                 )
             })?;
-        match format {
+        // Under the lock, look again: another process may have set it up
+        // between our check and our lock.
+        match read_at(&dir, FORMAT_FILE, &format_path)? {
             Some(bytes) if bytes == FORMAT.as_bytes() => {}
             Some(bytes) => bail!(
                 "state dir {} holds an archive in a format this scry doesn't know ({}: {:?}); \
@@ -503,9 +509,18 @@ impl Archive {
                 String::from_utf8_lossy(&bytes)
             ),
             None => {
+                if list_dir(&dir, &root)?.contains(&partial_format) {
+                    remove_partial(&dir, &partial_format, &root)?;
+                }
                 write_atomic(&dir, FORMAT_FILE, FORMAT.as_bytes(), &format_path)?;
                 fsync_dir(&dir, &root)?;
                 tracing::info!("created a new archive in {}", root.display());
+            }
+        }
+        // Leftovers at the top level are partial writes too.
+        for name in list_dir(&dir, &root)? {
+            if name.starts_with(TMP_PREFIX) {
+                remove_partial(&dir, &name, &root)?;
             }
         }
         let archive = Archive {
@@ -597,18 +612,21 @@ impl Archive {
         let notebooks = ensure_dir_at(&self.dir, NOTEBOOKS_DIR, &notebooks_path)?;
         let dir = ensure_dir_at(&notebooks, &enc, &nb_path)?;
         let flags = OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let (fd, created) = match rustix::fs::openat(&dir, CELL_LOG, flags, Mode::empty()) {
-            Ok(fd) => (fd, false),
-            Err(rustix::io::Errno::NOENT) => (
-                rustix::fs::openat(
+        let fd = match rustix::fs::openat(&dir, CELL_LOG, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => {
+                let fd = rustix::fs::openat(
                     &dir,
                     CELL_LOG,
                     flags | OFlags::CREATE | OFlags::EXCL,
                     Mode::from_raw_mode(0o600),
                 )
-                .with_context(|| format!("cannot create {}", log_path.display()))?,
-                true,
-            ),
+                .with_context(|| format!("cannot create {}", log_path.display()))?;
+                // The new name is durable before any entry is written to
+                // it, whatever happens to this append.
+                fsync_dir(&dir, &nb_path)?;
+                fd
+            }
             Err(e) => return Err(e).with_context(|| format!("cannot open {}", log_path.display())),
         };
         let st = rustix::fs::fstat(&fd)
@@ -637,9 +655,6 @@ impl Archive {
                     }
                 )
             });
-        }
-        if created {
-            fsync_dir(&dir, &nb_path)?;
         }
         Ok(log_path)
     }
@@ -907,7 +922,9 @@ fn scan_cell_log(
                 history.last_cell = cell;
             }
             Err(why) => {
-                let aside = format!("{CELL_LOG}.torn-{offset}");
+                // Unique, so an earlier set-aside fragment is never replaced.
+                let stamp = Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
+                let aside = format!("{CELL_LOG}.torn-{offset}-{stamp}");
                 let aside_path = nb_path.join(&aside);
                 tracing::error!(
                     "{} ends with a torn line at byte {offset} ({} bytes, {why:#}): a crash \

@@ -254,8 +254,9 @@ Where:
 - `--state-dir` gets the same path checks as the socket directory (no
   symlinks or `..`; every directory above it owned by root or you and not
   writable by others unless sticky; the directory itself yours, not
-  group/world-writable). Missing directories are created 0700. An existing
-  directory must be empty or already a scry archive.
+  group/world-writable). Missing directories are created 0700 and fsynced
+  into their parents. An existing directory must be empty or already a scry
+  archive.
 - One process per archive: scry holds an exclusive lock on `STATE/lock`
   while it runs. A second scry on the same state dir exits with an error
   naming it.
@@ -288,6 +289,12 @@ version it published, whether it was the first cell in a new namespace (and
 why the previous worker died, if it did), the sandbox setting, start and
 finish times, and duration. A cancelled cell's output isn't captured.
 
+Two known gaps with cell ids: an id is `board#n`, and board names may
+contain `#`, so read the notebook and number from `_meta` (`scry/cell`) or
+the log rather than splitting the id. And if a cell's log entry fails to
+save (the result says so) and scry restarts before another entry is saved
+for that notebook, its number is given out again.
+
 Durability: every file is written to a temporary name, fsynced, renamed into
 place, and its directory fsynced. A board version's SVG and PNG are durable
 before its JSON, which commits it, is written. Each cell entry is a single
@@ -295,8 +302,8 @@ append followed by `fdatasync`. If a write fails, the tool call fails and
 says what was not saved. If a version can't be saved, the board isn't
 updated, so the board never shows something the archive doesn't have. At
 startup, a log whose last line was torn by a crash is cut back to its last
-complete entry. The torn bytes are kept in `cells.jsonl.torn-<offset>` and
-the log reports an error. Leftover temporary files are removed, and a
+complete entry. The torn bytes are kept in
+`cells.jsonl.torn-<offset>-<time>` and the log reports an error. Leftover temporary files are removed, and a
 version without its JSON is ignored. Anything else that can't be read stops
 startup with an error naming the file, rather than appending to a log scry
 doesn't understand.

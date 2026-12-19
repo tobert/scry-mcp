@@ -306,18 +306,38 @@ pub fn open_private_dir(dir: &Path, what: &str, create: CreateMissing) -> anyhow
         let next = match rustix::fs::openat(&fd, name, flags, Mode::empty()) {
             Ok(next) => next,
             Err(rustix::io::Errno::NOENT) if is_last || create == CreateMissing::All => {
-                rustix::fs::mkdirat(&fd, name, Mode::from_raw_mode(0o700)).with_context(|| {
-                    format!(
-                        "cannot create the {what} directory {}{}",
-                        here.display(),
-                        if create == CreateMissing::Last {
-                            " (its parent must exist)"
-                        } else {
-                            ""
-                        }
-                    )
-                })?;
-                tracing::info!("created {} (mode 0700) for the {what}", here.display());
+                match rustix::fs::mkdirat(&fd, name, Mode::from_raw_mode(0o700)) {
+                    Ok(()) => {
+                        tracing::info!("created {} (mode 0700) for the {what}", here.display());
+                        // Make the new entry durable: what is written inside
+                        // must not vanish with its directory after a crash.
+                        let parent = here.parent().unwrap_or(Path::new("/"));
+                        rustix::fs::openat(
+                            &fd,
+                            ".",
+                            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                            Mode::empty(),
+                        )
+                        .and_then(rustix::fs::fsync)
+                        .with_context(|| format!("cannot fsync {}", parent.display()))?;
+                    }
+                    // Someone (another scry starting) made it first: the
+                    // checks below apply to it all the same.
+                    Err(rustix::io::Errno::EXIST) => {}
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "cannot create the {what} directory {}{}",
+                                here.display(),
+                                if create == CreateMissing::Last {
+                                    " (its parent must exist)"
+                                } else {
+                                    ""
+                                }
+                            )
+                        });
+                    }
+                }
                 rustix::fs::openat(&fd, name, flags, Mode::empty())
                     .with_context(|| format!("cannot open {}", here.display()))?
             }
