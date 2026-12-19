@@ -988,6 +988,10 @@ fn release_slot(tasks: &Arc<Tasks>, notebooks: &Notebooks, notebook: &str, slot:
              the spawner is done with it"
         );
     }
+    // A slot kept for cleanup is closing, however its state became final (a
+    // failed create sets nothing else): `create` reports Closing, and `run`
+    // refuses it as Closing rather than finding it Gone.
+    slot.closing.store(true, Ordering::SeqCst);
     slot.gone.send_replace(Teardown::Lingering);
     let (tasks, notebooks, slot) = (tasks.clone(), notebooks.clone(), slot.clone());
     let notebook = notebook.to_string();

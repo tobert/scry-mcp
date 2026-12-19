@@ -393,7 +393,7 @@ async fn a_failed_spawn_releases_the_name_before_create_returns() {
 
 /// A worker whose setup fails after it was forked (here its pidfd, failed by
 /// a test hook) is killed with its process group, and its notebook's name
-/// stays reserved until the worker is confirmed reaped.
+/// stays reserved, closing, until the worker is confirmed reaped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_failing_setup_after_the_fork_keeps_its_name_until_reaped() {
     let _serial = SPAWNER.lock().await;
@@ -456,6 +456,10 @@ async fn a_worker_failing_setup_after_the_fork_keeps_its_name_until_reaped() {
         ["a"],
         "the name stays reserved while the worker isn't confirmed reaped"
     );
+    let again = ex.create("a").await.unwrap_err();
+    assert!(matches!(again, ExecError::Closing(_)), "{again:?}");
+    let run = ex.run("a", RunRequest::new("1", T)).await.unwrap_err();
+    assert!(matches!(run, ExecError::Closing(_)), "{run:?}");
     assert!(
         eventually(T, || pid_not_running(grandchild)).await,
         "the worker's process group was killed"
