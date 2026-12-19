@@ -1,5 +1,5 @@
 use clap::Parser;
-use scry_mcp::cli::{Cli, Command, run_stdio};
+use scry_mcp::cli::{Cli, Command, run_serve, run_stdio};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> anyhow::Result<()> {
@@ -11,23 +11,27 @@ fn main() -> anyhow::Result<()> {
         // and its file descriptors; it sets up its own diagnostics and never
         // starts a tokio runtime.
         Command::Worker => scry_mcp::worker::main(),
-        Command::Stdio(args) => {
-            // Tracing MUST go to stderr — stdout is the MCP JSON-RPC transport.
-            // RUST_LOG, when set, is taken as-is (an invalid value is an
-            // error, not a silent fallback). Unset, scry logs at info.
-            let filter = match std::env::var_os(EnvFilter::DEFAULT_ENV) {
-                Some(_) => EnvFilter::try_from_default_env()?,
-                None => EnvFilter::new("scry_mcp=info"),
-            };
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_writer(std::io::stderr)
-                .with_ansi(false)
-                .init();
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?
-                .block_on(run_stdio(args))
-        }
+        Command::Stdio(args) => serve_mcp(run_stdio(args)),
+        Command::Serve(args) => serve_mcp(run_serve(args)),
     }
+}
+
+/// Set up logging and a runtime, then run an MCP-serving verb.
+fn serve_mcp(verb: impl std::future::Future<Output = anyhow::Result<()>>) -> anyhow::Result<()> {
+    // Tracing MUST go to stderr — stdout is the MCP JSON-RPC transport for
+    // `stdio`. RUST_LOG, when set, is taken as-is (an invalid value is an
+    // error, not a silent fallback). Unset, scry logs at info.
+    let filter = match std::env::var_os(EnvFilter::DEFAULT_ENV) {
+        Some(_) => EnvFilter::try_from_default_env()?,
+        None => EnvFilter::new("scry_mcp=info"),
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(verb)
 }

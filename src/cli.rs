@@ -4,16 +4,22 @@
 //! help and exits non-zero rather than silently starting an MCP server on
 //! stdio.
 
-use crate::board::AppState;
+use crate::board::{AppState, BoardsView, SharedState};
 use crate::exec::{Executor, WorkerConfig, WorkerExecutor};
-use crate::gallery;
-use crate::server::{ScryServer, ServerOptions};
+use crate::gallery::{BoundGallery, GallerySpec, RunningGallery};
+use crate::mcp_http;
+use crate::server::{Instance, ScryServer, ServerOptions};
+use crate::socket::{self, PeerCred};
+use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
+use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -32,6 +38,9 @@ pub struct Cli {
 pub enum Command {
     /// Serve MCP over stdin/stdout (for clients that spawn scry as a child process).
     Stdio(StdioArgs),
+    /// Serve MCP (Streamable HTTP, path /mcp) on a Unix domain socket. Every
+    /// client of the socket shares one namespace. There is no TCP option.
+    Serve(ServeArgs),
     /// Internal: one notebook's Python worker, spawned by the server. Speaks
     /// a framed protocol on stdin/stdout; not for direct use.
     #[command(hide = true)]
@@ -40,6 +49,25 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct StdioArgs {
+    #[command(flatten)]
+    pub runtime: RuntimeArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct ServeArgs {
+    /// Unix socket to serve MCP on [default: $XDG_RUNTIME_DIR/scry/mcp.sock].
+    /// Its directory must be yours and not group/world-writable (it is
+    /// created 0700 if missing); the socket is 0600 and only your uid may
+    /// connect.
+    #[arg(long, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+    #[command(flatten)]
+    pub runtime: RuntimeArgs,
+}
+
+/// Flags every MCP-serving verb shares.
+#[derive(Debug, Args)]
+pub struct RuntimeArgs {
     #[command(flatten)]
     pub output: OutputArgs,
     #[command(flatten)]
@@ -74,9 +102,10 @@ impl ExecArgs {
         WorkerExecutor::new(config)
     }
 
-    pub fn server_options(&self) -> ServerOptions {
+    pub fn server_options(&self, instance: Instance) -> ServerOptions {
         ServerOptions {
             exec_timeout: Duration::from_secs(self.exec_timeout),
+            instance,
         }
     }
 }
@@ -85,12 +114,11 @@ impl ExecArgs {
 /// files on disk. Shared by every verb that serves MCP.
 #[derive(Debug, Args)]
 pub struct OutputArgs {
-    /// Gallery web server bind address (only used with --port)
-    #[arg(long, default_value = "127.0.0.1")]
-    pub address: String,
-    /// Gallery web server port. Omit to run headless (no HTTP listener).
-    #[arg(long)]
-    pub port: Option<u16>,
+    /// Serve the read-only web gallery on its own listener: tcp:HOST:PORT
+    /// (e.g. tcp:127.0.0.1:3333, tcp:[::1]:3333) or unix:PATH. Omit to run
+    /// without a gallery.
+    #[arg(long, value_name = "SPEC")]
+    pub gallery: Option<GallerySpec>,
     /// Directory to write PNG/SVG output files. Created if it doesn't exist.
     #[arg(long)]
     pub output_dir: Option<PathBuf>,
@@ -106,71 +134,102 @@ pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// 3 s each).
 pub const SIGNAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// What both verbs run: the board store, the executor and the gallery.
+struct Runtime {
+    state: SharedState,
+    executor: Arc<WorkerExecutor>,
+    gallery: Option<RunningGallery>,
+    options: ServerOptions,
+}
+
+impl Runtime {
+    async fn start(args: &RuntimeArgs, instance: Instance) -> anyhow::Result<Self> {
+        let output_dir = args.output.output_dir.clone();
+        if let Some(ref dir) = output_dir {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("Failed to create output directory {}", dir.display()))?;
+            tracing::info!("File output enabled: {}", dir.display());
+        }
+
+        // Bind before creating the store, so board URLs carry the real
+        // address (e.g. the port chosen for tcp:HOST:0).
+        let bound = match &args.output.gallery {
+            Some(spec) => Some(BoundGallery::bind(spec).await?),
+            None => None,
+        };
+        let state = AppState::new(bound.as_ref().map(|g| g.location().clone()), output_dir);
+        let gallery = bound.map(|g| {
+            tracing::info!("Gallery (read-only) on {}", g.location().describe());
+            g.serve(BoardsView::new(&state))
+        });
+        if gallery.is_none() {
+            tracing::info!("No gallery (pass --gallery to serve one)");
+        }
+
+        let worker_bin =
+            std::env::current_exe().context("cannot locate the scry-mcp binary to run workers")?;
+        let executor = Arc::new(args.exec.executor(worker_bin));
+        tracing::info!(
+            "Python workers: sandbox {}, cell timeout {}s, max {} notebooks",
+            if executor.config().sandbox {
+                "on"
+            } else {
+                "OFF"
+            },
+            args.exec.exec_timeout,
+            executor.config().max_workers,
+        );
+        Ok(Self {
+            state,
+            executor,
+            gallery,
+            options: args.exec.server_options(instance),
+        })
+    }
+
+    fn server(&self) -> ScryServer {
+        ScryServer::new(
+            self.state.clone(),
+            self.executor.clone(),
+            self.options.clone(),
+        )
+    }
+
+    /// Stop the gallery, then every worker within `within`: running cells
+    /// are interrupted, and a worker that won't stop is killed
+    /// ([`Executor::shutdown`]; PR_SET_PDEATHSIG kills any stragglers when we
+    /// exit). Call it while the tokio runtime still runs, so workers are
+    /// reaped rather than left to the kernel.
+    async fn shutdown(mut self, within: Duration) {
+        if let Some(gallery) = self.gallery.take() {
+            gallery.stop().await;
+        }
+        let report = self.executor.shutdown(within).await;
+        if report.unfinished.is_empty() {
+            tracing::info!("stopped {} Python worker(s)", report.closed.len());
+        } else {
+            tracing::error!(
+                "workers still busy after {within:?}: {}; they die with this process",
+                report.unfinished.join(", ")
+            );
+        }
+    }
+}
+
 /// Run the `stdio` verb: MCP on stdin/stdout, optional gallery, until the
 /// client closes the session.
 pub async fn run_stdio(args: StdioArgs) -> anyhow::Result<()> {
-    let OutputArgs {
-        address,
-        port,
-        output_dir,
-    } = args.output;
+    // Installed before anything starts, so a signal is never the default
+    // (fatal) one.
+    let mut sigterm = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
+    let mut sigint = signal(SignalKind::interrupt()).context("installing SIGINT handler")?;
 
-    if let Some(ref dir) = output_dir {
-        std::fs::create_dir_all(dir).map_err(|e| {
-            anyhow::anyhow!("Failed to create output directory {}: {}", dir.display(), e)
-        })?;
-        tracing::info!("File output enabled: {}", dir.display());
-    }
-
-    let gallery_addr = port.map(|p| (address, p));
-
-    match &gallery_addr {
-        Some((addr, port)) => tracing::info!("Scry MCP starting — gallery on {addr}:{port}"),
-        None => tracing::info!("Scry MCP starting — headless (no gallery)"),
-    }
-
-    let state = AppState::new(gallery_addr.clone(), output_dir);
-
-    let worker_bin = std::env::current_exe()
-        .map_err(|e| anyhow::anyhow!("cannot locate the scry-mcp binary to run workers: {e}"))?;
-    let executor = Arc::new(args.exec.executor(worker_bin));
-    tracing::info!(
-        "Python workers: sandbox {}, cell timeout {}s, max {} notebooks",
-        if executor.config().sandbox {
-            "on"
-        } else {
-            "OFF"
-        },
-        args.exec.exec_timeout,
-        executor.config().max_workers,
-    );
-
-    // Spawn web gallery only if --port was provided
-    let gallery_handle = if let Some((ref addr, port)) = gallery_addr {
-        let gallery_router = gallery::router(state.clone());
-        let bind_addr = format!("{addr}:{port}");
-        let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
-        tracing::info!("Gallery listening on {bind_addr}");
-
-        Some(tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, gallery_router).await {
-                tracing::error!("Gallery server error: {e}");
-            }
-        }))
-    } else {
-        None
-    };
-
-    // Installed before serving, so a signal is never the default (fatal) one.
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let mut sigint = signal(SignalKind::interrupt())?;
-
-    let server = ScryServer::new(state, executor.clone(), args.exec.server_options());
+    tracing::info!("Scry MCP starting on stdio");
+    let runtime = Runtime::start(&args.runtime, Instance::Stdio).await?;
     // On stdin EOF rmcp lets in-flight calls finish (up to 5 s) before
     // `waiting()` returns, while an MCP client SIGTERMs us after 3 s: a
     // signal ends the session too, and stops the workers faster.
-    let (served, within) = match server.serve(stdio()).await {
+    let (served, within) = match runtime.server().serve(stdio()).await {
         Ok(service) => tokio::select! {
             r = service.waiting() => {
                 tracing::info!("MCP session ended, shutting down");
@@ -190,22 +249,108 @@ pub async fn run_stdio(args: StdioArgs) -> anyhow::Result<()> {
             (Err(e.into()), SHUTDOWN_TIMEOUT)
         }
     };
-
-    // Stop the workers while the runtime still runs, so they are reaped
-    // rather than left to PR_SET_PDEATHSIG and the kernel.
-    let report = executor.shutdown(within).await;
-    if !report.unfinished.is_empty() {
-        tracing::error!(
-            "workers still busy after {within:?}: {}",
-            report.unfinished.join(", ")
-        );
-    }
-
-    if let Some(handle) = gallery_handle {
-        handle.abort();
-    }
-
+    runtime.shutdown(within).await;
     served
+}
+
+/// The socket `serve` uses: `--socket`, or the default under
+/// `$XDG_RUNTIME_DIR`.
+pub fn serve_socket_path(args: &ServeArgs) -> anyhow::Result<PathBuf> {
+    match &args.socket {
+        Some(p) => Ok(p.clone()),
+        None => socket::default_mcp_socket(std::env::var_os("XDG_RUNTIME_DIR").as_deref()),
+    }
+}
+
+/// How long in-flight MCP requests get to finish after SIGINT/SIGTERM.
+const DRAIN: Duration = Duration::from_secs(5);
+/// How long cancelled requests get to answer before connections are cut.
+const CANCEL_GRACE: Duration = Duration::from_secs(2);
+
+/// Run the `serve` verb: MCP over Streamable HTTP on a private Unix socket
+/// until SIGINT or SIGTERM.
+pub async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
+    // Before the socket exists, so a signal sent as soon as it appears is
+    // handled (and the socket removed) rather than killing us.
+    let mut sigterm = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
+    let mut sigint = signal(SignalKind::interrupt()).context("installing SIGINT handler")?;
+
+    let path = serve_socket_path(&args)?;
+    let mcp = socket::bind_private(&path, "MCP socket").await?;
+    let socket_path = mcp.guard.path().to_path_buf();
+    let runtime = Runtime::start(
+        &args.runtime,
+        Instance::Shared {
+            socket: socket_path.clone(),
+        },
+    )
+    .await?;
+
+    let ct = CancellationToken::new();
+    let app = mcp_http::router(runtime.server(), ct.clone());
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut server = tokio::spawn(
+        axum::serve(
+            mcp.listener,
+            app.into_make_service_with_connect_info::<PeerCred>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = stop_rx.await;
+        })
+        .into_future(),
+    );
+    tracing::info!(
+        "Scry MCP serving http://localhost{} on unix socket {} — one namespace, shared by \
+         every client of this socket",
+        mcp_http::MCP_PATH,
+        socket_path.display()
+    );
+
+    let signal_name = tokio::select! {
+        _ = sigterm.recv() => "SIGTERM",
+        _ = sigint.recv() => "SIGINT",
+        result = &mut server => {
+            runtime.shutdown(SHUTDOWN_TIMEOUT).await;
+            match result {
+                Ok(Ok(())) => bail!("the MCP listener on {} stopped unexpectedly", socket_path.display()),
+                Ok(Err(e)) => bail!("the MCP listener on {} failed: {e}", socket_path.display()),
+                Err(e) => bail!("the MCP listener task on {} died: {e}", socket_path.display()),
+            }
+        }
+    };
+    tracing::info!("received {signal_name}, shutting down");
+    // Stop accepting, and let in-flight requests finish for DRAIN. Only then
+    // cancel the rmcp token, which cancels whatever is still running (its
+    // cells are interrupted) so the clients get an answer.
+    let _ = stop_tx.send(());
+    let finished = match tokio::time::timeout(DRAIN, &mut server).await {
+        Ok(result) => Some(result),
+        Err(_) => {
+            tracing::warn!(
+                "MCP requests still running after {}s; cancelling them",
+                DRAIN.as_secs()
+            );
+            ct.cancel();
+            match tokio::time::timeout(CANCEL_GRACE, &mut server).await {
+                Ok(result) => Some(result),
+                Err(_) => {
+                    tracing::warn!("closing the remaining MCP connections");
+                    server.abort();
+                    None
+                }
+            }
+        }
+    };
+    ct.cancel();
+    match finished {
+        Some(Ok(Ok(()))) | None => {}
+        Some(Ok(Err(e))) => tracing::warn!("MCP listener error during shutdown: {e}"),
+        Some(Err(e)) => tracing::warn!("MCP listener task failed during shutdown: {e}"),
+    }
+    runtime.shutdown(SHUTDOWN_TIMEOUT).await;
+    // Removes the socket file, if it is still ours.
+    drop(mcp.guard);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -232,8 +377,8 @@ mod tests {
         let cli = Cli::try_parse_from([
             "scry-mcp",
             "stdio",
-            "--port",
-            "3333",
+            "--gallery",
+            "tcp:[::1]:3333",
             "--output-dir",
             "/tmp/x",
         ])
@@ -241,9 +386,88 @@ mod tests {
         let Command::Stdio(args) = cli.command else {
             panic!("expected stdio");
         };
-        assert_eq!(args.output.port, Some(3333));
-        assert_eq!(args.output.address, "127.0.0.1");
-        assert_eq!(args.output.output_dir, Some(PathBuf::from("/tmp/x")));
+        let output = args.runtime.output;
+        assert_eq!(
+            output.gallery,
+            Some(GallerySpec::Tcp {
+                host: "::1".into(),
+                port: 3333
+            })
+        );
+        assert_eq!(output.output_dir, Some(PathBuf::from("/tmp/x")));
+    }
+
+    #[test]
+    fn serve_verb_shares_the_runtime_flags() {
+        let cli = Cli::try_parse_from([
+            "scry-mcp",
+            "serve",
+            "--socket",
+            "/run/user/1000/s/mcp.sock",
+            "--gallery",
+            "unix:/run/user/1000/s/gallery.sock",
+            "--no-sandbox",
+            "--exec-timeout",
+            "7",
+            "--max-workers",
+            "3",
+            "--output-dir",
+            "/tmp/y",
+        ])
+        .expect("serve with args parses");
+        let Command::Serve(args) = cli.command else {
+            panic!("expected serve");
+        };
+        assert_eq!(
+            serve_socket_path(&args).unwrap(),
+            PathBuf::from("/run/user/1000/s/mcp.sock")
+        );
+        let rt = args.runtime;
+        assert_eq!(
+            rt.output.gallery,
+            Some(GallerySpec::Unix(PathBuf::from(
+                "/run/user/1000/s/gallery.sock"
+            )))
+        );
+        assert_eq!(rt.output.output_dir, Some(PathBuf::from("/tmp/y")));
+        assert!(rt.exec.no_sandbox);
+        assert_eq!(rt.exec.exec_timeout, 7);
+        assert_eq!(rt.exec.max_workers, 3);
+    }
+
+    #[test]
+    fn gallery_spec_errors_reach_the_user() {
+        let err = Cli::try_parse_from(["scry-mcp", "serve", "--gallery", "3333"])
+            .expect_err("a bare port is not a gallery spec");
+        assert!(err.to_string().contains("tcp:HOST:PORT"), "{err}");
+    }
+
+    #[test]
+    fn the_old_gallery_flags_are_gone() {
+        for flag in ["--port", "--address"] {
+            let err = Cli::try_parse_from(["scry-mcp", "stdio", flag, "3333"])
+                .expect_err("old flag must not parse");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn there_is_no_tcp_option_for_mcp() {
+        let help = Cli::command()
+            .find_subcommand_mut("serve")
+            .expect("serve verb")
+            .render_long_help()
+            .to_string();
+        for forbidden in ["--port", "--address", "--listen", "--bind", "--tcp"] {
+            assert!(
+                !help.contains(forbidden),
+                "serve offers {forbidden}: {help}"
+            );
+        }
     }
 
     #[test]
@@ -252,13 +476,16 @@ mod tests {
         let Command::Stdio(args) = cli.command else {
             panic!("expected stdio");
         };
-        assert!(!args.exec.no_sandbox, "sandbox defaults on");
-        assert_eq!(args.exec.exec_timeout, 30);
-        assert_eq!(args.exec.max_workers, 16);
-        let executor = args.exec.executor(PathBuf::from("/bin/false"));
+        assert!(!args.runtime.exec.no_sandbox, "sandbox defaults on");
+        assert_eq!(args.runtime.exec.exec_timeout, 30);
+        assert_eq!(args.runtime.exec.max_workers, 16);
+        let executor = args.runtime.exec.executor(PathBuf::from("/bin/false"));
         assert!(executor.config().sandbox);
         assert_eq!(
-            args.exec.server_options().exec_timeout,
+            args.runtime
+                .exec
+                .server_options(Instance::Stdio)
+                .exec_timeout,
             Duration::from_secs(30)
         );
     }
@@ -278,11 +505,14 @@ mod tests {
         let Command::Stdio(args) = cli.command else {
             panic!("expected stdio");
         };
-        let executor = args.exec.executor(PathBuf::from("/bin/false"));
+        let executor = args.runtime.exec.executor(PathBuf::from("/bin/false"));
         assert!(!executor.config().sandbox);
         assert_eq!(executor.config().max_workers, 2);
         assert_eq!(
-            args.exec.server_options().exec_timeout,
+            args.runtime
+                .exec
+                .server_options(Instance::Stdio)
+                .exec_timeout,
             Duration::from_secs(5)
         );
     }
@@ -299,6 +529,7 @@ mod tests {
         assert!(matches!(cli.command, Command::Worker));
         let help = Cli::command().render_help().to_string();
         assert!(help.contains("stdio"), "{help}");
+        assert!(help.contains("serve"), "{help}");
         assert!(
             !help.contains("worker"),
             "worker verb must not be advertised: {help}"
@@ -307,12 +538,13 @@ mod tests {
 
     #[test]
     fn output_args_are_not_global() {
-        // `--port` belongs to a verb; it must not be accepted before one.
-        // A verb is present here, so the only way this fails is that `--port`
-        // is unknown at the top level. (Without the verb, clap would error for
-        // the missing subcommand whether or not `--port` were global.)
-        let err = Cli::try_parse_from(["scry-mcp", "--port", "3333", "stdio"])
-            .expect_err("--port before the verb must not parse");
+        // `--gallery` belongs to a verb; it must not be accepted before one.
+        // A verb is present here, so the only way this fails is that
+        // `--gallery` is unknown at the top level. (Without the verb, clap
+        // would error for the missing subcommand whether or not it were
+        // global.)
+        let err = Cli::try_parse_from(["scry-mcp", "--gallery", "tcp:127.0.0.1:3333", "stdio"])
+            .expect_err("--gallery before the verb must not parse");
         assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 }

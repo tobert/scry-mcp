@@ -1,0 +1,687 @@
+//! `scry-mcp serve`: MCP over Streamable HTTP on a Unix socket, driven the
+//! way kaijutsu drives it — rmcp's `transport-streamable-http-client-unix-socket`
+//! client at `http://localhost/mcp` — with both the current rmcp (3.16) and
+//! the 3.11.0 client in kaijutsu's deployed builds, and both lifecycles.
+
+mod common;
+
+use common::*;
+use rmcp::model::{ProtocolVersion, Tool};
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::{ClientLifecycleMode, ClientServiceExt, ServiceExt};
+use serde_json::{Value, json};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::time::Duration;
+use tokio::process::Command;
+
+const MCP_URL: &str = "http://localhost/mcp";
+
+fn transport_316(
+    socket: &Path,
+) -> StreamableHttpClientTransport<rmcp::transport::UnixSocketHttpClient> {
+    StreamableHttpClientTransport::from_unix_socket(socket.to_str().unwrap(), MCP_URL)
+}
+
+type Client316 = rmcp::service::RunningService<rmcp::RoleClient, rmcp::model::ClientConfig>;
+
+async fn client_316_initialize(socket: &Path) -> Client316 {
+    tokio::time::timeout(
+        SERVE_DEADLINE,
+        client_config(ProtocolVersion::V_2025_11_25).serve(transport_316(socket)),
+    )
+    .await
+    .expect("initialize timed out")
+    .expect("initialize over the unix socket")
+}
+
+async fn client_316_discover(socket: &Path) -> Client316 {
+    tokio::time::timeout(
+        SERVE_DEADLINE,
+        client_config(ProtocolVersion::LATEST).serve_with_lifecycle(
+            transport_316(socket),
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            },
+        ),
+    )
+    .await
+    .expect("discover timed out")
+    .expect("server/discover over the unix socket")
+}
+
+fn assert_whiteboard_result(result: &Value, board: &str) {
+    assert!(!is_error(result), "{result}");
+    assert!(
+        result["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["type"] == "image" && c["mimeType"] == "image/png"),
+        "{result}"
+    );
+    assert!(
+        result_text(result).contains(&format!("Board: {board}")),
+        "{result}"
+    );
+}
+
+async fn round_trip_316(client: Client316, board: &str) {
+    let run = async {
+        let tools: Vec<Tool> = client.list_all_tools().await.expect("tools/list");
+        let names: Vec<_> = tools.iter().map(|t| t.name.to_string()).collect();
+        assert_eq!(names, ["whiteboard", "whiteboard_list"]);
+        let result = to_json(
+            &client
+                .call_tool(whiteboard_call(board, VALID_SVG_CODE))
+                .await
+                .expect("tools/call"),
+        );
+        assert_whiteboard_result(&result, board);
+    };
+    tokio::time::timeout(SERVE_DEADLINE, run)
+        .await
+        .expect("round trip timed out");
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn rmcp_316_initialize_2025_11_25_round_trip() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    let _serve = ServeProcess::start(&socket, &[]).await;
+    let client = client_316_initialize(&socket).await;
+    let info = client.peer_info().expect("server info");
+    assert_eq!(info.protocol_version, ProtocolVersion::V_2025_11_25);
+    assert_eq!(info.server_info.as_ref().unwrap().name, "scry-mcp");
+    round_trip_316(client, "init316").await;
+}
+
+#[tokio::test]
+async fn rmcp_316_discover_2026_07_28_round_trip() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    let _serve = ServeProcess::start(&socket, &[]).await;
+    let client = client_316_discover(&socket).await;
+    let info = client.peer_info().expect("server info");
+    assert_eq!(info.protocol_version, ProtocolVersion::V_2026_07_28);
+    round_trip_316(client, "disc316").await;
+}
+
+// --- rmcp 3.11.0 (kaijutsu's deployed client) ---------------------------------
+
+mod rmcp311 {
+    use super::*;
+    use rmcp_311::model as m;
+    use rmcp_311::{ClientServiceExt as _, ServiceExt as _};
+
+    pub type Client = rmcp_311::service::RunningService<rmcp_311::RoleClient, m::ClientConfig>;
+
+    fn config(version: m::ProtocolVersion) -> m::ClientConfig {
+        m::ClientConfig::new(
+            m::ClientCapabilities::default(),
+            m::Implementation::new("scry-mcp-tests-rmcp311", "0"),
+        )
+        .with_protocol_version(version)
+    }
+
+    fn transport(
+        socket: &Path,
+    ) -> rmcp_311::transport::StreamableHttpClientTransport<rmcp_311::transport::UnixSocketHttpClient>
+    {
+        rmcp_311::transport::StreamableHttpClientTransport::from_unix_socket(
+            socket.to_str().unwrap(),
+            MCP_URL,
+        )
+    }
+
+    pub async fn initialize(socket: &Path) -> Client {
+        tokio::time::timeout(
+            SERVE_DEADLINE,
+            config(m::ProtocolVersion::V_2025_11_25).serve(transport(socket)),
+        )
+        .await
+        .expect("3.11 initialize timed out")
+        .expect("3.11 initialize over the unix socket")
+    }
+
+    pub async fn discover(socket: &Path) -> Client {
+        tokio::time::timeout(
+            SERVE_DEADLINE,
+            config(m::ProtocolVersion::LATEST).serve_with_lifecycle(
+                transport(socket),
+                rmcp_311::ClientLifecycleMode::Discover {
+                    preferred_versions: vec![m::ProtocolVersion::V_2026_07_28],
+                },
+            ),
+        )
+        .await
+        .expect("3.11 discover timed out")
+        .expect("3.11 server/discover over the unix socket")
+    }
+
+    pub async fn round_trip(client: Client, board: &str) {
+        let run = async {
+            let names: Vec<String> = client
+                .list_all_tools()
+                .await
+                .expect("tools/list")
+                .into_iter()
+                .map(|t| t.name.to_string())
+                .collect();
+            assert_eq!(names, ["whiteboard", "whiteboard_list"]);
+            let Value::Object(args) = json!({ "name": board, "code": VALID_SVG_CODE }) else {
+                unreachable!()
+            };
+            let result = client
+                .call_tool(m::CallToolRequestParams::new("whiteboard").with_arguments(args))
+                .await
+                .expect("tools/call");
+            let result = serde_json::to_value(&result).unwrap();
+            assert_whiteboard_result(&result, board);
+        };
+        tokio::time::timeout(SERVE_DEADLINE, run)
+            .await
+            .expect("3.11 round trip timed out");
+        client.cancel().await.expect("cancel");
+    }
+
+    pub fn version(client: &Client) -> String {
+        client
+            .peer_info()
+            .expect("server info")
+            .protocol_version
+            .to_string()
+    }
+}
+
+#[tokio::test]
+async fn rmcp_311_initialize_2025_11_25_round_trip() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    let _serve = ServeProcess::start(&socket, &[]).await;
+    let client = rmcp311::initialize(&socket).await;
+    assert_eq!(rmcp311::version(&client), "2025-11-25");
+    rmcp311::round_trip(client, "init311").await;
+}
+
+#[tokio::test]
+async fn rmcp_311_discover_2026_07_28_round_trip() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    let _serve = ServeProcess::start(&socket, &[]).await;
+    let client = rmcp311::discover(&socket).await;
+    assert_eq!(rmcp311::version(&client), "2026-07-28");
+    rmcp311::round_trip(client, "disc311").await;
+}
+
+// --- one namespace per process ---------------------------------------------------
+
+/// Amy: "a scry process has one namespace." Two separate clients (separate
+/// connections, different rmcp versions and lifecycles) see the same Python
+/// state and the same boards.
+#[tokio::test]
+async fn clients_of_one_socket_share_one_namespace() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    let _serve = ServeProcess::start(&socket, &[]).await;
+
+    let a = client_316_discover(&socket).await;
+    let b = client_316_initialize(&socket).await;
+    let run = async {
+        let set = to_json(
+            &a.call_tool(whiteboard_call("shared", "x = 41"))
+                .await
+                .expect("A sets x"),
+        );
+        assert!(!is_error(&set), "{set}");
+        let read = to_json(
+            &b.call_tool(whiteboard_call("shared", "print(x + 1)"))
+                .await
+                .expect("B reads x"),
+        );
+        assert!(!is_error(&read), "B must see A's x: {read}");
+        assert!(result_text(&read).contains("42"), "{read}");
+
+        // And a third client, on kaijutsu's deployed rmcp, sees it too.
+        let c = rmcp311::initialize(&socket).await;
+        let Value::Object(args) = json!({ "name": "shared", "code": "print(x * 2)" }) else {
+            unreachable!()
+        };
+        let r = c
+            .call_tool(
+                rmcp_311::model::CallToolRequestParams::new("whiteboard").with_arguments(args),
+            )
+            .await
+            .expect("C reads x");
+        let r = serde_json::to_value(&r).unwrap();
+        assert!(result_text(&r).contains("82"), "{r}");
+        c.cancel().await.expect("cancel");
+
+        // Boards are shared as well as Python state.
+        let list = to_json(
+            &b.call_tool(rmcp::model::CallToolRequestParams::new("whiteboard_list"))
+                .await
+                .expect("whiteboard_list"),
+        );
+        assert!(result_text(&list).contains("Board: shared"), "{list}");
+    };
+    tokio::time::timeout(SERVE_DEADLINE, run)
+        .await
+        .expect("shared namespace test timed out");
+    a.cancel().await.expect("cancel");
+    b.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn instructions_say_the_instance_is_shared_and_name_the_socket() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    let _serve = ServeProcess::start(&socket, &["--no-sandbox"]).await;
+    let client = client_316_discover(&socket).await;
+    let instructions = client
+        .peer_info()
+        .unwrap()
+        .instructions
+        .clone()
+        .expect("instructions");
+    assert!(instructions.contains("Instance: SHARED"), "{instructions}");
+    assert!(
+        instructions.contains(socket.to_str().unwrap()),
+        "names the socket: {instructions}"
+    );
+    assert!(
+        instructions.contains("Python sandbox: OFF"),
+        "{instructions}"
+    );
+    let tools = client.list_all_tools().await.expect("tools/list");
+    let wb = tools.iter().find(|t| t.name == "whiteboard").unwrap();
+    let desc = wb.description.as_deref().unwrap();
+    assert!(desc.contains("Instance: SHARED"), "{desc}");
+    client.cancel().await.expect("cancel");
+}
+
+// --- raw HTTP: what non-MCP clients and browsers get -------------------------------
+
+fn initialize_body() -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "raw", "version": "0" }
+        }
+    }))
+    .unwrap()
+}
+
+const POST_HEADERS: &[(&str, &str)] = &[
+    ("Content-Type", "application/json"),
+    ("Accept", "application/json, text/event-stream"),
+];
+
+#[tokio::test]
+async fn raw_http_checks_method_origin_and_host() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    let _serve = ServeProcess::start(&socket, &[]).await;
+    let body = initialize_body();
+    let with = |extra: &[(&'static str, &'static str)]| {
+        let mut h = POST_HEADERS.to_vec();
+        h.extend_from_slice(extra);
+        h
+    };
+
+    // Control: a plain POST with Host: localhost succeeds, so the refusals
+    // below are about the header under test and nothing else.
+    let ok = http_unix(
+        &socket,
+        "POST",
+        "/mcp",
+        &with(&[("Host", "localhost")]),
+        &body,
+    )
+    .await;
+    assert_eq!(ok.status, 200, "{}", ok.text());
+    assert!(ok.text().contains("\"serverInfo\""), "{}", ok.text());
+    assert!(
+        ok.header("Mcp-Session-Id").is_none(),
+        "stateless: no session id ({:?})",
+        ok.headers
+    );
+
+    // Any port on a loopback name is fine (e.g. after an ssh -L or socat hop).
+    let port = http_unix(
+        &socket,
+        "POST",
+        "/mcp",
+        &with(&[("Host", "localhost:8080")]),
+        &body,
+    )
+    .await;
+    assert_eq!(port.status, 200, "{}", port.text());
+
+    let get = http_unix(&socket, "GET", "/mcp", &[("Host", "localhost")], b"").await;
+    assert_eq!(get.status, 405, "GET /mcp: {}", get.text());
+
+    let origin = http_unix(
+        &socket,
+        "POST",
+        "/mcp",
+        &with(&[("Host", "localhost"), ("Origin", "http://localhost")]),
+        &body,
+    )
+    .await;
+    assert_eq!(
+        origin.status,
+        403,
+        "any Origin is refused: {}",
+        origin.text()
+    );
+
+    let evil = http_unix(
+        &socket,
+        "POST",
+        "/mcp",
+        &with(&[("Host", "evil.example")]),
+        &body,
+    )
+    .await;
+    assert_eq!(evil.status, 403, "foreign Host is refused: {}", evil.text());
+
+    let elsewhere = http_unix(&socket, "POST", "/", &with(&[("Host", "localhost")]), &body).await;
+    assert_eq!(elsewhere.status, 404, "MCP lives only at /mcp");
+}
+
+// --- socket lifecycle and safety -------------------------------------------------
+
+fn serve_cmd(socket: &Path) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.arg("serve").arg("--socket").arg(socket);
+    cmd
+}
+
+#[tokio::test]
+async fn socket_is_0600_in_a_created_0700_directory() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let sub = dir.path().join("scry");
+    let socket = sub.join("mcp.sock");
+    let _serve = ServeProcess::start(&socket, &[]).await;
+    let dir_meta = std::fs::metadata(&sub).unwrap();
+    assert_eq!(
+        dir_meta.permissions().mode() & 0o7777,
+        0o700,
+        "created dir mode"
+    );
+    let meta = std::fs::symlink_metadata(&socket).unwrap();
+    assert!(meta.file_type().is_socket());
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o600, "socket mode");
+}
+
+#[tokio::test]
+async fn default_socket_is_under_xdg_runtime_dir() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let mut cmd = Command::new(BIN);
+    cmd.arg("serve").env("XDG_RUNTIME_DIR", dir.path());
+    let socket = dir.path().join("scry").join("mcp.sock");
+    let _serve = ServeProcess::start_cmd(cmd, &socket).await;
+    assert!(socket.exists());
+}
+
+#[tokio::test]
+async fn no_socket_and_no_xdg_runtime_dir_is_an_error() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let mut cmd = Command::new(BIN);
+    cmd.arg("serve").env_remove("XDG_RUNTIME_DIR");
+    let (status, stderr) = serve_expecting_failure(cmd).await;
+    assert!(!status.success());
+    assert!(stderr.contains("XDG_RUNTIME_DIR is not set"), "{stderr}");
+    assert!(stderr.contains("--socket"), "{stderr}");
+}
+
+#[tokio::test]
+async fn second_server_on_a_live_socket_refuses_to_start() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    let _first = ServeProcess::start(&socket, &[]).await;
+    let ino = std::fs::symlink_metadata(&socket).unwrap().ino();
+
+    let (status, stderr) = serve_expecting_failure(serve_cmd(&socket)).await;
+    assert!(!status.success());
+    assert!(stderr.contains("already serving"), "{stderr}");
+    assert!(
+        stderr.contains(socket.to_str().unwrap()),
+        "names the path: {stderr}"
+    );
+
+    // The first server's socket is untouched and still answers.
+    assert_eq!(std::fs::symlink_metadata(&socket).unwrap().ino(), ino);
+    let client = client_316_discover(&socket).await;
+    client.cancel().await.expect("cancel");
+}
+
+/// The lock beside the socket is what makes check-unlink-bind safe: while
+/// someone holds it, serve refuses even a stale socket.
+#[tokio::test]
+async fn held_lock_blocks_a_second_server() {
+    let _wd = Watchdog::new(WATCHDOG);
+    use std::os::fd::AsRawFd;
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    let lock = std::fs::File::create(dir.path().join("mcp.sock.lock")).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+
+    let (status, stderr) = serve_expecting_failure(serve_cmd(&socket)).await;
+    assert!(!status.success());
+    assert!(stderr.contains("mcp.sock.lock is held"), "{stderr}");
+    assert!(
+        std::fs::symlink_metadata(&socket)
+            .unwrap()
+            .file_type()
+            .is_socket(),
+        "the stale socket was left alone while the lock was held"
+    );
+}
+
+/// Two servers racing for one stale socket: exactly one wins, and the
+/// winner's socket is the one at the path. (Timing-dependent; the
+/// deterministic check of the lock is `held_lock_blocks_a_second_server`.)
+#[tokio::test]
+async fn racing_servers_on_a_stale_socket_cannot_both_bind() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+
+    let spawn = || {
+        let mut cmd = serve_cmd(&socket);
+        cmd.env("RUST_LOG", "scry_mcp=info")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        cmd.spawn().expect("spawn serve")
+    };
+    let mut a = spawn();
+    let mut b = spawn();
+    // The loser exits with an error; the winner keeps running.
+    let loser = tokio::time::timeout(SERVE_DEADLINE, async {
+        tokio::select! {
+            s = a.wait() => ("a", s.unwrap()),
+            s = b.wait() => ("b", s.unwrap()),
+        }
+    })
+    .await
+    .expect("one of two racing servers must give up");
+    assert!(!loser.1.success(), "{loser:?}");
+    let winner = if loser.0 == "a" { &mut b } else { &mut a };
+    assert!(
+        winner.try_wait().unwrap().is_none(),
+        "the winner keeps serving"
+    );
+    let client = client_316_discover(&socket).await;
+    client.cancel().await.expect("cancel");
+}
+
+/// SIGTERM drains: a cell already running when the signal arrives finishes
+/// and its client gets the result.
+#[tokio::test]
+async fn sigterm_lets_a_running_call_finish() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    let mut serve = ServeProcess::start(&socket, &["--no-sandbox"]).await;
+    let client = client_316_discover(&socket).await;
+    let peer = client.peer().clone();
+    let call = tokio::spawn(async move {
+        peer.call_tool(whiteboard_call(
+            "slow",
+            "import time\ntime.sleep(1.5)\nprint('finished after sigterm')",
+        ))
+        .await
+    });
+    // Wait until the cell is running (its worker exists), then signal.
+    let pid = serve.pid();
+    assert!(
+        eventually(Duration::from_secs(10), || children_of(pid).len() == 1).await,
+        "worker never started"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let status = serve.signal_and_wait(libc::SIGTERM).await;
+    assert!(status.success(), "{status}");
+    let result = to_json(
+        &tokio::time::timeout(SERVE_DEADLINE, call)
+            .await
+            .expect("call timed out")
+            .expect("join")
+            .expect("the in-flight call gets its answer"),
+    );
+    assert!(!is_error(&result), "{result}");
+    assert!(
+        result_text(&result).contains("finished after sigterm"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn stale_socket_is_replaced() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    // Bind and drop: the file stays, nothing listens.
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    assert!(
+        std::fs::symlink_metadata(&socket)
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
+
+    let serve = ServeProcess::start(&socket, &[]).await;
+    serve.wait_for_log("removed stale MCP socket").await;
+    let client = client_316_discover(&socket).await;
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn non_socket_at_the_path_is_refused_and_left_alone() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    std::fs::write(&socket, "precious").unwrap();
+
+    let (status, stderr) = serve_expecting_failure(serve_cmd(&socket)).await;
+    assert!(!status.success());
+    assert!(stderr.contains("is not a socket"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&socket).unwrap(), "precious");
+}
+
+#[tokio::test]
+async fn group_writable_parent_directory_is_refused() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+    let socket = dir.path().join("mcp.sock");
+
+    let (status, stderr) = serve_expecting_failure(serve_cmd(&socket)).await;
+    assert!(!status.success());
+    assert!(stderr.contains("writable by group or others"), "{stderr}");
+    assert!(!socket.exists(), "nothing was bound");
+}
+
+/// SIGTERM: the socket is removed and the Python workers stop; exit status 0.
+#[tokio::test]
+async fn sigterm_removes_the_socket_and_stops_workers() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    let mut serve = ServeProcess::start(&socket, &[]).await;
+    let client = client_316_discover(&socket).await;
+    let r = to_json(
+        &client
+            .call_tool(whiteboard_call("w", "x = 1"))
+            .await
+            .expect("tools/call"),
+    );
+    assert!(!is_error(&r), "{r}");
+    client.cancel().await.expect("cancel");
+    let workers = children_of(serve.pid());
+    assert_eq!(workers.len(), 1, "one worker: {workers:?}");
+
+    let status = serve.signal_and_wait(libc::SIGTERM).await;
+    assert!(status.success(), "{status}\n{}", serve.stderr());
+    assert!(
+        std::fs::symlink_metadata(&socket).is_err(),
+        "socket must be removed on SIGTERM"
+    );
+    for pid in workers {
+        assert!(
+            eventually(Duration::from_secs(5), || pid_not_running(pid)).await,
+            "worker {pid} survived shutdown"
+        );
+    }
+    assert!(
+        serve.stderr().contains("received SIGTERM"),
+        "{}",
+        serve.stderr()
+    );
+}
+
+/// A socket that was replaced while we ran is not ours to remove.
+#[tokio::test]
+async fn shutdown_leaves_a_replaced_socket_alone() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    let mut serve = ServeProcess::start(&socket, &[]).await;
+    std::fs::remove_file(&socket).unwrap();
+    let _imposter = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+    let status = serve.signal_and_wait(libc::SIGINT).await;
+    assert!(status.success(), "{status}\n{}", serve.stderr());
+    assert!(
+        std::fs::symlink_metadata(&socket).is_ok(),
+        "another socket now at the path must survive our shutdown"
+    );
+    assert!(
+        serve.stderr().contains("no longer the socket"),
+        "{}",
+        serve.stderr()
+    );
+}

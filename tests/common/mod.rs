@@ -341,3 +341,253 @@ impl Drop for FakeWorker {
         let _ = std::fs::remove_file(&self.path);
     }
 }
+
+// --- `scry-mcp serve` over a Unix socket -------------------------------------
+
+/// Upper bound for any single wait on a child process or socket.
+pub const SERVE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// A private (0700) scratch directory, short enough for sun_path.
+pub fn private_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("scry")
+        .tempdir()
+        .expect("create temp dir")
+}
+
+/// A running `scry-mcp serve`, killed on drop. Its stderr is collected.
+pub struct ServeProcess {
+    pub child: tokio::process::Child,
+    pub socket: std::path::PathBuf,
+    stderr: Arc<std::sync::Mutex<String>>,
+}
+
+impl ServeProcess {
+    /// `scry-mcp serve --socket <socket> <extra...>`, ready to accept.
+    pub async fn start(socket: &std::path::Path, extra: &[&str]) -> Self {
+        let mut cmd = tokio::process::Command::new(BIN);
+        cmd.arg("serve").arg("--socket").arg(socket).args(extra);
+        Self::start_cmd(cmd, socket).await
+    }
+
+    /// Spawn `cmd` (a `serve` invocation) and wait until `socket` accepts.
+    pub async fn start_cmd(mut cmd: tokio::process::Command, socket: &std::path::Path) -> Self {
+        cmd.env("RUST_LOG", "scry_mcp=info")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().expect("spawn scry-mcp serve");
+        let stderr = Arc::new(std::sync::Mutex::new(String::new()));
+        let mut pipe = child.stderr.take().expect("piped stderr");
+        let sink = stderr.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(&mut pipe).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                eprintln!("[serve] {line}");
+                let mut s = sink.lock().unwrap();
+                s.push_str(&line);
+                s.push('\n');
+            }
+        });
+        let mut me = Self {
+            child,
+            socket: socket.to_path_buf(),
+            stderr,
+        };
+        let end = tokio::time::Instant::now() + SERVE_DEADLINE;
+        loop {
+            if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+                return me;
+            }
+            if let Some(status) = me.child.try_wait().expect("try_wait") {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                panic!(
+                    "scry-mcp serve exited ({status}) before its socket was ready:\n{}",
+                    me.stderr()
+                );
+            }
+            assert!(
+                tokio::time::Instant::now() < end,
+                "socket {} never became ready:\n{}",
+                socket.display(),
+                me.stderr()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    pub fn stderr(&self) -> String {
+        self.stderr.lock().unwrap().clone()
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id().expect("serve pid")
+    }
+
+    /// Wait (bounded) for stderr to contain `needle`.
+    pub async fn wait_for_log(&self, needle: &str) -> String {
+        let ok = eventually(SERVE_DEADLINE, || self.stderr().contains(needle)).await;
+        assert!(ok, "never logged {needle:?}:\n{}", self.stderr());
+        self.stderr()
+    }
+
+    /// Send `sig` and wait (bounded) for exit.
+    pub async fn signal_and_wait(&mut self, sig: libc::c_int) -> std::process::ExitStatus {
+        unsafe { libc::kill(self.pid() as libc::pid_t, sig) };
+        tokio::time::timeout(SERVE_DEADLINE, self.child.wait())
+            .await
+            .expect("serve did not exit after the signal")
+            .expect("wait")
+    }
+}
+
+/// Run a `serve` invocation that is expected to fail; return (status, stderr).
+pub async fn serve_expecting_failure(
+    mut cmd: tokio::process::Command,
+) -> (std::process::ExitStatus, String) {
+    cmd.env("RUST_LOG", "scry_mcp=info")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(SERVE_DEADLINE, cmd.output())
+        .await
+        .expect("serve should fail promptly, not keep running")
+        .expect("run scry-mcp serve");
+    (
+        out.status,
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// A minimal HTTP/1.1 response.
+#[derive(Debug)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// One request on a fresh connection (`Connection: close`), by hand, so
+/// tests control every header. `headers` must include `Host` if wanted.
+pub async fn http_on<S>(
+    mut stream: S,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> HttpResponse
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut req = format!("{method} {target} HTTP/1.1\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+    let io = async {
+        stream.write_all(req.as_bytes()).await?;
+        stream.write_all(body).await?;
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await?;
+        Ok::<_, std::io::Error>(raw)
+    };
+    let raw = tokio::time::timeout(SERVE_DEADLINE, io)
+        .await
+        .expect("HTTP exchange timed out")
+        .expect("HTTP exchange");
+    parse_http_response(&raw, method == "HEAD")
+}
+
+pub async fn http_unix(
+    socket: &std::path::Path,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> HttpResponse {
+    let stream = tokio::net::UnixStream::connect(socket)
+        .await
+        .unwrap_or_else(|e| panic!("connect {}: {e}", socket.display()));
+    http_on(stream, method, target, headers, body).await
+}
+
+pub async fn http_tcp(
+    addr: &str,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> HttpResponse {
+    let stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect {addr}: {e}"));
+    http_on(stream, method, target, headers, body).await
+}
+
+fn parse_http_response(raw: &[u8], head_only: bool) -> HttpResponse {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or_else(|| panic!("no header end in {:?}", String::from_utf8_lossy(raw)));
+    let head = std::str::from_utf8(&raw[..split]).expect("ASCII headers");
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().expect("status line");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("bad status line {status_line:?}"));
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect();
+    let mut body = raw[split + 4..].to_vec();
+    let chunked = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && v.eq_ignore_ascii_case("chunked")
+    });
+    if chunked && !head_only {
+        body = dechunk(&body);
+    }
+    HttpResponse {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn dechunk(mut data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let eol = data
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .expect("chunk size line");
+        let size_str = std::str::from_utf8(&data[..eol]).expect("chunk size");
+        let size = usize::from_str_radix(size_str.split(';').next().unwrap().trim(), 16)
+            .expect("hex chunk size");
+        data = &data[eol + 2..];
+        if size == 0 {
+            return out;
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[size + 2..];
+    }
+}

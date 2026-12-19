@@ -4,14 +4,41 @@ scry-mcp is an MCP built in rust with two tools: `whiteboard()` and `whiteboard_
 A whiteboard call includes python code for generating SVG, run in a per-board worker process. An optional `alt` parameter
 is embedded as `<desc>` in the SVG and as an iTXt Description chunk in the PNG.
 
-Run it with a verb: `scry-mcp stdio` serves MCP on stdin/stdout. A bare `scry-mcp`
-prints help and exits non-zero. The server negotiates both the 2025-11-25 `initialize`
+Run it with a verb: `scry-mcp stdio` serves MCP on stdin/stdout; `scry-mcp serve` serves
+MCP over Streamable HTTP at `/mcp` on a Unix socket (`--socket`, default
+`$XDG_RUNTIME_DIR/scry/mcp.sock`; no fallback if unset). A bare `scry-mcp` prints help and
+exits non-zero. There is no TCP listener for MCP, on purpose (Amy: "never. let someone talk
+us into it later"); don't add one.
+
+`serve` (`src/cli.rs`, `src/mcp_http.rs`) runs rmcp's `StreamableHttpService` stateless with
+JSON responses. Its factory hands out clones of one `ScryServer`, so every client of the
+socket shares one namespace (Amy: "a scry process has one namespace"); never build fresh
+state per request or per client. Any `Origin` header gets 403, and so does any non-loopback
+`Host`. `src/socket.rs` holds the socket rules shared with `unix:` galleries: the parent dir
+is ours and not group/world-writable (created 0700), `PATH.lock` is flocked for the process
+lifetime (makes check-unlink-bind race-free), the socket is 0600, a peer whose
+`SO_PEERCRED` uid isn't our euid gets 403, a live socket means refuse to start, a stale one
+is replaced, a non-socket is never touched, and on shutdown the socket is unlinked only if
+it is still our inode. The instructions and whiteboard description state the instance
+posture (`server::Instance`: shared + socket path, or private stdio), the sandbox state,
+and the retention.
+
+The gallery (`--gallery tcp:HOST:PORT|unix:PATH`, `src/gallery.rs`) has its own listener and
+router. Its state is `board::BoardsView`, a read-only view of the board store with no path
+to the executor. It allows GET/HEAD only, checks `Host` against loopback names plus the bind
+host, and sends a CSP on every response. Pages load `/gallery/app.js` and `/gallery/style.css`,
+so keep inline script and inline event handlers out of them. Raw SVG gets `SVG_CSP` (sandbox). The server negotiates both the 2025-11-25 `initialize`
 handshake and the 2026-07-28 stateless `server/discover` lifecycle; don't pin a protocol
 version in `get_info()`.
 
 The crate is a library (`src/lib.rs`) plus a thin CLI (`src/main.rs`, verbs in `src/cli.rs`).
 Integration tests in `tests/` drive `ScryServer` in-process over `tokio::io::duplex` and the
-real binary over stdio.
+real binary over stdio and over the Unix socket (`tests/serve_uds.rs`, using rmcp's
+unix-socket client, the code path kaijutsu uses). `rmcp_311` is rmcp 3.11.0 (kaijutsu's
+deployed version) pulled from its git release tag. Cargo allows only one semver-compatible
+version of a crate per source, so it can't come from crates.io beside 3.16. Keep that test
+until kaijutsu's deployed builds move on. `tests/common` has `ServeProcess` and a hand-rolled
+HTTP/1.1 client (`http_unix`/`http_tcp`) for header-level tests.
 
 Python never runs in the server process; pyo3's `auto-initialize` is off, so an accidental
 `Python::attach` there panics. Each notebook (today, each whiteboard board) has its own worker

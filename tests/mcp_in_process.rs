@@ -308,6 +308,7 @@ async fn call(client: &Client, board: &str, code: &str) -> Value {
 fn fast_options(secs: u64) -> ServerOptions {
     ServerOptions {
         exec_timeout: Duration::from_secs(secs),
+        ..ServerOptions::default()
     }
 }
 
@@ -357,6 +358,65 @@ async fn tool_description_and_instructions_state_the_sandbox_posture() {
             }
             assert!(text.contains("7s"), "states the cell timeout: {text}");
         }
+        client.cancel().await.expect("cancel");
+    }
+}
+
+/// Astra (kaijutsu): make the "shared, retained, unsandboxed status obvious
+/// before use". Both the instructions and the tool description say who
+/// shares the instance, naming the socket.
+#[tokio::test]
+async fn tool_description_and_instructions_state_the_instance_posture() {
+    let _wd = Watchdog::new(WATCHDOG);
+    use scry_mcp::board::{AppState, GalleryLocation};
+    use scry_mcp::server::{Instance, ScryServer};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    let socket = PathBuf::from("/run/user/1000/scry/team.sock");
+    let shared = ServerOptions {
+        instance: Instance::Shared {
+            socket: socket.clone(),
+        },
+        ..fast_options(7)
+    };
+    for (options, shared_expected) in [(fast_options(7), false), (shared, true)] {
+        let gallery = GalleryLocation::Unix {
+            socket: PathBuf::from("/run/user/1000/scry/gallery.sock"),
+        };
+        let server = ScryServer::new(
+            AppState::new(Some(gallery), None),
+            Arc::new(executor(worker_config())),
+            options,
+        );
+        let client = client_for(server).await;
+        let tools = client.list_all_tools().await.expect("tools/list");
+        let wb = tools.iter().find(|t| t.name == "whiteboard").unwrap();
+        let desc = wb.description.as_deref().unwrap().to_string();
+        let instructions = client
+            .peer_info()
+            .unwrap()
+            .instructions
+            .clone()
+            .unwrap_or_default();
+        for text in [&desc, &instructions] {
+            if shared_expected {
+                assert!(text.contains("Instance: SHARED"), "{text}");
+                assert!(text.contains("/run/user/1000/scry/team.sock"), "{text}");
+                assert!(text.contains("private material"), "{text}");
+            } else {
+                assert!(text.contains("private to this client (stdio)"), "{text}");
+                assert!(!text.contains("SHARED"), "{text}");
+            }
+        }
+        assert!(
+            instructions.contains("gallery.sock"),
+            "instructions name the gallery: {instructions}"
+        );
+        assert!(
+            instructions.contains("in memory until the server exits"),
+            "instructions state retention: {instructions}"
+        );
         client.cancel().await.expect("cancel");
     }
 }

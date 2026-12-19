@@ -1,5 +1,5 @@
 use crate::board::{
-    Board, BoardEvent, BoardEventType, SharedState, Snapshot, sanitize_filename,
+    AppState, Board, BoardEvent, BoardEventType, SharedState, Snapshot, sanitize_filename,
     validate_board_name,
 };
 use crate::exec::{
@@ -16,6 +16,7 @@ use rmcp::schemars;
 use rmcp::service::RequestContext;
 use rmcp::{RoleServer, ServerHandler};
 use rmcp::{tool, tool_handler, tool_router};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,14 +47,66 @@ pub struct WhiteboardParams {
 pub struct ServerOptions {
     /// Deadline for each whiteboard cell.
     pub exec_timeout: Duration,
+    /// Who else uses this instance; stated to models before they use it.
+    pub instance: Instance,
 }
 
 impl Default for ServerOptions {
     fn default() -> Self {
         Self {
             exec_timeout: Duration::from_secs(30),
+            instance: Instance::Stdio,
         }
     }
+}
+
+/// How many clients share this server's boards and Python state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Instance {
+    /// One client, over stdin/stdout.
+    Stdio,
+    /// Every client of this Unix socket shares one namespace.
+    Shared { socket: PathBuf },
+}
+
+impl Instance {
+    /// One or two sentences for the model: who shares this instance.
+    pub fn posture(&self) -> String {
+        match self {
+            Instance::Stdio => "Instance: private to this client (stdio); boards and Python \
+                                state are not shared with other MCP clients."
+                .to_string(),
+            Instance::Shared { socket } => format!(
+                "Instance: SHARED. This server listens on unix socket {}, and every client \
+                 connected to it uses the same boards and the same Python state: other agents \
+                 can see and change what you run and draw here, and you will see theirs. Do \
+                 not put private material (secrets, credentials, personal data) on this \
+                 instance.",
+                socket.display()
+            ),
+        }
+    }
+}
+
+/// Where outputs go besides the tool result, and how long state lives.
+fn retention_posture(state: &AppState) -> String {
+    let mut s = String::from(
+        "Boards and Python state live in memory until the server exits; nothing is reloaded \
+         after a restart.",
+    );
+    if let Some(gallery) = &state.gallery {
+        s.push_str(&format!(
+            " Boards are viewable in the gallery: {}.",
+            gallery.describe()
+        ));
+    }
+    if let Some(dir) = &state.output_dir {
+        s.push_str(&format!(
+            " Each render is also written to {} as <board>.png and <board>.svg.",
+            dir.display()
+        ));
+    }
+    s
 }
 
 #[derive(Clone)]
@@ -91,10 +144,11 @@ impl ScryServer {
     pub fn new(state: SharedState, executor: Arc<dyn Executor>, options: ServerOptions) -> Self {
         let mut tool_router = Self::tool_router();
         let description = format!(
-            "{} {} Each board runs in its own Python worker process; a cell running longer \
+            "{} {} {} Each board runs in its own Python worker process; a cell running longer \
              than {}s is interrupted (KeyboardInterrupt), and if it doesn't stop the worker is \
              killed and the board's Python state is lost (the next call says so).",
             WHITEBOARD_DESCRIPTION,
+            options.instance.posture(),
             sandbox_posture(executor.sandboxed()),
             options.exec_timeout.as_secs(),
         );
@@ -358,7 +412,7 @@ impl ScryServer {
 
         let mut header = format!("Board: {name}\nSize: {w}x{h}");
         if let Some(url) = self.state.board_url(&name) {
-            header.push_str(&format!("\nURL: {url}"));
+            header.push_str(&format!("\nGallery: {url}"));
         }
         if let Some(ref p) = png_path {
             header.push_str(&format!("\nPNG: {}", p.display()));
@@ -430,7 +484,7 @@ impl ScryServer {
                 b.name, b.width, b.height, b.created, b.updated, b.history_len,
             );
             if let Some(ref url) = b.url {
-                info.push_str(&format!("\nURL: {url}"));
+                info.push_str(&format!("\nGallery: {url}"));
             }
             if !b.alt.is_empty() {
                 info.push_str(&format!("\nAlt: {}", b.alt));
@@ -463,14 +517,16 @@ impl ServerHandler for ScryServer {
                 "Scry: computational scrying glass. Use 'whiteboard' to execute Python code \
                  that generates SVG visuals. Call svg('<svg>...</svg>') in your code to render. \
                  Variables persist per board; each board has its own Python worker process. \
-                 Cells are interrupted after {}s. {}",
+                 Cells are interrupted after {}s.\n\n{}\n{}\n{}",
                 self.options.exec_timeout.as_secs(),
+                self.options.instance.posture(),
                 sandbox_posture(self.executor.sandboxed()),
+                retention_posture(&self.state),
             ))
     }
 }
 
-const WHITEBOARD_DESCRIPTION: &str = "Execute Python code to generate SVG visuals on a named board. Call svg('<svg>...</svg>') in your code to set the board's SVG content, which gets rendered to PNG automatically. Variables persist between calls to the same board. Optional `alt` parameter provides accessible text — embedded as <desc> in the SVG and as iTXt metadata in the PNG, and surfaced last in tool output for easy copy/paste. Returns the rendered PNG image and a gallery URL.";
+const WHITEBOARD_DESCRIPTION: &str = "Execute Python code to generate SVG visuals on a named board. Call svg('<svg>...</svg>') in your code to set the board's SVG content, which gets rendered to PNG automatically. Variables persist between calls to the same board. Optional `alt` parameter provides accessible text — embedded as <desc> in the SVG and as iTXt metadata in the PNG, and surfaced last in tool output for easy copy/paste. Returns the rendered PNG image and, when a gallery runs, where to view the board.";
 
 /// `--- stdout ---` / `--- stderr ---` sections for whatever the cell wrote.
 fn output_sections(result: &RunOutput) -> Vec<String> {

@@ -18,6 +18,8 @@ pub mod cli;
 pub mod error;
 pub mod exec;
 pub mod gallery;
+pub mod mcp_http;
 pub mod render;
 pub mod server;
+pub mod socket;
 pub mod worker;

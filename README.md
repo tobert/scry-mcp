@@ -4,6 +4,10 @@
 
 Computational scrying glass — an MCP server that lets Claude generate SVG visuals via Python code, render them to PNG, and serve them in a live web gallery.
 
+It serves MCP over stdio (`scry-mcp stdio`) or over Streamable HTTP on a Unix
+domain socket (`scry-mcp serve`). The gallery is optional, read-only, and has
+its own listener.
+
 ## Architecture
 
 <img src="images/example-architecture.png" alt="scry-mcp architecture diagram" width="800">
@@ -46,13 +50,13 @@ sudo apt install python3-dev
 ### Add to Claude Code
 
 ```
-claude mcp add -s user scry -- /path/to/scry-mcp stdio --address 127.0.0.1 --port 3333
+claude mcp add -s user scry -- /path/to/scry-mcp stdio --gallery tcp:127.0.0.1:3333
 ```
 
 Or if installed via `cargo install`:
 
 ```
-claude mcp add -s user scry -- scry-mcp stdio --address 127.0.0.1 --port 3333
+claude mcp add -s user scry -- scry-mcp stdio --gallery tcp:127.0.0.1:3333
 ```
 
 Or manually add to your MCP config:
@@ -62,7 +66,7 @@ Or manually add to your MCP config:
   "mcpServers": {
     "scry": {
       "command": "scry-mcp",
-      "args": ["stdio", "--address", "127.0.0.1", "--port", "3333"]
+      "args": ["stdio", "--gallery", "tcp:127.0.0.1:3333"]
     }
   }
 }
@@ -74,7 +78,7 @@ Once configured, ask Claude to use the whiteboard tool:
 
 > "Draw a red circle on a white background using the whiteboard tool"
 
-The gallery is live at http://localhost:3333/gallery/ — it auto-refreshes via SSE when boards update.
+With `--gallery tcp:127.0.0.1:3333`, the gallery is live at http://localhost:3333/gallery/. It auto-refreshes via SSE when boards update.
 
 ### CLI
 
@@ -82,21 +86,117 @@ scry-mcp runs as a verb. A bare `scry-mcp` prints help and exits non-zero; it
 never starts an MCP server on its own.
 
 ```
-scry-mcp stdio [OPTIONS]
+scry-mcp stdio [OPTIONS]   Serve MCP over stdin/stdout (one client, which spawns scry)
+scry-mcp serve [OPTIONS]   Serve MCP (Streamable HTTP, path /mcp) on a Unix socket
 
-Serve MCP over stdin/stdout (for clients that spawn scry as a child process).
+serve only:
+      --socket <PATH>                Unix socket to serve MCP on [default: $XDG_RUNTIME_DIR/scry/mcp.sock]
 
-Options:
-      --address <ADDRESS>            Gallery web server bind address (only used with --port) [default: 127.0.0.1]
-      --port <PORT>                  Gallery web server port. Omit to run headless (no HTTP listener)
+both verbs:
+      --gallery <SPEC>               Serve the read-only web gallery: tcp:HOST:PORT (e.g. tcp:127.0.0.1:3333,
+                                     tcp:[::1]:3333) or unix:PATH. Omit to run without a gallery
       --output-dir <OUTPUT_DIR>      Directory to write PNG/SVG output files. Created if it doesn't exist
-      --no-sandbox                   Turn off the advisory sandbox: unrestricted imports and the normal builtins (open, exec, eval, ...)
+      --no-sandbox                   Turn off the advisory sandbox: unrestricted imports and the normal builtins
       --exec-timeout <EXEC_TIMEOUT>  Seconds a cell may run before it is interrupted [default: 30]
       --max-workers <MAX_WORKERS>    Most notebooks at once; each has its own Python worker process [default: 16]
 ```
 
 > **Upgrading:** earlier versions served MCP on stdio with no verb. Existing
-> configs must add `stdio` as the first argument (`scry-mcp stdio ...`).
+> configs must add `stdio` as the first argument (`scry-mcp stdio ...`). The
+> gallery flags `--address`/`--port` are replaced by `--gallery tcp:HOST:PORT`.
+
+### Serving on a Unix socket
+
+`scry-mcp serve` serves MCP over Streamable HTTP at `http://localhost/mcp` on
+a Unix domain socket, by default `$XDG_RUNTIME_DIR/scry/mcp.sock`. If
+`XDG_RUNTIME_DIR` is unset, pass `--socket`; scry won't fall back to a shared
+directory like /tmp. It runs stateless (no `Mcp-Session-Id`) with plain JSON
+responses, and answers both the 2026-07-28 `server/discover` lifecycle and the
+2025-11-25 `initialize` handshake. It stops on SIGINT or SIGTERM, removes its
+socket, and stops its Python workers.
+
+**One process, one namespace.** Every client connected to the socket shares
+the same boards and the same Python state. One agent can read and change what
+another ran. The server instructions and the `whiteboard` tool description say
+so and name the socket, so a model knows before its first call. To keep work
+apart, run another `scry-mcp serve` on another socket. **Don't put private
+material (secrets, credentials, personal data) on a shared instance.**
+
+Socket safety:
+
+- The socket's directory must belong to you and must not be group- or
+  world-writable. scry creates it with mode 0700 if it doesn't exist (its
+  parent must exist). Otherwise scry refuses to start.
+- The socket file is mode 0600, and every connection's peer credentials
+  (`SO_PEERCRED`) are checked: a client running as another uid, root included,
+  gets 403.
+- scry holds an exclusive lock on `PATH.lock` beside the socket while it
+  runs, so two scry processes can't claim the same socket. The lock file is
+  left in place.
+- If something is already listening on the path, scry exits with an error. A
+  stale socket that nothing is listening on is removed and replaced, and the
+  log says so. A path that isn't a socket, or a socket owned by another user,
+  is never touched; scry exits with an error.
+- At shutdown scry removes the socket only if the path is still the socket it
+  bound.
+- Requests that carry an `Origin` header get 403, so no browser page can talk
+  to it. So do requests with a `Host` other than `localhost`, `127.0.0.1` or
+  `::1`.
+
+#### kaijutsu
+
+```toml
+[servers.scry]
+transport = "unix_socket"
+socket = "/run/user/1000/scry/mcp.sock"   # absolute path; url defaults to http://localhost/mcp
+```
+
+#### Why there is no TCP listener for MCP
+
+scry runs arbitrary Python as your user. With `--no-sandbox` that is a full
+interpreter: files, network, subprocesses. A Unix socket in a private directory
+is reachable only by your uid, and scry checks that for every connection. scry
+has no TCP option, so exposing it on a network port has to be something you set
+up yourself, knowingly, outside scry. For example, to reach a remote scry
+through SSH:
+
+```
+ssh -L /run/user/1000/scry-remote.sock:/run/user/1000/scry/mcp.sock remotehost
+```
+
+Or, on a machine where you accept the risk, `socat
+TCP-LISTEN:7777,bind=127.0.0.1,fork UNIX-CONNECT:$XDG_RUNTIME_DIR/scry/mcp.sock`.
+Anything that can connect to that port can run code as you. The forwarded
+requests are still checked: `Host` must be a loopback name, and any `Origin` is
+refused.
+
+### Gallery
+
+`--gallery tcp:HOST:PORT` or `--gallery unix:PATH` serves a live, read-only web
+view of the boards on its own listener, apart from MCP. It is available on both
+verbs. Port 0 picks a free port, and tool results report the actual address.
+Tool results say where to view each board: an `http://` URL for TCP, or the
+socket path and URL path for `unix:` (e.g. `curl --unix-socket PATH
+http://localhost/gallery/`).
+
+The gallery has no access to the Python executor. Its handlers get a read-only
+view of the board store. Hardening:
+
+- GET and HEAD only; every other method gets 405.
+- The `Host` header must be `localhost`, `127.0.0.1`, `[::1]` or the configured
+  bind host (any port), or the request gets 403. This blocks DNS rebinding.
+- Pages carry a Content-Security-Policy with no inline script (`script-src
+  'self'`; the live-reload script is `/gallery/app.js`), plus
+  `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
+- Raw SVG (`/gallery/board/NAME/svg`) is model-generated and can contain
+  `<script>`. It is served with `Content-Security-Policy: default-src 'none';
+  style-src 'unsafe-inline'; img-src data:; sandbox`, so it can't run script on
+  the gallery's origin.
+- A `unix:` gallery follows the same socket rules as the MCP socket, on its own
+  path.
+
+The gallery shows every board to anyone who can reach it. Bind TCP galleries to
+loopback (scry logs a warning otherwise).
 
 ### Protocol
 
