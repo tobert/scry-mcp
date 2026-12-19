@@ -49,6 +49,10 @@
 //!   name and slot stay reserved: a slot is released only once every worker
 //!   it had is confirmed reaped. Dropped workers are killed and reaped by
 //!   tokio's `kill_on_drop`.
+//! - Between the fork and a [`Worker`], a [`Forked`] owns the process and
+//!   the spawn job's claim: a setup failure kills the group and settles the
+//!   process (reaped, or lingering) before the claim ends, so a failed
+//!   create never frees its name while a process of it may remain.
 
 use super::protocol::{self, CellResult, FromWorker, KIND_LOG, KIND_MSG, ToWorker};
 use super::spawner;
@@ -394,49 +398,15 @@ impl Worker {
         self.reader.abort();
         // The child stays in `self` while we wait: if this future is
         // dropped, Worker::drop still signals before the Child is dropped.
-        let child = self
-            .child
-            .as_mut()
-            .expect("an unreaped worker has its child");
-        let waited =
-            tokio::time::timeout(self.reap_timeout, reap_wait(child, &mut self.stall)).await;
-        let (pid, notebook) = (self.pid, self.notebook.as_str());
-        let reap = match waited {
-            Ok(Ok(status)) => Reap::Reaped(describe_status(status)),
-            Ok(Err(e)) => {
-                tracing::error!(
-                    notebook,
-                    pid,
-                    "waiting for a SIGKILLed worker failed: {e}; it can't be confirmed reaped \
-                     and its notebook's name stays reserved"
-                );
-                self.tasks.linger(notebook);
-                // Not ours to signal any more (someone may have reaped it):
-                // keep kill_on_drop from signalling its pid.
-                std::mem::forget(self.child.take());
-                Reap::WaitError(e.to_string())
-            }
-            Err(_) => {
-                tracing::error!(
-                    notebook,
-                    pid,
-                    "worker did not exit within {:?} of SIGKILL; still waiting for it in the \
-                     background, and its notebook's name stays reserved until then",
-                    self.reap_timeout
-                );
-                let id = self.tasks.linger(notebook);
-                let child = self.child.take().expect("checked above");
-                tokio::spawn(reap_late(
-                    child,
-                    std::mem::take(&mut self.stall),
-                    self.tasks.clone(),
-                    id,
-                    notebook.to_string(),
-                    pid,
-                ));
-                Reap::TimedOutHandedOff(self.reap_timeout)
-            }
-        };
+        let reap = reap_killed(
+            &mut self.child,
+            &mut self.stall,
+            self.reap_timeout,
+            &self.tasks,
+            &self.notebook,
+            self.pid,
+        )
+        .await;
         self.reap = Some(reap.clone());
         reap
     }
@@ -464,6 +434,142 @@ impl Drop for Worker {
             // it; this takes the rest of the group with it.
             let _ = pidfd_send_signal(self.exit.get_ref(), libc::SIGKILL);
             killpg(self.pid, libc::SIGKILL);
+        }
+    }
+}
+
+/// Reap a worker whose leader and process group were just SIGKILLed, waiting
+/// at most `within`. Only [`Reap::Reaped`] confirms it gone; otherwise it is
+/// recorded as lingering before this returns, so its notebook's name stays
+/// reserved, and `child` is taken (never signalled again): after a timeout a
+/// background task keeps waiting and settles it once reaped; after a failed
+/// wait it lingers for good. `child` stays in place while this waits, so a
+/// caller dropped mid-wait still owns (and its drop still kills) it.
+async fn reap_killed(
+    child: &mut Option<Child>,
+    stall: &mut Stall,
+    within: Duration,
+    tasks: &Arc<Tasks>,
+    notebook: &str,
+    pid: u32,
+) -> Reap {
+    let waiting = child.as_mut().expect("an unreaped worker has its child");
+    match tokio::time::timeout(within, reap_wait(waiting, stall)).await {
+        Ok(Ok(status)) => Reap::Reaped(describe_status(status)),
+        Ok(Err(e)) => {
+            tracing::error!(
+                notebook,
+                pid,
+                "waiting for a SIGKILLed worker failed: {e}; it can't be confirmed reaped \
+                 and its notebook's name stays reserved"
+            );
+            tasks.linger(notebook);
+            // Not ours to signal any more (someone may have reaped it):
+            // keep kill_on_drop from signalling its pid.
+            std::mem::forget(child.take());
+            Reap::WaitError(e.to_string())
+        }
+        Err(_) => {
+            tracing::error!(
+                notebook,
+                pid,
+                "worker did not exit within {within:?} of SIGKILL; still waiting for it in the \
+                 background, and its notebook's name stays reserved until then"
+            );
+            let id = tasks.linger(notebook);
+            let child = child.take().expect("checked above");
+            tokio::spawn(reap_late(
+                child,
+                std::mem::take(stall),
+                tasks.clone(),
+                id,
+                notebook.to_string(),
+                pid,
+            ));
+            Reap::TimedOutHandedOff(within)
+        }
+    }
+}
+
+/// A worker process from the moment the spawner hands it over until it is a
+/// [`Worker`]: the owner of the setup that can only happen after the fork
+/// (its pidfd). It keeps the spawn job's claim, so the notebook counts as
+/// spawning (name reserved; `shutdown()` reports it unfinished) until the
+/// requester has either a `Worker` ([`Forked::into_child`]) or a settled
+/// teardown ([`Forked::kill`]: confirmed reaped, or recorded as lingering
+/// before the claim ends). Dropped any other way (a panic, an aborted
+/// task), it is torn down like a child forked for nobody, claim and all:
+/// [`kill_late_child`].
+struct Forked {
+    /// `None` once settled or handed to a `Worker`.
+    child: Option<Child>,
+    claim: Option<Arc<SpawnClaim>>,
+    pid: u32,
+}
+
+impl Forked {
+    fn new(child: Child, claim: Arc<SpawnClaim>) -> io::Result<Self> {
+        // Nothing has waited on it, so it can't have been reaped; if it
+        // were, there would be nothing left to account for.
+        let pid = child
+            .id()
+            .ok_or_else(|| io::Error::other("the worker was reaped before its pid was read"))?;
+        Ok(Self {
+            child: Some(child),
+            claim: Some(claim),
+            pid,
+        })
+    }
+
+    /// The child, for the `Worker` that owns it (and its teardown) from now
+    /// on. Ends the claim.
+    fn into_child(mut self) -> Child {
+        self.child
+            .take()
+            .expect("a Forked has its child until settled")
+    }
+
+    /// Setup failed: SIGKILL the leader and its process group while the
+    /// leader is unreaped, then reap it (bounded) or record it as lingering,
+    /// and only then end the claim. If this future is dropped first, the
+    /// child is still ours, and our drop kills and reaps it.
+    async fn kill(mut self, config: &WorkerConfig) -> Reap {
+        let pid = self.pid;
+        let child = self
+            .child
+            .as_mut()
+            .expect("a Forked has its child until settled");
+        if let Err(e) = child.start_kill() {
+            tracing::error!(pid, "SIGKILL to the worker failed: {e}");
+        }
+        killpg(pid, libc::SIGKILL);
+        let claim = self
+            .claim
+            .clone()
+            .expect("a Forked has its claim until settled");
+        let reap = reap_killed(
+            &mut self.child,
+            &mut config.stall(),
+            config.reap_timeout(),
+            &claim.tasks,
+            &claim.notebook,
+            pid,
+        )
+        .await;
+        // Settled: reaped, or lingering. Dropping `self` ends the claim.
+        self.child = None;
+        reap
+    }
+}
+
+impl Drop for Forked {
+    fn drop(&mut self) {
+        if let (Some(child), Some(claim)) = (self.child.take(), self.claim.take()) {
+            kill_late_child(
+                child,
+                tokio::runtime::Handle::try_current().ok().as_ref(),
+                claim,
+            );
         }
     }
 }
@@ -524,41 +630,22 @@ pub(super) fn kill_late_child(
         return; // kill_on_drop hands the child to the orphan reaper
     };
     runtime.spawn(async move {
-        let notebook = claim.notebook.as_str();
-        match tokio::time::timeout(REAP_TIMEOUT, child.wait()).await {
-            Ok(Ok(status)) => tracing::info!(
-                notebook,
-                pid,
-                "reaped a worker forked after its requester gave up: {}",
-                describe_status(status)
-            ),
-            Ok(Err(e)) => {
-                tracing::error!(
-                    notebook,
-                    pid,
-                    "waiting for a late-forked worker failed: {e}; it can't be confirmed reaped"
-                );
-                claim.tasks.linger(notebook);
-                std::mem::forget(child);
-            }
-            Err(_) => {
-                tracing::error!(
-                    notebook,
-                    pid,
-                    "a late-forked worker did not exit within {REAP_TIMEOUT:?} of SIGKILL; \
-                     still waiting for it in the background"
-                );
-                let id = claim.tasks.linger(notebook);
-                tokio::spawn(reap_late(
-                    child,
-                    Stall::default(),
-                    claim.tasks.clone(),
-                    id,
-                    notebook.to_string(),
-                    pid,
-                ));
-            }
-        }
+        let mut child = Some(child);
+        let reap = reap_killed(
+            &mut child,
+            &mut Stall::default(),
+            REAP_TIMEOUT,
+            &claim.tasks,
+            &claim.notebook,
+            pid,
+        )
+        .await;
+        tracing::info!(
+            notebook = claim.notebook,
+            pid,
+            "killed a worker whose requester gave up: {reap}"
+        );
+        // Settled (reaped or lingering): the job is done.
         drop(claim);
     });
 }
@@ -732,9 +819,9 @@ type Notebooks = Arc<Mutex<Registry>>;
 /// The executor's books, so `shutdown()` can wait for and report on them:
 /// - its detached tasks (creates, runs, teardowns, and spawn jobs on the
 ///   spawner thread);
-/// - spawn jobs by notebook name, from submission until the spawner thread
-///   is done with them (handed the child over, skipped the job, or killed
-///   and reaped a child whose requester gave up): see [`SpawnClaim`];
+/// - spawn jobs by notebook name, from submission until settled: skipped,
+///   failed to fork, the child a [`Worker`], or the child torn down (reaped,
+///   or recorded as lingering): see [`SpawnClaim`];
 /// - *lingering* workers by notebook name: SIGKILLed, not confirmed reaped.
 #[derive(Default)]
 struct Tasks {
@@ -748,8 +835,9 @@ struct Tasks {
 }
 
 /// One spawn job's place in the books, for as long as anyone holds it: the
-/// spawner thread until it is done with the job, the requester until it has
-/// the child. Counts as an executor task.
+/// spawner thread until it is done with the job, then whoever holds the
+/// child, until it is a [`Worker`] or its teardown is settled ([`Forked`],
+/// [`kill_late_child`]). Counts as an executor task.
 pub(super) struct SpawnClaim {
     tasks: Arc<Tasks>,
     notebook: String,
@@ -900,6 +988,10 @@ fn release_slot(tasks: &Arc<Tasks>, notebooks: &Notebooks, notebook: &str, slot:
              the spawner is done with it"
         );
     }
+    // A slot kept for cleanup is closing, however its state became final (a
+    // failed create sets nothing else): `create` reports Closing, and `run`
+    // refuses it as Closing rather than finding it Gone.
+    slot.closing.store(true, Ordering::SeqCst);
     slot.gone.send_replace(Teardown::Lingering);
     let (tasks, notebooks, slot) = (tasks.clone(), notebooks.clone(), slot.clone());
     let notebook = notebook.to_string();
@@ -1059,6 +1151,17 @@ async fn teardown(tasks: Arc<Tasks>, notebooks: Notebooks, notebook: String, slo
     release_slot(&tasks, &notebooks, &notebook, &slot);
 }
 
+/// A test hook's stand-in for a worker setup step failing after the fork.
+fn injected_setup_failure(config: &WorkerConfig) -> io::Result<()> {
+    #[cfg(test)]
+    if config.hooks.fail_setup_after_spawn {
+        return Err(io::Error::other("setup failure injected by a test hook"));
+    }
+    #[cfg(not(test))]
+    let _ = config;
+    Ok(())
+}
+
 async fn spawn_worker(
     config: &WorkerConfig,
     tasks: &Arc<Tasks>,
@@ -1071,11 +1174,21 @@ async fn spawn_worker(
     };
     let io_err = |what: &str, e: io::Error| spawn_err(format!("{what}: {e}"));
 
+    // Whatever can fail without a process (encoding, our end of the
+    // channels) is done before the fork; after it, only the pidfd is left
+    // (see Forked).
+    let init = protocol::encode_msg(&ToWorker::Init {
+        notebook: notebook.to_string(),
+        sandbox: config.sandbox,
+    })
+    .map_err(|e| io_err("encoding init", e))?;
     // Protocol: a socketpair; the worker gets its end as fd 0.
     let (ours, theirs) = std::os::unix::net::UnixStream::pair()
         .map_err(|e| io_err("creating the protocol socketpair", e))?;
     ours.set_nonblocking(true)
         .map_err(|e| io_err("configuring the protocol socket", e))?;
+    let ours = tokio::net::UnixStream::from_std(ours)
+        .map_err(|e| io_err("registering the protocol socket", e))?;
     // Output: pipes whose read ends we keep; the worker's fds 1 and 2.
     let (out_w, out_r) = pipe::pipe().map_err(|e| io_err("creating the stdout pipe", e))?;
     let (err_w, err_r) = pipe::pipe().map_err(|e| io_err("creating the stderr pipe", e))?;
@@ -1130,8 +1243,8 @@ async fn spawn_worker(
         r = tokio::time::timeout(config.startup_timeout, pending.child()) => r,
     };
     drop(pending);
-    let mut child = match spawned {
-        Ok(Ok(child)) => child,
+    let (child, claim) = match spawned {
+        Ok(Ok(forked)) => forked,
         Ok(Err(e)) if e.raw_os_error() == Some(ERRNO_PARENT_GONE) => {
             return Err(spawn_err(
                 "the server exited before the worker could set its parent-death signal".into(),
@@ -1145,12 +1258,14 @@ async fn spawn_worker(
             )));
         }
     };
-    let pid = child
-        .id()
-        .ok_or_else(|| spawn_err("worker exited before its pid was read".into()))?;
+    // From here until it is a Worker, `forked` owns the process: a failure
+    // kills its group and settles it before the spawn claim ends.
+    let forked = Forked::new(child, claim).map_err(|e| io_err("reading the worker's pid", e))?;
+    let pid = forked.pid;
     // Still our unreaped child (nothing waits on it yet), so the pid can't
     // have been reused.
-    let exit = match pidfd_open(pid)
+    let exit = match injected_setup_failure(config)
+        .and_then(|()| pidfd_open(pid))
         // SAFETY: the OwnedFd is moved into the AsyncFd, which keeps it
         // open (and unreplaced) for as long as it is registered.
         .and_then(|fd| {
@@ -1159,20 +1274,18 @@ async fn spawn_worker(
         }) {
         Ok(exit) => exit,
         Err(e) => {
-            // Without a Worker there is no kill_and_reap: kill its group
-            // here, while it's unreaped; kill_on_drop does the leader.
-            let _ = child.start_kill();
-            killpg(pid, libc::SIGKILL);
-            return Err(io_err("opening a pidfd for the worker", e));
+            let reap = forked.kill(config).await;
+            return Err(spawn_err(format!(
+                "opening a pidfd for the worker: {e} [{reap}]"
+            )));
         }
     };
-    let ours = tokio::net::UnixStream::from_std(ours)
-        .map_err(|e| io_err("registering the protocol socket", e))?;
+    // Nothing fails from here until the Worker owns the process.
     let (read_half, write_half) = ours.into_split();
     let (tx, events) = mpsc::channel(16);
     let reader = tokio::spawn(reader_loop(read_half, notebook.to_string(), tx));
     let mut worker = Worker {
-        child: Some(child),
+        child: Some(forked.into_child()),
         exit,
         proto: write_half,
         events,
@@ -1193,12 +1306,6 @@ async fn spawn_worker(
         reap_timeout: config.reap_timeout(),
         stall: config.stall(),
     };
-
-    let init = protocol::encode_msg(&ToWorker::Init {
-        notebook: notebook.to_string(),
-        sandbox: config.sandbox,
-    })
-    .map_err(|e| io_err("encoding init", e))?;
     // What Python prints while it starts (site hooks, warnings) is drained
     // as we wait, so it can't fill a pipe and block the worker before it
     // says it's ready. Kept, bounded, for the log or the error.
