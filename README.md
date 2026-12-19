@@ -19,8 +19,9 @@ Computational scrying glass — an MCP server that lets Claude generate SVG visu
 - **Rust** 1.89+ (edition 2024)
 - **Python 3.x** with development headers (PyO3 embeds CPython at build time)
 - **System fonts** — resvg uses fontdb to load system fonts for text rendering
+- **Linux.** Worker process management uses Linux-specific APIs (`prctl(PR_SET_PDEATHSIG)`, `pipe2`, `sigqueue`); other platforms fail to build with an explicit error.
 
-Built and tested on **Arch Linux** (kernel 6.18, Python 3.14, Rust 1.90). Should work on other Linux distros and macOS but hasn't been tested yet — reports welcome.
+Built and tested on **Arch Linux** (kernel 7.2, Python 3.14). Should work on other Linux distros; reports welcome.
 
 ## Install
 
@@ -86,9 +87,12 @@ scry-mcp stdio [OPTIONS]
 Serve MCP over stdin/stdout (for clients that spawn scry as a child process).
 
 Options:
-      --address <ADDRESS>        Gallery web server bind address (only used with --port) [default: 127.0.0.1]
-      --port <PORT>              Gallery web server port. Omit to run headless (no HTTP listener)
-      --output-dir <OUTPUT_DIR>  Directory to write PNG/SVG output files. Created if it doesn't exist
+      --address <ADDRESS>            Gallery web server bind address (only used with --port) [default: 127.0.0.1]
+      --port <PORT>                  Gallery web server port. Omit to run headless (no HTTP listener)
+      --output-dir <OUTPUT_DIR>      Directory to write PNG/SVG output files. Created if it doesn't exist
+      --no-sandbox                   Turn off the advisory sandbox: unrestricted imports and the normal builtins (open, exec, eval, ...)
+      --exec-timeout <EXEC_TIMEOUT>  Seconds a cell may run before it is interrupted [default: 30]
+      --max-workers <MAX_WORKERS>    Most notebooks at once; each has its own Python worker process [default: 16]
 ```
 
 > **Upgrading:** earlier versions served MCP on stdio with no verb. Existing
@@ -103,13 +107,59 @@ per-request metadata). The version is negotiated per client.
 
 ## Python Environment
 
-Each board gets a persistent Python namespace with these pre-imported:
+Each board is a notebook: a persistent Python namespace running in **its own
+worker process** (`scry-mcp worker`, an internal verb the server spawns). The
+server process itself never starts Python; it only renders SVG and serves the
+gallery. Workers are isolated from each other, so one board's imports,
+crashes, or runaway loops can't affect another, and boards run in parallel.
+Calls to the same board run one at a time, in order.
+
+Every namespace has these pre-imported:
 
 `math`, `random`, `json`, `re`, `textwrap`, `itertools`, `functools`, `collections`, `colorsys`, `hashlib`, `string`, `dataclasses`
 
-`WIDTH` and `HEIGHT` are set to board dimensions (default 800x600).
+`WIDTH` and `HEIGHT` are set to board dimensions (default 800x600). Output
+written to stdout or stderr, by Python, C extensions, or subprocesses, is
+returned with the result (up to 1 MiB per stream; the rest is counted and
+reported as truncated). Standard input is `/dev/null`.
 
-Dangerous modules (`os`, `subprocess`, `socket`, etc.) are blocked.
+### Sandbox
+
+The sandbox is **on by default** and **advisory**: it prevents mistakes, not
+attacks. Python always runs with the server's user privileges; use a VM or
+container for real isolation.
+
+- **On** (default): `import` accepts only the modules listed above (`import math`
+  and `from collections import Counter` work; `import os` fails with an
+  `ImportError` naming the allowlist). `open`, `exec`, `eval`, `compile`, `input`
+  and `breakpoint` raise `PermissionError`. The import check applies only to the
+  notebook's own code, so libraries keep importing what they need internally.
+- **Off** (`--no-sandbox`): normal Python. Any installed module (numpy,
+  matplotlib, ...) can be imported, and files, network, and subprocesses are
+  available.
+
+The tool description and server instructions state which mode is active, so
+models aren't told something untrue.
+
+### Timeouts, interrupts, and restarts
+
+A cell that runs longer than `--exec-timeout` seconds (default 30) gets SIGINT,
+which raises `KeyboardInterrupt`. The board survives with its state. A cell that
+ignores the interrupt for 3 more seconds has its worker's whole process group
+(including subprocesses it started) killed. That board's Python state is lost.
+The next call to it starts a fresh interpreter, and its result says plainly that
+the board was restarted. The same applies if a worker crashes, even while idle
+between calls. The board's last rendered image is kept either way. When a client
+cancels a call, that call's cell gets the same treatment: it is skipped if it was
+still queued, and otherwise interrupted, then killed if it ignores the interrupt.
+
+The default of 30 s keeps the deadline plus the grace period under the common
+60 s client request timeout. That way the model gets scry's explanation rather
+than a bare client timeout while the cell keeps spinning.
+
+`--max-workers` (default 16) caps the number of boards. Creating one more fails
+with an error that lists the existing boards; nothing is evicted. Workers die
+with the server (`PR_SET_PDEATHSIG`), even if it is killed with SIGKILL.
 
 ## Examples
 

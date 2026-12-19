@@ -1,7 +1,7 @@
 # Scry MCP
 
 scry-mcp is an MCP built in rust with two tools: `whiteboard()` and `whiteboard_list()`.
-A whiteboard call includes python code for generating SVG. An optional `alt` parameter
+A whiteboard call includes python code for generating SVG, run in a per-board worker process. An optional `alt` parameter
 is embedded as `<desc>` in the SVG and as an iTXt Description chunk in the PNG.
 
 Run it with a verb: `scry-mcp stdio` serves MCP on stdin/stdout. A bare `scry-mcp`
@@ -11,14 +11,36 @@ version in `get_info()`.
 
 The crate is a library (`src/lib.rs`) plus a thin CLI (`src/main.rs`, verbs in `src/cli.rs`).
 Integration tests in `tests/` drive `ScryServer` in-process over `tokio::io::duplex` and the
-real binary over stdio. Tests that execute Python in-process must hold the shared test lock
-(`PYTHON_LOCK` in tests/common, `with_py` in src/python.rs): the interpreter and its
-`sys.stdout` are process-global.
+real binary over stdio.
+
+Python never runs in the server process; pyo3's `auto-initialize` is off, so an accidental
+`Python::attach` there panics. Each notebook (today, each whiteboard board) has its own worker
+process: the hidden `scry-mcp worker` verb (`src/worker/`). The server talks to it through the
+`Executor` trait (`src/exec/mod.rs`), implemented by `WorkerExecutor`
+(`src/exec/worker_executor.rs`). Protocol frames (`src/exec/protocol.rs`) travel on a
+socketpair passed as the worker's fd 0, which the worker moves to a private close-on-exec fd
+before Python starts, then points fd 0 at /dev/null. The worker's fds 1 and 2 are pipes the
+server reads, so cell output can't corrupt the protocol and survives a crash. Interrupts are
+`sigqueue(SIGINT, cell_id)`; the worker's own SA_SIGINFO handler (`src/worker/signals.rs`) trips
+Python's KeyboardInterrupt only for the running cell. After a grace period the server SIGKILLs
+the worker's process group. Only the task driving a cell ever signals or reaps its worker;
+`interrupt()`, client cancellation and dropped `run()` futures just notify that task. This
+keeps signals from reaching a reaped (and possibly reused) pid. Workers are forked from one long-lived thread
+(`src/exec/spawner.rs`) because PDEATHSIG follows the forking *thread*.
+
+Integration tests that run Python must use the real binary as the worker:
+`WorkerConfig::new(env!("CARGO_BIN_EXE_scry-mcp"))` (see tests/common). In a test,
+`current_exe()` is the test harness, so executor tests belong in `tests/`, not lib unit tests.
 
 SVGs are validated as well-formed XML before rendering, so model mistakes like
 unescaped `&` or `--` inside comments fail with a clear XML parse error rather
 than a cryptic renderer error.
 
-The pyO3 python interpreter has advisory sandboxing to prevent mistakes, but is not intended
-as a security measure. Use virtual machines or containers to help with that.
+The sandbox is on by default and off with `--no-sandbox`. It is advisory: it prevents mistakes
+but is not a security measure. Use virtual machines or containers for real isolation. It
+replaces the notebook namespace's `__import__` with an allowlist check that delegates to the
+real importer, and stubs out open/exec/eval/compile/input/breakpoint. Nothing process-wide is
+touched, so libraries import normally. The tool description and server instructions state the
+posture, computed from config. Cells get `--exec-timeout` seconds (default 30) before SIGINT.
+`--max-workers` (default 16) caps notebooks.
 
