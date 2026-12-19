@@ -1434,3 +1434,169 @@ async fn done_for_the_wrong_cell_kills_the_worker_and_restart_is_reported() {
     );
     assert!(!pid_exists(pid), "killed and reaped");
 }
+
+// --- lifecycle: rejected requests, drop, shutdown ----------------------------
+
+/// A request rejected after its notebook's worker died must not use up the
+/// restart notice: nothing ran, so the next call is still the first to
+/// learn the state was lost.
+#[tokio::test]
+async fn a_rejected_request_keeps_the_restart_notice() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let ex = executor(worker_config());
+    run(&ex, "rej", "x = 1").await;
+    let pid = ex.worker_pid("rej").await.unwrap();
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    assert!(eventually(T, || is_zombie(pid)).await, "worker exited");
+    // Too big once framed, though its code is tiny.
+    let big = "y".repeat(scry_mcp::exec::protocol::MAX_FRAME);
+    let req = RunRequest::new("pass", T).with_global("BIG", big);
+    let err = ex.run("rej", req).await.unwrap_err();
+    assert!(matches!(err, ExecError::Request(_)), "{err:?}");
+    let out = run(&ex, "rej", "print('x' in globals())").await;
+    assert_eq!(ok(&out).trim(), "False");
+    let reason = out.restarted.expect("the restart is still reported").reason;
+    assert!(reason.contains("exited while idle"), "{reason}");
+}
+
+/// drop_notebook marks the notebook closing at once: calls queued behind
+/// its running cell never run, the name and its worker slot stay taken
+/// until the worker is reaped, and teardown finishes even if the caller
+/// gives up waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_a_busy_notebook_is_orderly_even_if_the_caller_gives_up() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let mut config = worker_config();
+    config.sandbox = false;
+    config.max_workers = 1;
+    let ex = Arc::new(executor(config));
+    ex.create("dn").await.unwrap();
+    let pid = ex.worker_pid("dn").await.unwrap();
+    let (running, release, ran_b) = (
+        Marker::new("dn-running"),
+        Marker::new("dn-release"),
+        Marker::new("dn-ran-b"),
+    );
+    let code_a = format!(
+        "import os, time\n{}\nwhile not os.path.exists({}): time.sleep(0.01)",
+        running.touch_py(),
+        release.py()
+    );
+    let a = {
+        let ex = ex.clone();
+        tokio::spawn(async move { ex.run("dn", RunRequest::new(code_a, T)).await })
+    };
+    running.wait(T).await;
+    // Polled once: past the entry checks, its cell is queued behind A.
+    let code_b = ran_b.touch_py();
+    let mut b = Box::pin(ex.run("dn", RunRequest::new(code_b, T)));
+    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(b.as_mut().poll(cx))).await;
+    assert!(first.is_pending(), "B is queued: {first:?}");
+    // The drop waits for the running cell; give up on it.
+    let gave_up = tokio::time::timeout(Duration::from_millis(300), ex.drop_notebook("dn")).await;
+    assert!(gave_up.is_err(), "the drop waits for the running cell");
+    // The name and the only slot are still taken while it closes.
+    let err = ex.create("dn").await.unwrap_err();
+    assert!(matches!(err, ExecError::Closing(_)), "{err:?}");
+    let err = ex.create("other").await.unwrap_err();
+    assert!(matches!(err, ExecError::LimitReached { .. }), "{err:?}");
+
+    release.touch();
+    let a = a.await.unwrap().unwrap();
+    assert!(a.outcome.is_ok(), "the running cell finishes: {a:#?}");
+    let b = b.await.unwrap_err();
+    assert!(matches!(b, ExecError::Closing(_)), "{b:?}");
+    assert!(!ran_b.exists(), "a call queued behind the drop never runs");
+    // Teardown completes on its own.
+    assert!(
+        eventually(T, || ex.notebooks().is_empty()).await,
+        "the notebook is released after teardown: {:?}",
+        ex.notebooks()
+    );
+    assert!(
+        !pid_exists(pid),
+        "its worker was reaped before the slot was released"
+    );
+    ex.create("dn").await.unwrap();
+}
+
+/// shutdown() stops everything within its bound: running cells are
+/// interrupted (and killed if they ignore it), queued and new work is
+/// refused, a worker still starting is abandoned, and every worker is
+/// reaped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_stops_everything_within_its_bound() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let ex = Arc::new(open_executor()); // 1 s grace
+    run(&ex, "idle", "pass").await;
+    run(&ex, "busy", "pass").await;
+    let pids = [
+        ex.worker_pid("idle").await.unwrap(),
+        ex.worker_pid("busy").await.unwrap(),
+    ];
+    let running = Marker::new("sd-busy");
+    let stubborn = format!(
+        "import signal\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\n{}\nwhile True: pass",
+        running.touch_py()
+    );
+    let busy = {
+        let ex = ex.clone();
+        tokio::spawn(async move { ex.run("busy", RunRequest::new(stubborn, LONG)).await })
+    };
+    running.wait(T).await;
+    let queued = {
+        let ex = ex.clone();
+        tokio::spawn(async move { ex.run("busy", RunRequest::new("pass", LONG)).await })
+    };
+
+    let report = bounded("shutdown", T, ex.shutdown(Duration::from_secs(10))).await;
+    assert!(report.unfinished.is_empty(), "{report:?}");
+    assert_eq!(report.closed, ["busy", "idle"], "{report:?}");
+
+    let busy = busy.await.unwrap().unwrap();
+    assert!(
+        matches!(
+            busy.outcome,
+            Outcome::Killed {
+                cause: InterruptCause::Shutdown,
+                ..
+            }
+        ),
+        "{busy:#?}"
+    );
+    let queued = queued.await.unwrap().unwrap_err();
+    assert!(matches!(queued, ExecError::ShuttingDown), "{queued:?}");
+    for pid in pids {
+        assert!(!pid_exists(pid), "worker {pid} was reaped");
+    }
+    assert!(matches!(
+        ex.create("late").await,
+        Err(ExecError::ShuttingDown)
+    ));
+    assert!(matches!(
+        ex.run("idle", RunRequest::new("pass", T)).await,
+        Err(ExecError::ShuttingDown)
+    ));
+    assert!(ex.notebooks().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_abandons_a_worker_that_is_still_starting() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let starting = Marker::new("sd-starting");
+    let fake = FakeWorker::new(
+        "slow-start",
+        &format!("{}\ntime.sleep(1000)", starting.touch_py()),
+    );
+    let ex = Arc::new(executor(fake.config()));
+    let create = {
+        let ex = ex.clone();
+        tokio::spawn(async move { ex.create("slow").await })
+    };
+    starting.wait(T).await;
+    let report = bounded("shutdown", T, ex.shutdown(Duration::from_secs(5))).await;
+    assert!(report.unfinished.is_empty(), "{report:?}");
+    let err = create.await.unwrap().unwrap_err();
+    assert!(matches!(err, ExecError::ShuttingDown), "{err:?}");
+    assert!(ex.notebooks().is_empty());
+}

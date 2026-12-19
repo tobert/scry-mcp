@@ -5,7 +5,7 @@
 //! stdio.
 
 use crate::board::AppState;
-use crate::exec::{WorkerConfig, WorkerExecutor};
+use crate::exec::{Executor, WorkerConfig, WorkerExecutor};
 use crate::gallery;
 use crate::server::{ScryServer, ServerOptions};
 use clap::{Args, Parser, Subcommand};
@@ -96,6 +96,16 @@ pub struct OutputArgs {
     pub output_dir: Option<PathBuf>,
 }
 
+/// How long an orderly shutdown may take when the client ends the session:
+/// running cells get SIGINT, then SIGKILL after the grace period (cut to
+/// half this); then every worker is reaped.
+pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The same after SIGTERM/SIGINT. Short, because an MCP stdio client sends
+/// SIGTERM only after waiting for us to exit, and SIGKILL soon after (rmcp:
+/// 3 s each).
+pub const SIGNAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Run the `stdio` verb: MCP on stdin/stdout, optional gallery, until the
 /// client closes the session.
 pub async fn run_stdio(args: StdioArgs) -> anyhow::Result<()> {
@@ -123,7 +133,7 @@ pub async fn run_stdio(args: StdioArgs) -> anyhow::Result<()> {
 
     let worker_bin = std::env::current_exe()
         .map_err(|e| anyhow::anyhow!("cannot locate the scry-mcp binary to run workers: {e}"))?;
-    let executor = args.exec.executor(worker_bin);
+    let executor = Arc::new(args.exec.executor(worker_bin));
     tracing::info!(
         "Python workers: sandbox {}, cell timeout {}s, max {} notebooks",
         if executor.config().sandbox {
@@ -151,19 +161,51 @@ pub async fn run_stdio(args: StdioArgs) -> anyhow::Result<()> {
         None
     };
 
-    let server = ScryServer::new(state, Arc::new(executor), args.exec.server_options());
-    let service = server.serve(stdio()).await.inspect_err(|e| {
-        tracing::error!("MCP serve error: {e:?}");
-    })?;
+    // Installed before serving, so a signal is never the default (fatal) one.
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
 
-    service.waiting().await?;
-    tracing::info!("MCP session ended, shutting down");
+    let server = ScryServer::new(state, executor.clone(), args.exec.server_options());
+    // On stdin EOF rmcp lets in-flight calls finish (up to 5 s) before
+    // `waiting()` returns, while an MCP client SIGTERMs us after 3 s: a
+    // signal ends the session too, and stops the workers faster.
+    let (served, within) = match server.serve(stdio()).await {
+        Ok(service) => tokio::select! {
+            r = service.waiting() => {
+                tracing::info!("MCP session ended, shutting down");
+                (r.map(drop).map_err(anyhow::Error::from), SHUTDOWN_TIMEOUT)
+            }
+            _ = sigterm.recv() => {
+                tracing::info!("SIGTERM, shutting down");
+                (Ok(()), SIGNAL_SHUTDOWN_TIMEOUT)
+            }
+            _ = sigint.recv() => {
+                tracing::info!("SIGINT, shutting down");
+                (Ok(()), SIGNAL_SHUTDOWN_TIMEOUT)
+            }
+        },
+        Err(e) => {
+            tracing::error!("MCP serve error: {e:?}");
+            (Err(e.into()), SHUTDOWN_TIMEOUT)
+        }
+    };
+
+    // Stop the workers while the runtime still runs, so they are reaped
+    // rather than left to PR_SET_PDEATHSIG and the kernel.
+    let report = executor.shutdown(within).await;
+    if !report.unfinished.is_empty() {
+        tracing::error!(
+            "workers still busy after {within:?}: {}",
+            report.unfinished.join(", ")
+        );
+    }
 
     if let Some(handle) = gallery_handle {
         handle.abort();
     }
 
-    Ok(())
+    served
 }
 
 #[cfg(test)]

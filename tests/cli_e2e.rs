@@ -260,3 +260,68 @@ async fn worker_verb_refuses_to_run_without_the_server() {
         "{stderr}"
     );
 }
+
+/// When the client hangs up, `stdio` shuts the executor down in order: a
+/// busy cell that ignores SIGINT is killed and the server exits promptly,
+/// instead of waiting out the cell's 600 s deadline.
+#[tokio::test]
+async fn stdio_session_end_stops_busy_workers() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let mut cmd = Command::new(BIN);
+    cmd.args(["stdio", "--exec-timeout", "600", "--no-sandbox"])
+        .env("RUST_LOG", "scry_mcp=info");
+    let (transport, stderr) = TokioChildProcess::builder(cmd)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn scry-mcp stdio");
+    let mut stderr = stderr.expect("piped stderr");
+    let log = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut log = String::new();
+        let _ = stderr.read_to_string(&mut log).await;
+        log
+    });
+    let server_pid = transport.id().expect("server pid");
+    let cleanup = KillOnDrop::default();
+    cleanup.add(server_pid);
+    let running = Marker::new("stdio-busy");
+
+    let run = async {
+        let client = client_config(ProtocolVersion::V_2025_11_25)
+            .serve(transport)
+            .await
+            .expect("initialize");
+        let peer = client.peer().clone();
+        let spin = format!(
+            "import signal\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\n{}\nwhile True: pass",
+            running.touch_py()
+        );
+        let _busy = AbortOnDrop(tokio::spawn(async move {
+            peer.call_tool(whiteboard_call("busy", &spin)).await
+        }));
+        running.wait(Duration::from_secs(10)).await;
+        let workers = children_of(server_pid);
+        assert_eq!(workers.len(), 1, "one worker: {workers:?}");
+        cleanup.add(workers[0]);
+
+        client.cancel().await.expect("hang up");
+        assert!(
+            eventually(Duration::from_secs(20), || pid_not_running(server_pid)).await,
+            "the server exited after the session ended"
+        );
+        assert!(pid_not_running(workers[0]), "its busy worker was stopped");
+    };
+    tokio::time::timeout(DEADLINE, run)
+        .await
+        .expect("session-end test timed out");
+    // The server stopped its worker itself (rather than dying and leaving
+    // it to PR_SET_PDEATHSIG): rmcp's client closes stdin, waits 3 s, then
+    // sends SIGTERM, which scry turns into a short orderly shutdown.
+    let log = tokio::time::timeout(DEADLINE, log)
+        .await
+        .expect("server stderr closes")
+        .unwrap();
+    assert!(log.contains("shutting down"), "{log}");
+    assert!(log.contains("worker killed by signal 9"), "{log}");
+    assert!(!log.contains("still busy"), "{log}");
+}

@@ -112,7 +112,7 @@ worker process** (`scry-mcp worker`, an internal verb the server spawns). The
 server process itself never starts Python; it only renders SVG and serves the
 gallery. Workers are isolated from each other, so one board's imports,
 crashes, or runaway loops can't affect another, and boards run in parallel.
-Calls to the same board run one at a time, in order.
+Calls to the same board run one at a time.
 
 Every namespace has these pre-imported:
 
@@ -156,6 +156,11 @@ still queued, and otherwise interrupted, then killed if it ignores the interrupt
 The default of 30 s keeps the deadline plus the grace period under the common
 60 s client request timeout. That way the model gets scry's explanation rather
 than a bare client timeout while the cell keeps spinning.
+
+When the client ends the session, or scry gets SIGTERM or SIGINT, running
+cells are interrupted, those that don't stop are killed, and every worker is
+reaped before scry exits (within 10 s after a session ends, 2 s after a
+signal, since MCP stdio clients send SIGKILL soon after SIGTERM).
 
 `--max-workers` (default 16) caps the number of boards. Creating one more fails
 with an error that lists the existing boards; nothing is evicted. Workers die

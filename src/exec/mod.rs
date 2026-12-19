@@ -12,7 +12,7 @@ pub mod protocol;
 mod spawner;
 mod worker_executor;
 
-pub use worker_executor::{WorkerConfig, WorkerExecutor};
+pub use worker_executor::{REAP_TIMEOUT, WorkerConfig, WorkerExecutor};
 
 use futures_core::future::BoxFuture;
 use std::fmt;
@@ -102,6 +102,8 @@ pub enum InterruptCause {
     /// The caller dropped the [`Executor::run`] future (e.g. the client
     /// cancelled the request).
     Cancelled,
+    /// [`Executor::shutdown`] was called.
+    Shutdown,
 }
 
 impl InterruptCause {
@@ -113,6 +115,7 @@ impl InterruptCause {
             }
             InterruptCause::Request => "an interrupt was requested".into(),
             InterruptCause::Cancelled => "the call was cancelled".into(),
+            InterruptCause::Shutdown => "the server is shutting down".into(),
         }
     }
 }
@@ -133,8 +136,10 @@ pub enum Outcome {
         cause: InterruptCause,
         traceback: Option<String>,
     },
-    /// The cell ignored SIGINT past the grace period, so the worker's process
-    /// group was SIGKILLed. The notebook is dead; its state is lost.
+    /// The cell ignored SIGINT past the grace period, so the worker and its
+    /// process group were SIGKILLed. The notebook is dead; its state is lost.
+    /// (Also when the cell couldn't even be delivered in that time: a worker
+    /// that stopped reading its channel.)
     Killed {
         cause: InterruptCause,
         grace: Duration,
@@ -201,6 +206,11 @@ pub enum ExecError {
         notebook: String,
         message: String,
     },
+    /// The notebook is being dropped: queued calls don't run, and the name
+    /// (and its worker slot) is free again once its worker has stopped.
+    Closing(String),
+    /// [`Executor::shutdown`] was called; nothing new runs.
+    ShuttingDown,
 }
 
 impl fmt::Display for ExecError {
@@ -232,16 +242,34 @@ impl fmt::Display for ExecError {
                  The worker was killed and its Python state is lost; the next call \
                  starts a fresh interpreter."
             ),
+            ExecError::Closing(n) => write!(
+                f,
+                "notebook '{n}' is being dropped; its name is free again once its worker \
+                 has stopped"
+            ),
+            ExecError::ShuttingDown => write!(f, "the Python executor is shutting down"),
         }
     }
 }
 
 impl std::error::Error for ExecError {}
 
+/// What [`Executor::shutdown`] did.
+#[derive(Debug, Clone, Default)]
+pub struct ShutdownReport {
+    /// Notebooks whose workers are confirmed stopped and reaped (or were
+    /// already dead).
+    pub closed: Vec<String>,
+    /// Notebooks still busy when the time ran out. Their workers die with
+    /// the process (`PR_SET_PDEATHSIG`).
+    pub unfinished: Vec<String>,
+}
+
 /// Runs Python cells in named notebooks.
 ///
-/// Calls to one notebook are serialized (concurrent runs queue in order);
-/// different notebooks run in parallel.
+/// Calls to one notebook are serialized: one cell at a time, in the order
+/// the calls reach the notebook (unspecified for calls submitted at the
+/// same moment). Different notebooks run in parallel.
 pub trait Executor: Send + Sync {
     /// Whether notebooks run with the advisory sandbox (import allowlist,
     /// no `open`/`exec`/`eval`/...).
@@ -268,6 +296,21 @@ pub trait Executor: Send + Sync {
     fn interrupt(&self, notebook: &str) -> Result<bool, ExecError>;
 
     /// Kill the notebook's worker and forget the notebook, freeing its slot.
-    /// Waits for an in-flight cell to finish first. Returns whether it existed.
+    /// Returns whether it existed.
+    ///
+    /// The notebook is closing from the first poll: calls queued behind it
+    /// fail with [`ExecError::Closing`] instead of running, and creating the
+    /// name again fails the same way until teardown is done. An in-flight
+    /// cell is allowed to finish first. Teardown runs on its own: dropping
+    /// this future stops the waiting, not the drop.
     fn drop_notebook<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, Result<bool, ExecError>>;
+
+    /// Stop everything, within `within`: refuse new calls
+    /// ([`ExecError::ShuttingDown`]), skip queued ones, abandon workers that
+    /// are still starting, interrupt running cells (SIGINT, then SIGKILL
+    /// after the grace period, as for a deadline:
+    /// [`InterruptCause::Shutdown`]; the grace period is cut short to end
+    /// by `within / 2`), then kill and reap every worker. Call it while the
+    /// runtime is still running. Idempotent.
+    fn shutdown(&self, within: Duration) -> BoxFuture<'_, ShutdownReport>;
 }

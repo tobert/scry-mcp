@@ -51,6 +51,7 @@ use super::protocol::{self, CellResult, FromWorker, KIND_LOG, KIND_MSG, ToWorker
 use super::spawner;
 use super::{
     Captured, ExecError, Executor, InterruptCause, Outcome, Restart, RunOutput, RunRequest,
+    ShutdownReport,
 };
 use futures_core::future::BoxFuture;
 use std::collections::HashMap;
@@ -58,7 +59,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
@@ -66,7 +67,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::unix::pipe;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::Child;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 /// Per-stream output kept for one cell. More is counted and dropped.
 pub const MAX_CAPTURE_BYTES: usize = 1 << 20;
@@ -423,6 +424,12 @@ struct Slot {
     /// interrupt it. One `Notify` per cell, so a request that arrives as a
     /// cell finishes can't leak into the next one.
     running: Mutex<Option<Arc<Notify>>>,
+    /// Being dropped (or shut down): queued calls must not start. The slot
+    /// stays in the registry, holding its name and its place under the cap,
+    /// until its worker is reaped.
+    closing: AtomicBool,
+    /// Set once teardown is complete.
+    gone: watch::Sender<bool>,
 }
 
 impl Slot {
@@ -430,11 +437,84 @@ impl Slot {
         Self {
             state: Arc::new(tokio::sync::Mutex::new(SlotState::Starting)),
             running: Mutex::new(None),
+            closing: AtomicBool::new(false),
+            gone: watch::Sender::new(false),
         }
     }
 }
 
-type Notebooks = Arc<Mutex<HashMap<String, Arc<Slot>>>>;
+#[derive(Default)]
+struct Registry {
+    slots: HashMap<String, Arc<Slot>>,
+    /// Set by `shutdown()`: nothing new is created or run.
+    closing: bool,
+}
+
+impl Registry {
+    /// Remove `name` if it still maps to this `slot`.
+    fn release(&mut self, name: &str, slot: &Arc<Slot>) {
+        if self.slots.get(name).is_some_and(|s| Arc::ptr_eq(s, slot)) {
+            self.slots.remove(name);
+        }
+    }
+}
+
+type Notebooks = Arc<Mutex<Registry>>;
+
+/// Counts the executor's detached tasks (creates, runs, teardowns), so
+/// `shutdown()` can wait for them.
+#[derive(Default)]
+struct Tasks {
+    count: AtomicUsize,
+    idle: Notify,
+}
+
+struct TaskGuard(Arc<Tasks>);
+
+impl Tasks {
+    fn enter(self: &Arc<Self>) -> TaskGuard {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        TaskGuard(self.clone())
+    }
+
+    async fn idle(&self) {
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.count.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        if self.0.count.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+/// `None` until `shutdown()`; then the instant by which running cells must
+/// be killed if they haven't stopped.
+type ShutdownRx = watch::Receiver<Option<tokio::time::Instant>>;
+
+/// Resolves once `shutdown()` has been called, with its kill-by instant.
+/// (Never, if the executor is dropped without it: dropping kills workers
+/// anyway.)
+async fn shutting_down(rx: &mut ShutdownRx) -> tokio::time::Instant {
+    loop {
+        if let Some(kill_by) = *rx.borrow_and_update() {
+            return kill_by;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
 
 /// One `run` call's handle on its own cell, so dropping that call's future
 /// cancels exactly that cell: skipped if still queued; if running,
@@ -480,13 +560,17 @@ fn join<T>(result: Result<T, tokio::task::JoinError>) -> T {
 pub struct WorkerExecutor {
     config: Arc<WorkerConfig>,
     notebooks: Notebooks,
+    tasks: Arc<Tasks>,
+    shutdown: watch::Sender<Option<tokio::time::Instant>>,
 }
 
 impl WorkerExecutor {
     pub fn new(config: WorkerConfig) -> Self {
         Self {
             config: Arc::new(config),
-            notebooks: Arc::new(Mutex::new(HashMap::new())),
+            notebooks: Arc::new(Mutex::new(Registry::default())),
+            tasks: Arc::new(Tasks::default()),
+            shutdown: watch::Sender::new(None),
         }
     }
 
@@ -495,7 +579,24 @@ impl WorkerExecutor {
     }
 
     fn slot(&self, notebook: &str) -> Option<Arc<Slot>> {
-        self.notebooks.lock().unwrap().get(notebook).cloned()
+        self.notebooks.lock().unwrap().slots.get(notebook).cloned()
+    }
+
+    /// The notebook's slot, if it can take a call.
+    fn usable_slot(&self, notebook: &str) -> Result<Arc<Slot>, ExecError> {
+        let reg = self.notebooks.lock().unwrap();
+        if reg.closing {
+            return Err(ExecError::ShuttingDown);
+        }
+        let slot = reg
+            .slots
+            .get(notebook)
+            .cloned()
+            .ok_or_else(|| ExecError::NoSuchNotebook(notebook.to_string()))?;
+        if slot.closing.load(Ordering::SeqCst) {
+            return Err(ExecError::Closing(notebook.to_string()));
+        }
+        Ok(slot)
     }
 
     /// The pid of the notebook's live worker, if it has one. Waits for an
@@ -508,15 +609,45 @@ impl WorkerExecutor {
         }
     }
 
-    /// Names of all notebooks (alive or dead), sorted.
+    /// Names of all notebooks holding a worker slot (alive, dead, or
+    /// closing), sorted.
     pub fn notebooks(&self) -> Vec<String> {
-        let mut names: Vec<_> = self.notebooks.lock().unwrap().keys().cloned().collect();
+        let mut names: Vec<_> = self
+            .notebooks
+            .lock()
+            .unwrap()
+            .slots
+            .keys()
+            .cloned()
+            .collect();
         names.sort();
         names
     }
 }
 
-async fn spawn_worker(config: &WorkerConfig, notebook: &str) -> Result<Worker, ExecError> {
+/// Kill a dropped notebook's worker, then release its name and slot.
+async fn teardown(notebooks: Notebooks, notebook: String, slot: Arc<Slot>) {
+    // Waits for the in-flight cell; queued calls get the lock first (it is
+    // fair) and leave at once, since the slot is closing.
+    let mut state = slot.state.lock().await;
+    if let SlotState::Live(worker) = &mut *state {
+        let status = worker.kill_and_reap().await;
+        tracing::info!(notebook, "dropped notebook; worker {status}");
+    }
+    *state = SlotState::Gone;
+    drop(state);
+    notebooks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .release(&notebook, &slot);
+    slot.gone.send_replace(true);
+}
+
+async fn spawn_worker(
+    config: &WorkerConfig,
+    notebook: &str,
+    shutdown: &mut ShutdownRx,
+) -> Result<Worker, ExecError> {
     let spawn_err = |message: String| ExecError::Spawn {
         notebook: notebook.to_string(),
         message,
@@ -631,7 +762,15 @@ async fn spawn_worker(config: &WorkerConfig, notebook: &str) -> Result<Worker, E
     let mut err = CaptureBuf::with_limit(STARTUP_DIAG_BYTES);
     let failure = match tokio::time::timeout(
         config.startup_timeout,
-        await_ready(&mut worker, &init, &mut out, &mut err, config, notebook),
+        await_ready(
+            &mut worker,
+            &init,
+            &mut out,
+            &mut err,
+            config,
+            notebook,
+            shutdown,
+        ),
     )
     .await
     {
@@ -646,7 +785,15 @@ async fn spawn_worker(config: &WorkerConfig, notebook: &str) -> Result<Worker, E
             }
             return Ok(worker);
         }
-        Ok(Err(message)) => message,
+        Ok(Err(StartupError::Shutdown)) => {
+            let status = worker.kill_and_reap().await;
+            tracing::info!(
+                notebook,
+                "abandoned a starting worker for shutdown; {status}"
+            );
+            return Err(ExecError::ShuttingDown);
+        }
+        Ok(Err(StartupError::Failed(message))) => message,
         Err(_) => format!(
             "the worker did not become ready within {:?}",
             config.startup_timeout
@@ -662,8 +809,26 @@ async fn spawn_worker(config: &WorkerConfig, notebook: &str) -> Result<Worker, E
     Err(spawn_err(message))
 }
 
+enum StartupError {
+    Failed(String),
+    Shutdown,
+}
+
+impl From<String> for StartupError {
+    fn from(message: String) -> Self {
+        StartupError::Failed(message)
+    }
+}
+
+impl From<&str> for StartupError {
+    fn from(message: &str) -> Self {
+        StartupError::Failed(message.to_string())
+    }
+}
+
 /// One wakeup of the startup loop.
 enum Boot {
+    Shutdown,
     Event(Option<Event>),
     Exited(io::Result<()>),
     Sent(io::Result<usize>),
@@ -679,13 +844,15 @@ async fn await_ready(
     err: &mut CaptureBuf,
     config: &WorkerConfig,
     notebook: &str,
-) -> Result<(), String> {
+    shutdown: &mut ShutdownRx,
+) -> Result<(), StartupError> {
     let mut sent = 0;
     let mut out_buf = vec![0u8; 16 * 1024];
     let mut err_buf = vec![0u8; 16 * 1024];
     loop {
         let step = tokio::select! {
             biased;
+            _ = shutting_down(shutdown) => Boot::Shutdown,
             ev = worker.events.recv() => Boot::Event(ev),
             r = worker.exit.readable() => Boot::Exited(r.map(drop)),
             // write() is cancel-safe: if another branch wins, nothing was written.
@@ -694,13 +861,14 @@ async fn await_ready(
             n = worker.stderr.rx.read(&mut err_buf), if worker.stderr.open => Boot::Stderr(n),
         };
         match step {
+            Boot::Shutdown => return Err(StartupError::Shutdown),
             Boot::Sent(Ok(0)) => return Err("the protocol socket accepted no bytes".into()),
             Boot::Sent(Ok(n)) => sent += n,
             Boot::Sent(Err(e)) => {
                 // A worker that dies at once (bad binary, missing Python)
                 // can close its end before init is written; that is the
                 // same failure as an exit, so say so.
-                return Err(
+                return Err(StartupError::Failed(
                     if matches!(
                         e.kind(),
                         io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
@@ -709,17 +877,19 @@ async fn await_ready(
                     } else {
                         format!("sending init: {e}")
                     },
-                );
+                ));
             }
             Boot::Stdout(Ok(0)) => worker.stdout.open = false,
             Boot::Stdout(Ok(n)) => out.push(&out_buf[..n]),
             Boot::Stderr(Ok(0)) => worker.stderr.open = false,
             Boot::Stderr(Ok(n)) => err.push(&err_buf[..n]),
             Boot::Stdout(Err(e)) | Boot::Stderr(Err(e)) => {
-                return Err(format!("reading the worker's output: {e}"));
+                return Err(format!("reading the worker's output: {e}").into());
             }
             Boot::Exited(Ok(())) => return Err("the worker exited during startup".into()),
-            Boot::Exited(Err(e)) => return Err(format!("watching the worker process: {e}")),
+            Boot::Exited(Err(e)) => {
+                return Err(format!("watching the worker process: {e}").into());
+            }
             Boot::Event(Some(Event::Msg(FromWorker::Ready {
                 pid: reported,
                 python,
@@ -732,18 +902,19 @@ async fn await_ready(
                     python.lines().next().unwrap_or("")
                 );
                 if reported != worker.pid {
-                    return Err(format!(
-                        "worker reported pid {reported}, expected {}",
-                        worker.pid
-                    ));
+                    return Err(
+                        format!("worker reported pid {reported}, expected {}", worker.pid).into(),
+                    );
                 }
                 return Ok(());
             }
-            Boot::Event(Some(Event::Msg(FromWorker::Fatal { message }))) => return Err(message),
-            Boot::Event(Some(Event::Msg(other))) => {
-                return Err(format!("unexpected message before ready: {other:?}"));
+            Boot::Event(Some(Event::Msg(FromWorker::Fatal { message }))) => {
+                return Err(message.into());
             }
-            Boot::Event(Some(Event::Broken(e))) => return Err(e),
+            Boot::Event(Some(Event::Msg(other))) => {
+                return Err(format!("unexpected message before ready: {other:?}").into());
+            }
+            Boot::Event(Some(Event::Broken(e))) => return Err(e.into()),
             Boot::Event(Some(Event::Eof) | None) => {
                 worker.await_exit(EXIT_AFTER_EOF).await;
                 return Err("the worker exited during startup".into());
@@ -756,14 +927,22 @@ async fn create_on(
     notebooks: Notebooks,
     config: Arc<WorkerConfig>,
     notebook: String,
+    mut shutdown: ShutdownRx,
 ) -> Result<(), ExecError> {
     let (slot, mut guard) = {
-        let mut map = notebooks.lock().unwrap();
-        if map.contains_key(&notebook) {
-            return Err(ExecError::AlreadyExists(notebook));
+        let mut reg = notebooks.lock().unwrap();
+        if reg.closing {
+            return Err(ExecError::ShuttingDown);
         }
-        if map.len() >= config.max_workers {
-            let mut existing: Vec<_> = map.keys().cloned().collect();
+        if let Some(existing) = reg.slots.get(&notebook) {
+            return Err(if existing.closing.load(Ordering::SeqCst) {
+                ExecError::Closing(notebook)
+            } else {
+                ExecError::AlreadyExists(notebook)
+            });
+        }
+        if reg.slots.len() >= config.max_workers {
+            let mut existing: Vec<_> = reg.slots.keys().cloned().collect();
             existing.sort();
             return Err(ExecError::LimitReached {
                 notebook,
@@ -779,7 +958,7 @@ async fn create_on(
             .clone()
             .try_lock_owned()
             .expect("a new slot's lock is free");
-        map.insert(notebook.clone(), slot.clone());
+        reg.slots.insert(notebook.clone(), slot.clone());
         (slot, guard)
     };
     // Unpublishes the slot unless startup succeeds, even if it panics.
@@ -789,7 +968,7 @@ async fn create_on(
         slot: &slot,
         armed: true,
     };
-    match spawn_worker(&config, &notebook).await {
+    match spawn_worker(&config, &notebook, &mut shutdown).await {
         Ok(worker) => {
             *guard = SlotState::Live(Box::new(worker));
             unpublish.armed = false;
@@ -815,13 +994,11 @@ impl Drop for Unpublish<'_> {
         if !self.armed {
             return;
         }
-        let mut map = self.notebooks.lock().unwrap_or_else(|e| e.into_inner());
-        if map
-            .get(self.notebook)
-            .is_some_and(|s| Arc::ptr_eq(s, self.slot))
-        {
-            map.remove(self.notebook);
-        }
+        self.notebooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release(self.notebook, self.slot);
+        self.slot.gone.send_replace(true);
     }
 }
 
@@ -851,10 +1028,21 @@ async fn run_on(
     notebook: String,
     request: RunRequest,
     ticket: Arc<Ticket>,
+    mut shutdown: ShutdownRx,
 ) -> Result<Option<RunOutput>, ExecError> {
-    let mut state = slot.state.clone().lock_owned().await;
+    let mut state = tokio::select! {
+        biased;
+        _ = shutting_down(&mut shutdown) => return Err(ExecError::ShuttingDown),
+        state = slot.state.clone().lock_owned() => state,
+    };
     if ticket.cancelled.load(Ordering::SeqCst) {
         return Ok(None); // gave up while queued: don't run it, don't restart for it
+    }
+    if shutdown.borrow().is_some() {
+        return Err(ExecError::ShuttingDown);
+    }
+    if slot.closing.load(Ordering::SeqCst) {
+        return Err(ExecError::Closing(notebook)); // dropped while we queued
     }
 
     let dead_reason = match &mut *state {
@@ -870,7 +1058,7 @@ async fn run_on(
                 reason: reason.clone(),
             };
             tracing::warn!(notebook, "restarting dead notebook: {reason}");
-            let worker = spawn_worker(&config, &notebook).await?;
+            let worker = spawn_worker(&config, &notebook, &mut shutdown).await?;
             *state = SlotState::Live(Box::new(worker));
             Some(Restart { reason })
         }
@@ -880,7 +1068,7 @@ async fn run_on(
     };
 
     let started = Instant::now();
-    let result = drive_cell(worker, &slot, &ticket, request, &config).await;
+    let result = drive_cell(worker, &slot, &ticket, request, &config, &mut shutdown).await;
     *slot.running.lock().unwrap() = None;
 
     let (outcome, stdout, stderr, svg) = match result {
@@ -896,8 +1084,17 @@ async fn run_on(
             }
             return Ok(None);
         }
-        // Nothing was sent; the worker is untouched.
-        Err(DriveError::Request(message)) => return Err(ExecError::Request(message)),
+        // Nothing was sent; the worker is untouched. If it was started for
+        // this request, keep the notebook "dead" so the restart notice
+        // reaches the next call: nothing ran here either.
+        Err(DriveError::Request(message)) => {
+            if let Some(Restart { reason }) = restarted {
+                let status = worker.kill_and_reap().await;
+                tracing::info!(notebook, "request refused after a restart; worker {status}");
+                *state = SlotState::Dead { reason };
+            }
+            return Err(ExecError::Request(message));
+        }
         Err(DriveError::Worker(message)) => {
             let status = worker.kill_and_reap().await;
             *state = SlotState::Dead {
@@ -942,6 +1139,7 @@ enum DriveError {
 
 /// One wakeup of the cell loop.
 enum Step {
+    Shutdown(tokio::time::Instant),
     Event(Option<Event>),
     Exited(io::Result<()>),
     Sent(io::Result<usize>),
@@ -961,6 +1159,7 @@ async fn drive_cell(
     ticket: &Ticket,
     request: RunRequest,
     config: &WorkerConfig,
+    shutdown: &mut ShutdownRx,
 ) -> Result<Option<CellParts>, DriveError> {
     let id = worker.next_id;
     let timeout = request.timeout;
@@ -982,6 +1181,7 @@ async fn drive_cell(
     // Only this function signals the worker, and only before it reaps it.
     let pid = worker.pid;
     let mut interrupted: Option<InterruptCause> = None;
+    let mut interrupted_at: Option<tokio::time::Instant> = None;
     let mut grace_deadline: Option<tokio::time::Instant> = None;
     let mut sigint = |cause: InterruptCause, grace_deadline: &mut Option<tokio::time::Instant>| {
         if grace_deadline.is_some() {
@@ -999,10 +1199,13 @@ async fn drive_cell(
             tracing::warn!(pid, "sending SIGINT failed: {e}");
         }
         interrupted.get_or_insert(cause);
-        *grace_deadline = Some(tokio::time::Instant::now() + config.interrupt_grace);
+        let now = tokio::time::Instant::now();
+        interrupted_at = Some(now);
+        *grace_deadline = Some(now + config.interrupt_grace);
     };
 
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut shutdown_seen = false;
     let mut sent = 0;
     let mut out_buf = vec![0u8; 64 * 1024];
     let mut err_buf = vec![0u8; 64 * 1024];
@@ -1018,6 +1221,7 @@ async fn drive_cell(
             _ = tokio::time::sleep_until(deadline), if grace_deadline.is_none() => Step::Interrupt(InterruptCause::Deadline(timeout)),
             _ = interrupt.notified() => Step::Interrupt(InterruptCause::Request),
             _ = ticket.cancel.notified() => Step::Interrupt(InterruptCause::Cancelled),
+            kill_by = shutting_down(shutdown), if !shutdown_seen => Step::Shutdown(kill_by),
             // write() and read() are cancel-safe: if another branch wins,
             // nothing was written or read.
             n = worker.proto.write(&frame[sent..]), if sent < frame.len() => Step::Sent(n),
@@ -1058,13 +1262,22 @@ async fn drive_cell(
                 )));
             }
             Step::Interrupt(cause) => sigint(cause, &mut grace_deadline),
+            Step::Shutdown(kill_by) => {
+                shutdown_seen = true;
+                sigint(InterruptCause::Shutdown, &mut grace_deadline);
+                // Shutdown is bounded: the grace period ends by its kill-by
+                // time, whichever cause started it.
+                grace_deadline = grace_deadline.map(|g| g.min(kill_by));
+            }
             Step::GraceOver => {
+                let grace = grace_deadline
+                    .zip(interrupted_at)
+                    .map(|(end, start)| end.saturating_duration_since(start))
+                    .expect("the grace period follows an interrupt");
                 tracing::warn!(
                     pid,
-                    "cell ignored SIGINT for {:?} ({} of {} bytes of it delivered); killing \
-                     the worker and its process group",
-                    config.interrupt_grace,
-                    sent,
+                    "cell ignored SIGINT for {grace:?} ({sent} of {} bytes of it delivered); \
+                     killing the worker and its process group",
                     frame.len()
                 );
                 *slot.running.lock().unwrap() = None;
@@ -1072,7 +1285,7 @@ async fn drive_cell(
                 tracing::warn!(pid, "worker {status}");
                 let outcome = Outcome::Killed {
                     cause: interrupted.expect("the grace period follows an interrupt"),
-                    grace: config.interrupt_grace,
+                    grace,
                 };
                 return Ok(Some((outcome, stdout.finish(), stderr.finish(), None)));
             }
@@ -1144,11 +1357,19 @@ impl Executor for WorkerExecutor {
     fn create<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, Result<(), ExecError>> {
         // In a task, so a caller that gives up mid-startup can't strand the
         // notebook half-created; it finishes (or cleans up) on its own.
-        let task = tokio::spawn(create_on(
-            self.notebooks.clone(),
-            self.config.clone(),
-            notebook.to_string(),
-        ));
+        let guard = self.tasks.enter();
+        let task = tokio::spawn({
+            let create = create_on(
+                self.notebooks.clone(),
+                self.config.clone(),
+                notebook.to_string(),
+                self.shutdown.subscribe(),
+            );
+            async move {
+                let _guard = guard;
+                create.await
+            }
+        });
         Box::pin(async move { join(task.await) })
     }
 
@@ -1158,35 +1379,40 @@ impl Executor for WorkerExecutor {
         request: RunRequest,
     ) -> BoxFuture<'a, Result<RunOutput, ExecError>> {
         Box::pin(async move {
-            // Before anything can be restarted on this request's behalf.
-            let limit = protocol::MAX_FRAME - 64 * 1024; // room for the envelope
-            if request.code.len() > limit {
-                return Err(ExecError::Request(format!(
-                    "code is {} bytes; the limit is {limit} bytes",
-                    request.code.len()
-                )));
-            }
+            // Validate everything before anything can be restarted on this
+            // request's behalf. The largest possible cell id stands in for
+            // the real one, so a request that fits here fits with any id.
             if request.globals.contains_key("__builtins__") {
                 return Err(ExecError::Request(
                     "a global named __builtins__ would replace the notebook's builtins".into(),
                 ));
             }
-            let slot = self
-                .slot(notebook)
-                .ok_or_else(|| ExecError::NoSuchNotebook(notebook.to_string()))?;
+            protocol::encode_msg(&ToWorker::Run {
+                id: u64::MAX,
+                code: request.code.clone(),
+                globals: request.globals.clone(),
+            })
+            .map_err(|e| ExecError::Request(e.to_string()))?;
+            let slot = self.usable_slot(notebook)?;
             let ticket = Arc::new(Ticket::default());
             // The cell runs in its own task so the worker's protocol state
             // never depends on this future being polled to completion.
-            let task = tokio::spawn(run_on(
+            let guard = self.tasks.enter();
+            let run = run_on(
                 slot,
                 self.config.clone(),
                 notebook.to_string(),
                 request,
                 ticket.clone(),
-            ));
-            let guard = CancelOnDrop(Some(ticket));
+                self.shutdown.subscribe(),
+            );
+            let task = tokio::spawn(async move {
+                let _guard = guard;
+                run.await
+            });
+            let cancel = CancelOnDrop(Some(ticket));
             let result = join(task.await);
-            guard.disarm();
+            cancel.disarm();
             match result? {
                 Some(output) => Ok(output),
                 None => unreachable!("only a dropped caller cancels its ticket"),
@@ -1211,16 +1437,91 @@ impl Executor for WorkerExecutor {
 
     fn drop_notebook<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
         Box::pin(async move {
-            let Some(slot) = self.notebooks.lock().unwrap().remove(notebook) else {
-                return Ok(false);
+            let slot = {
+                let reg = self.notebooks.lock().unwrap();
+                if reg.closing {
+                    return Err(ExecError::ShuttingDown);
+                }
+                match reg.slots.get(notebook) {
+                    Some(slot) => slot.clone(),
+                    None => return Ok(false),
+                }
             };
-            let mut state = slot.state.lock().await;
-            if let SlotState::Live(worker) = &mut *state {
-                let status = worker.kill_and_reap().await;
-                tracing::info!(notebook, "dropped notebook; worker {status}");
+            let mut gone = slot.gone.subscribe();
+            if !slot.closing.swap(true, Ordering::SeqCst) {
+                // The first dropper starts teardown, in a task of its own so
+                // it completes whether or not anyone keeps waiting.
+                let guard = self.tasks.enter();
+                let teardown = teardown(self.notebooks.clone(), notebook.to_string(), slot);
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    teardown.await
+                });
             }
-            *state = SlotState::Gone;
+            // Every dropper waits for the same teardown.
+            if gone.wait_for(|gone| *gone).await.is_err() {
+                unreachable!("the slot (and its sender) outlives this borrow");
+            }
             Ok(true)
+        })
+    }
+
+    fn shutdown(&self, within: Duration) -> BoxFuture<'_, ShutdownReport> {
+        Box::pin(async move {
+            let deadline = tokio::time::Instant::now() + within;
+            let slots: Vec<(String, Arc<Slot>)> = {
+                let mut reg = self.notebooks.lock().unwrap();
+                reg.closing = true;
+                for slot in reg.slots.values() {
+                    slot.closing.store(true, Ordering::SeqCst);
+                }
+                reg.slots
+                    .iter()
+                    .map(|(name, slot)| (name.clone(), slot.clone()))
+                    .collect()
+            };
+            // Running cells are interrupted and escalate on their own, with
+            // the grace period cut to end halfway to the deadline, leaving
+            // the rest for killing and reaping. Queued calls and starting
+            // workers give up.
+            let kill_by = tokio::time::Instant::now() + within / 2;
+            self.shutdown.send_if_modified(|state| {
+                // A second shutdown keeps the first one's (earlier) kill-by.
+                let first = state.is_none();
+                state.get_or_insert(kill_by);
+                first
+            });
+            if tokio::time::timeout_at(deadline, self.tasks.idle())
+                .await
+                .is_err()
+            {
+                tracing::warn!("executor tasks still busy at the shutdown deadline");
+            }
+            let mut report = ShutdownReport::default();
+            for (name, slot) in slots {
+                let stopped = async {
+                    let mut state = slot.state.clone().lock_owned().await;
+                    if let SlotState::Live(worker) = &mut *state {
+                        let status = worker.kill_and_reap().await;
+                        tracing::info!(notebook = name, "shutdown: worker {status}");
+                    }
+                    *state = SlotState::Gone;
+                };
+                match tokio::time::timeout_at(deadline, stopped).await {
+                    Ok(()) => {
+                        self.notebooks.lock().unwrap().release(&name, &slot);
+                        slot.gone.send_replace(true);
+                        report.closed.push(name);
+                    }
+                    Err(_) => {
+                        tracing::error!(notebook = name, "shutdown: worker not stopped in time");
+                        report.unfinished.push(name);
+                    }
+                }
+            }
+            report.closed.sort();
+            report.unfinished.sort();
+            report
         })
     }
 }
