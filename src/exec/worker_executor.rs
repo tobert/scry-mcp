@@ -469,10 +469,19 @@ async fn spawn_worker(config: &WorkerConfig, notebook: &str) -> Result<Worker, E
         sandbox: config.sandbox,
     };
     let ready = async {
-        worker
-            .send(&init)
-            .await
-            .map_err(|e| format!("sending init: {e}"))?;
+        worker.send(&init).await.map_err(|e| {
+            // A worker that dies at once (bad binary, missing Python) can
+            // close its end before init is written; that is the same
+            // failure as EOF below, so say so.
+            if matches!(
+                e.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            ) {
+                format!("the worker exited during startup (sending init: {e})")
+            } else {
+                format!("sending init: {e}")
+            }
+        })?;
         match worker.events.recv().await {
             Some(Event::Msg(FromWorker::Ready {
                 pid: reported,
