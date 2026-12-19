@@ -75,11 +75,21 @@ Python's KeyboardInterrupt only for the running cell. After a grace period the s
 the worker's process group. Only the task driving a cell ever signals or reaps its worker;
 `interrupt()`, client cancellation and dropped `run()` futures just notify that task. This
 keeps signals from reaching a reaped (and possibly reused) pid. Workers are forked from one long-lived thread
-(`src/exec/spawner.rs`) because PDEATHSIG follows the forking *thread*.
+(`src/exec/spawner.rs`) because PDEATHSIG follows the forking *thread*. A requester that gives up
+(shutdown, spawn timeout) drops its `Pending`: a queued job is skipped, and a child forked for
+nobody is SIGKILLed with its group, then reaped.
 
 Integration tests that run Python must use the real binary as the worker:
 `WorkerConfig::new(env!("CARGO_BIN_EXE_scry-mcp"))` (see tests/common). In a test,
 `current_exe()` is the test harness, so executor tests belong in `tests/`, not lib unit tests.
+The exception: failure paths a real process can't produce on demand (a worker stuck in the
+kernel after SIGKILL) use `cfg(test)` hooks (`src/exec/hooks.rs`), so those tests are unit tests
+in `src/exec/worker_executor/tests.rs`, with fake workers built from
+`tests/common/fake_worker_prelude.py`.
+
+A worker not reaped within `REAP_TIMEOUT` of SIGKILL *lingers*: a background task keeps waiting,
+and its notebook's name and slot stay reserved until it is reaped. `shutdown()` reports such
+notebooks as `abandoned`, never `closed`.
 
 SVGs are validated as well-formed XML before rendering, so model mistakes like
 unescaped `&` or `--` inside comments fail with a clear XML parse error rather
