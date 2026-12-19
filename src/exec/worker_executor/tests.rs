@@ -368,3 +368,25 @@ async fn queued_spawns_whose_requester_gave_up_never_run() {
     let held = held.await.unwrap().unwrap_err();
     assert!(matches!(held, ExecError::ShuttingDown), "{held:?}");
 }
+
+/// A failed create releases its name before it returns: the spawner thread
+/// must not still hold the job's claim once the requester has its answer.
+#[tokio::test]
+async fn a_failed_spawn_releases_the_name_before_create_returns() {
+    let _turn = SPAWNER.lock().await;
+    let gate = Arc::new(Gate::default());
+    let _release = ReleaseOnDrop(gate.clone());
+    let mut config = WorkerConfig::new("/nonexistent/scry-mcp");
+    config.hooks.spawn_gate = Some((SpawnHold::AfterReply, gate.clone()));
+    let ex = WorkerExecutor::new(config);
+    let err = tokio::time::timeout(Duration::from_secs(5), ex.create("x"))
+        .await
+        .expect("create answers while the spawner thread is held after its reply")
+        .unwrap_err();
+    assert!(matches!(err, ExecError::Spawn { .. }), "{err:?}");
+    assert!(
+        ex.notebooks().is_empty(),
+        "a failed spawn left its name reserved: {:?}",
+        ex.notebooks()
+    );
+}

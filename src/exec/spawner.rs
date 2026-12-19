@@ -18,8 +18,12 @@
 //!   then reaped, by whichever side holds it: the thread, if the requester
 //!   was gone when the child was ready ([`kill_late_child`]), or the
 //!   requester's [`Pending`], if it gave up with the child already sent;
-//! - the job's [`SpawnClaim`] is held until the thread is done with it, so
-//!   `shutdown()` sees spawns still in progress.
+//! - the job's [`SpawnClaim`] is held until the job is settled, so
+//!   `shutdown()` sees spawns still in progress. A forked child travels
+//!   with the claim, so whoever holds the child holds the claim; a spawn
+//!   error drops the thread's share before replying. Either way the claim
+//!   has ended by the time the requester has its answer, so a failed
+//!   create never finds its own job still counted as in progress.
 
 use super::worker_executor::{SpawnClaim, kill_late_child};
 use std::io;
@@ -29,10 +33,16 @@ use tokio::process::{Child, Command};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
+/// What the spawner thread answers: the child with the job's claim, or why
+/// it couldn't fork.
+type Reply = io::Result<(Child, Arc<SpawnClaim>)>;
+
 struct SpawnRequest {
     command: Command,
     runtime: Handle,
-    reply: oneshot::Sender<io::Result<Child>>,
+    /// A forked child travels with the job's claim, so whoever holds the
+    /// child holds the claim; a spawn error releases it before the reply.
+    reply: oneshot::Sender<Reply>,
     claim: Arc<SpawnClaim>,
     #[cfg(test)]
     hooks: super::hooks::Hooks,
@@ -87,8 +97,23 @@ fn run_job(req: SpawnRequest) {
         }
         hooks.hold(super::hooks::SpawnHold::AfterSpawn);
     }
-    if let Err(Ok(child)) = reply.send(result) {
-        // The requester left while we forked.
+    let result = match result {
+        Ok(child) => Ok((child, claim)),
+        Err(e) => {
+            // No process: nothing to account for once the requester knows.
+            drop(claim);
+            Err(e)
+        }
+    };
+    // A child comes back if the requester left while we forked.
+    let late = reply.send(result).err().and_then(Result::ok);
+    // Done with the job otherwise: the claim went with the reply, or was
+    // dropped with the spawn error.
+    #[cfg(test)]
+    if late.is_none() {
+        hooks.hold(super::hooks::SpawnHold::AfterReply);
+    }
+    if let Some((child, claim)) = late {
         tracing::warn!("a worker was forked after its requester gave up; killing it");
         kill_late_child(child, Some(&runtime), claim);
     }
@@ -97,7 +122,7 @@ fn run_job(req: SpawnRequest) {
 /// A spawn job's reply. Dropping it gives the job up: a queued job is then
 /// skipped, and a child already sent is killed with its process group.
 pub struct Pending {
-    rx: Option<oneshot::Receiver<io::Result<Child>>>,
+    rx: Option<oneshot::Receiver<Reply>>,
     claim: Option<Arc<SpawnClaim>>,
 }
 
@@ -108,8 +133,12 @@ impl Pending {
         let rx = self.rx.as_mut().expect("child() is called once");
         let result = rx.await;
         self.rx = None;
+        // Our claim, and the one that came with a child, end here: from now
+        // on the child is the caller's to kill and reap.
         self.claim = None;
-        result.map_err(|_| io::Error::other("the worker spawner thread dropped the request"))?
+        let (child, _claim) = result
+            .map_err(|_| io::Error::other("the worker spawner thread dropped the request"))??;
+        Ok(child)
     }
 }
 
@@ -121,9 +150,8 @@ impl Drop for Pending {
         // From here the thread can't send: it skips the job if it hasn't
         // started it, or kills the child itself if it is forking it now.
         rx.close();
-        if let Ok(Ok(child)) = rx.try_recv() {
+        if let Ok(Ok((child, claim))) = rx.try_recv() {
             // Sent just before we gave up: ours to clean up.
-            let claim = self.claim.take().expect("held until the child is taken");
             kill_late_child(child, Handle::try_current().ok().as_ref(), claim);
         }
     }
