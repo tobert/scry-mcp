@@ -1141,16 +1141,18 @@ async fn cancel_and_interrupt_act_while_a_cell_is_being_delivered() {
         "{out:#?}"
     );
 
-    // Cancel the next one mid-delivery. (It first restarts the fake
-    // worker; a cell that can't finish waits as long as we let it.)
     assert_eq!(
         ex.worker_pid("deaf2").await,
         None,
         "dead until the next run"
     );
+
+    // Cancel a delivery, on a notebook created up front so the run starts
+    // writing at once (no restart first).
+    ex.create("deaf3").await.unwrap();
     let gave_up = tokio::time::timeout(
         Duration::from_secs(2),
-        ex.run("deaf2", RunRequest::new(big, LONG)),
+        ex.run("deaf3", RunRequest::new(big, LONG)),
     )
     .await;
     assert!(gave_up.is_err());
@@ -1160,7 +1162,7 @@ async fn cancel_and_interrupt_act_while_a_cell_is_being_delivered() {
     let out = bounded(
         "the run after a cancelled delivery",
         T,
-        ex.run("deaf2", next),
+        ex.run("deaf3", next),
     )
     .await
     .unwrap();
