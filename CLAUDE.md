@@ -125,7 +125,9 @@ the worker's process group. Only the task driving a cell ever signals or reaps i
 keeps signals from reaching a reaped (and possibly reused) pid. Workers are forked from one long-lived thread
 (`src/exec/spawner.rs`) because PDEATHSIG follows the forking *thread*. A requester that gives up
 (shutdown, spawn timeout) drops its `Pending`: a queued job is skipped, and a child forked for
-nobody is SIGKILLed with its group, then reaped.
+nobody is SIGKILLed with its group, then reaped. Until a forked child is a `Worker`, `Forked`
+owns it with the spawn claim: a setup failure kills the group and reaps it (or records it
+lingering) before the claim ends, so the name is never freed while a process may remain.
 
 Integration tests that run Python must use the real binary as the worker:
 `WorkerConfig::new(env!("CARGO_BIN_EXE_scry-mcp"))` (see tests/common). In a test,
