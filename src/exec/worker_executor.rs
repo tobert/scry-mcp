@@ -63,7 +63,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
+use tokio::io::{AsyncWriteExt, Interest};
 use tokio::net::unix::pipe;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::Child;
@@ -181,6 +181,57 @@ impl OutputPipe {
             }
         }
     }
+}
+
+/// Which output pipe a read came from.
+enum Output {
+    Stdout(io::Result<usize>),
+    Stderr(io::Result<usize>),
+}
+
+/// Read from whichever output pipe is ready, alternating which one is tried
+/// first: after a read from one, the other gets the first look. A worker
+/// keeping one pipe permanently readable (background writers) can't starve
+/// the other, whose writer would block and never reach `Ready` or `Done`.
+/// Pending only when neither open pipe is readable; cancel-safe, since a
+/// read either completes within one poll or doesn't happen.
+async fn read_output(
+    stdout: &mut OutputPipe,
+    stderr: &mut OutputPipe,
+    out_buf: &mut [u8],
+    err_buf: &mut [u8],
+    stderr_first: &mut bool,
+) -> Output {
+    use std::task::Poll;
+    use tokio::io::{AsyncRead, ReadBuf};
+    fn poll_pipe(
+        cx: &mut std::task::Context<'_>,
+        pipe: &mut OutputPipe,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        if !pipe.open {
+            return Poll::Pending;
+        }
+        let mut rb = ReadBuf::new(buf);
+        std::pin::Pin::new(&mut pipe.rx)
+            .poll_read(cx, &mut rb)
+            .map_ok(|()| rb.filled().len())
+    }
+    std::future::poll_fn(|cx| {
+        for take_stderr in [*stderr_first, !*stderr_first] {
+            let polled = if take_stderr {
+                poll_pipe(cx, stderr, err_buf).map(Output::Stderr)
+            } else {
+                poll_pipe(cx, stdout, out_buf).map(Output::Stdout)
+            };
+            if polled.is_ready() {
+                *stderr_first = !take_stderr;
+                return polled;
+            }
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
@@ -849,6 +900,7 @@ async fn await_ready(
     let mut sent = 0;
     let mut out_buf = vec![0u8; 16 * 1024];
     let mut err_buf = vec![0u8; 16 * 1024];
+    let mut stderr_first = false;
     loop {
         let step = tokio::select! {
             biased;
@@ -857,8 +909,17 @@ async fn await_ready(
             r = worker.exit.readable() => Boot::Exited(r.map(drop)),
             // write() is cancel-safe: if another branch wins, nothing was written.
             n = worker.proto.write(&init[sent..]), if sent < init.len() => Boot::Sent(n),
-            n = worker.stdout.rx.read(&mut out_buf), if worker.stdout.open => Boot::Stdout(n),
-            n = worker.stderr.rx.read(&mut err_buf), if worker.stderr.open => Boot::Stderr(n),
+            // The two pipes take turns; see read_output.
+            o = read_output(
+                &mut worker.stdout,
+                &mut worker.stderr,
+                &mut out_buf,
+                &mut err_buf,
+                &mut stderr_first,
+            ), if worker.stdout.open || worker.stderr.open => match o {
+                Output::Stdout(n) => Boot::Stdout(n),
+                Output::Stderr(n) => Boot::Stderr(n),
+            },
         };
         match step {
             Boot::Shutdown => return Err(StartupError::Shutdown),
@@ -1209,10 +1270,13 @@ async fn drive_cell(
     let mut sent = 0;
     let mut out_buf = vec![0u8; 64 * 1024];
     let mut err_buf = vec![0u8; 64 * 1024];
+    let mut stderr_first = false;
 
     loop {
         // Biased: a finished cell wins over a simultaneous interrupt, and
         // timers and requests are never starved by a cell flooding output.
+        // The two output pipes take turns (read_output), so neither can
+        // starve the other.
         let step = tokio::select! {
             biased;
             ev = worker.events.recv() => Step::Event(ev),
@@ -1225,8 +1289,16 @@ async fn drive_cell(
             // write() and read() are cancel-safe: if another branch wins,
             // nothing was written or read.
             n = worker.proto.write(&frame[sent..]), if sent < frame.len() => Step::Sent(n),
-            n = worker.stdout.rx.read(&mut out_buf), if worker.stdout.open => Step::Stdout(n),
-            n = worker.stderr.rx.read(&mut err_buf), if worker.stderr.open => Step::Stderr(n),
+            o = read_output(
+                &mut worker.stdout,
+                &mut worker.stderr,
+                &mut out_buf,
+                &mut err_buf,
+                &mut stderr_first,
+            ), if worker.stdout.open || worker.stderr.open => match o {
+                Output::Stdout(n) => Step::Stdout(n),
+                Output::Stderr(n) => Step::Stderr(n),
+            },
         };
         match step {
             Step::Sent(Ok(0)) => {

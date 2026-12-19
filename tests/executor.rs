@@ -1329,6 +1329,56 @@ async fn a_noisy_startup_does_not_block_the_worker() {
     assert!(out.stdout.is_empty(), "startup noise isn't cell output");
 }
 
+/// Python that keeps the worker's stdout pipe full from four background
+/// `yes` writers (it is grown to 1 MiB first, so every server read of it is
+/// a full buffer and stdout never looks drained), then writes `ERR_FLOOD`
+/// bytes to stderr, more than that pipe holds, so the write only completes
+/// if the server reads stderr while stdout stays busy.
+fn stdout_flood_then_big_stderr() -> String {
+    format!(
+        "import fcntl, subprocess\n\
+         fcntl.fcntl(1, 1031, 1 << 20)  # F_SETPIPE_SZ\n\
+         procs = [subprocess.Popen(['yes', 'o' * 4000]) for _ in range(4)]\n\
+         os.write(2, b'e' * {ERR_FLOOD})\n\
+         for p in procs: p.kill(); p.wait()\n"
+    )
+}
+
+const ERR_FLOOD: usize = 4 << 20;
+
+/// Sustained stdout must not starve stderr while waiting for `Ready`: the
+/// worker blocks writing stderr and would never become ready.
+#[tokio::test]
+async fn stdout_flood_does_not_starve_stderr_during_startup() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let fake = FakeWorker::new(
+        "flood-start",
+        &format!("{}ready()\nserve_runs()", stdout_flood_then_big_stderr()),
+    );
+    let ex = executor(fake.config()); // 10 s startup timeout
+    if let Err(e) = bounded("a startup flooding stdout", T, ex.create("flood")).await {
+        let e = e.to_string();
+        panic!("startup failed: {}", &e[..e.len().min(300)]);
+    }
+    let out = ex.run("flood", RunRequest::new("pass", T)).await.unwrap();
+    assert!(out.outcome.is_ok(), "{out:#?}");
+}
+
+/// The same while a cell runs: it must reach `Done`, not its deadline.
+#[tokio::test]
+async fn stdout_flood_does_not_starve_stderr_during_a_cell() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let ex = open_executor();
+    let code = format!("import os\n{}", stdout_flood_then_big_stderr());
+    let out = bounded("a cell flooding stdout", T, async {
+        run_with(&ex, "flood", &code, Duration::from_secs(10)).await
+    })
+    .await;
+    assert!(out.outcome.is_ok(), "{:#?}", out.outcome);
+    let err_bytes = out.stderr.text.len() as u64 + out.stderr.truncated_bytes;
+    assert_eq!(err_bytes, ERR_FLOOD as u64, "all of stderr was read");
+}
+
 /// A worker that fails during startup after a lot of output: the error
 /// carries bounded diagnostics, not megabytes.
 #[tokio::test]
