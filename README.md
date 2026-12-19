@@ -158,17 +158,26 @@ Socket safety:
   stale socket that nothing is listening on is removed and replaced, and the
   log says so. A path that isn't a socket, or a socket owned by another user,
   is never touched; scry exits with an error.
+- The socket path must fit in a Unix socket address (at most 107 bytes),
+  since that is the path clients connect to. A longer one is refused before
+  anything is created.
 - At shutdown, or if startup fails after the bind, scry removes the socket
-  only if the name is still the socket it bound. (Another process running as
-  you could swap it between that check and the unlink; it could also just run
-  code as you.)
+  only if the name is still the socket it bound. Right after binding, scry
+  reads the new socket's identity with a directory-relative `fstatat`, which
+  needs no new file descriptor, so even running out of descriptors after
+  the bind still cleans up. The one exception: if that `fstatat` itself
+  fails, or finds something other than a socket of yours, scry can't tell
+  the socket from one someone else put there, so it leaves it in place and
+  says so as it exits. (Another process running as you could swap the name
+  between the identity check and the unlink; it could also just run code as
+  you.)
 - scry checks every request itself before it reaches the MCP handler (rmcp's
   own checks stay on behind it). Any `Origin` header gets 403, whatever its
   value (`null` and empty included), so no browser page can talk to it. There
   must be exactly one `Host` header, naming `localhost`, `127.0.0.1` or
-  `[::1]` with an optional port, and an absolute-form request target must name
-  the same host and port. Tests send real tool calls with refused headers and
-  check that nothing ran.
+  `[::1]` with an optional port (0 to 65535), and an absolute-form request
+  target must name the same host and port. Tests send real tool calls with
+  refused headers and check that nothing ran.
 
 #### kaijutsu
 
@@ -210,8 +219,11 @@ The gallery has no access to the Python executor. Its handlers get a read-only
 view of the board store. Hardening:
 
 - GET and HEAD only; every other method gets 405.
-- The `Host` header must be `localhost`, `127.0.0.1`, `[::1]` or the configured
-  bind host (any port), or the request gets 403. This blocks DNS rebinding.
+- There must be exactly one `Host` header, naming `localhost`, `127.0.0.1`,
+  `[::1]` or the configured bind host, with an optional port (0 to 65535); an
+  absolute-form request target must name the same host and port. Anything
+  else gets 403. This blocks DNS rebinding. (The same rules as the MCP
+  endpoint, with a different list of names.)
 - Pages carry a Content-Security-Policy with no inline script (`script-src
   'self'`; the live-reload script is `/gallery/app.js`), plus
   `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
@@ -391,10 +403,30 @@ The default of 30 s keeps the deadline plus the grace period under the common
 60 s client request timeout. That way the model gets scry's explanation rather
 than a bare client timeout while the cell keeps spinning.
 
-When the client ends the session, or scry gets SIGTERM or SIGINT, running
-cells are interrupted, those that don't stop are killed, and every worker is
-reaped before scry exits (within 10 s after a session ends, 2 s after a
-signal, since MCP stdio clients send SIGKILL soon after SIGTERM).
+When the client ends the session, or scry gets SIGTERM or SIGINT, scry
+shuts down in steps, each with its own bound. These add up; there is no
+single overall deadline:
+
+1. MCP stops. `stdio`, session ended: rmcp gives calls in flight up to 5 s.
+   `stdio`, signal: no wait. `serve`, signal: the socket stops accepting,
+   requests in flight get up to 5 s to finish, then they are cancelled
+   (their cells interrupted) and get up to 2 s more to answer, then any
+   connection still open is closed.
+2. The gallery, if any, stops: requests get up to 2 s, then its connections
+   are closed and its socket removed.
+3. The workers stop: running cells are interrupted, those that don't stop
+   are killed, and workers are reaped. This step gets 10 s, except 2 s for
+   `stdio` after a signal, since MCP stdio clients send SIGKILL soon after
+   SIGTERM. A worker still not done when it runs out is left to die with
+   scry (`PR_SET_PDEATHSIG`), and the log names it.
+4. Tool calls still unwinding get up to 2 s to send their results.
+
+So the worst cases are about 19 s for `stdio` after the session ends, 6 s
+for `stdio` after a signal, and 21 s for `serve` after a signal; normally
+each step finishes at once. `serve` removes its MCP socket last. With a
+gallery, a `stdio` client's SIGKILL can land before step 3 is done; the
+workers still die with scry, and a `unix:` gallery's socket is left behind
+until the next start removes it as stale.
 
 `--max-workers` (default 16) caps the number of boards. Creating one more fails
 with an error that lists the existing boards; nothing is evicted. Workers die

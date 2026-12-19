@@ -11,10 +11,11 @@
 //! Origin checks stay on as a second layer): any `Origin` header, whatever
 //! its value (`null` and empty included) or count, is refused with 403;
 //! there must be exactly one `Host`, naming `localhost`, `127.0.0.1` or
-//! `[::1]` (any port); and an absolute-form request target must name the
-//! same authority as `Host`. Connections from another uid are refused before
+//! `[::1]` (any valid port); and an absolute-form request target must name
+//! the same authority as `Host` ([`crate::authority`]). Connections from another uid are refused before
 //! any of that ([`crate::socket::peer_cred_layer`]).
 
+use crate::authority;
 use crate::server::ScryServer;
 use crate::socket;
 use axum::Router;
@@ -91,59 +92,23 @@ pub fn check_request(headers: &HeaderMap, uri: &Uri) -> Result<(), String> {
                 .into(),
         );
     }
-    let mut hosts = headers.get_all(header::HOST).iter();
-    let host = match (hosts.next(), hosts.next()) {
-        (Some(h), None) => h,
-        (None, _) => return Err("the Host header is missing".into()),
-        (Some(_), Some(_)) => return Err("more than one Host header".into()),
-    };
-    let host = host
-        .to_str()
-        .map_err(|_| "the Host header is not visible ASCII".to_string())?;
-    if !is_loopback_authority(host) {
-        return Err(format!(
-            "Host {host:?} is not localhost, 127.0.0.1 or [::1] (with an optional port)"
-        ));
-    }
-    if let Some(authority) = uri.authority()
-        && !authority.as_str().eq_ignore_ascii_case(host)
-    {
-        return Err(format!(
-            "the request target names {:?} but Host is {host:?}",
-            authority.as_str()
-        ));
-    }
-    Ok(())
+    authority::check_host(
+        headers,
+        uri,
+        is_loopback_authority,
+        "localhost, 127.0.0.1 or [::1] (with an optional port)",
+    )
 }
 
-/// `localhost`, `127.0.0.1` or `[::1]`, then optionally `:` and a port.
-/// `localhost` in any case; nothing else (no trailing dot, no other
-/// spelling of an address).
+/// `localhost`, `127.0.0.1` or `[::1]`, then optionally `:` and a port
+/// ([`authority::split_authority`]). `localhost` in any case; nothing else
+/// (no trailing dot, no other spelling of an address).
 pub fn is_loopback_authority(authority: &str) -> bool {
-    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-        match rest.split_once(']') {
-            Some((host, port)) => (host, port),
-            None => return false,
-        }
-    } else {
-        match authority.find(':') {
-            Some(i) => (&authority[..i], &authority[i..]),
-            None => (authority, ""),
-        }
-    };
-    let port_ok = match port.strip_prefix(':') {
-        None => port.is_empty(),
-        Some(digits) => {
-            !digits.is_empty() && digits.len() <= 5 && digits.bytes().all(|b| b.is_ascii_digit())
-        }
-    };
-    let bracketed = authority.starts_with('[');
-    let host_ok = if bracketed {
-        host == "::1"
-    } else {
-        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
-    };
-    port_ok && host_ok
+    match authority::split_authority(authority) {
+        Some((host, true)) => host == "::1",
+        Some((host, false)) => host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1",
+        None => false,
+    }
 }
 
 #[cfg(test)]
@@ -160,6 +125,7 @@ mod tests {
             "127.0.0.1:80",
             "[::1]",
             "[::1]:9",
+            "localhost:65535",
         ] {
             assert!(is_loopback_authority(ok), "{ok} should be allowed");
         }
@@ -169,6 +135,10 @@ mod tests {
             "localhost:",
             "localhost:abc",
             "localhost:123456",
+            "localhost:99999",
+            "localhost:65536",
+            "localhost:+80",
+            "[::1]:",
             "localhost:80:80",
             "localhost.evil.example",
             "evil.example",

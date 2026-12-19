@@ -29,12 +29,21 @@
 //!   be our socket, never through a pathname.
 //! - Every connection's peer credentials (`SO_PEERCRED`) are checked; a peer
 //!   whose uid isn't our euid gets 403 ([`peer_cred_layer`]).
+//! - The path as given (made absolute) must fit in a `sockaddr_un`, since
+//!   that is what clients connect to; this is checked before anything is
+//!   created, because binding through the shorter `/proc` alias would
+//!   otherwise succeed.
 //! - On shutdown the socket is unlinked only if the name is still our inode
-//!   ([`SocketGuard`]). The guard exists from right after `bind`, so a
-//!   failure after that still cleans up.
+//!   ([`SocketGuard`]). Right after `bind`, the new socket's identity is
+//!   read with `fstatat` on the directory (no new descriptor needed) and the
+//!   guard is armed before anything else, so a later failure (even running
+//!   out of descriptors) removes the socket again.
 //!
-//! Residual: between the identity check and `unlinkat`, a process running as
-//! *our* uid could swap the name. It could run code as us anyway.
+//! Residuals: if that one `fstatat` fails, or finds something that isn't a
+//! socket of ours, the socket is left in place and startup fails saying so:
+//! without its identity scry can't tell it from one someone else put there.
+//! And between the identity check and `unlinkat`, a process running as *our*
+//! uid could swap the name. It could run code as us anyway.
 
 use anyhow::{Context, bail};
 use axum::extract::{ConnectInfo, Request};
@@ -133,6 +142,9 @@ impl Drop for SocketGuard {
     }
 }
 
+/// Longest pathname a `sockaddr_un` holds (108 bytes with the NUL).
+const SUN_PATH_MAX: usize = 107;
+
 /// `/proc/self/fd/<dir>/<name>`: a pathname that reaches `name` in the
 /// directory `dir` holds open, whatever happens to the original path.
 fn anchored(dir: &OwnedFd, name: &OsStr) -> PathBuf {
@@ -153,6 +165,24 @@ pub async fn bind_private(path: &Path, what: &str) -> anyhow::Result<PrivateSock
         bail!("{what} path {} has no parent directory", path.display());
     };
 
+    // Clients connect to `path` itself, not to the /proc alias we bind
+    // through, so it must fit in a sockaddr_un. Checked before anything is
+    // created.
+    if let Err(e) = std::os::unix::net::SocketAddr::from_pathname(&path) {
+        let len = path.as_os_str().len();
+        if len > SUN_PATH_MAX {
+            bail!(
+                "{what} path {} is too long for a Unix socket address ({len} bytes; at most \
+                 {SUN_PATH_MAX} fit), so clients could not connect to it. Use a shorter path.",
+                path.display()
+            );
+        }
+        bail!(
+            "{what} path {} is not a valid Unix socket address: {e}",
+            path.display()
+        );
+    }
+
     let dir = open_private_dir(parent, what, CreateMissing::Last)?;
     let lock = lock_in(&dir, &name, &path, what)?;
     clear_stale(&dir, &name, &path, what).await?;
@@ -165,23 +195,19 @@ pub async fn bind_private(path: &Path, what: &str) -> anyhow::Result<PrivateSock
             bind_at.display()
         )
     })?;
-    // Identify what we just created, through its own O_PATH descriptor
-    // (never following a symlink), and guard it at once: any failure after
-    // this point removes the socket again.
-    let sock = rustix::fs::openat(
-        &dir,
-        name.as_os_str(),
-        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .with_context(|| {
-        format!(
-            "cannot open the {what} just bound at {} to check it; it is left in place",
-            path.display()
-        )
-    })?;
-    let st = rustix::fs::fstat(&sock)
-        .with_context(|| format!("cannot stat the {what} just bound at {}", path.display()))?;
+    // Identify what we just created with `fstatat` on the directory, which
+    // needs no new descriptor (so it can't fail for lack of one), and guard
+    // it at once: any failure after this point removes the socket again.
+    // If even that fails, the socket is left in place: without its identity
+    // we can't tell it from one someone else put there.
+    let st = rustix::fs::statat(&dir, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW).with_context(
+        || {
+            format!(
+                "cannot stat the {what} just bound at {}; it is left in place",
+                path.display()
+            )
+        },
+    )?;
     if FileType::from_raw_mode(st.st_mode) != FileType::Socket || st.st_uid != euid() {
         bail!(
             "{} is not the socket this process just bound (someone with our uid replaced \
@@ -197,6 +223,34 @@ pub async fn bind_private(path: &Path, what: &str) -> anyhow::Result<PrivateSock
         ino: st.st_ino,
         _lock: lock,
     };
+    // The socket's own O_PATH descriptor (never following a symlink), for
+    // chmod; it must be the inode guarded above.
+    let sock = rustix::fs::openat(
+        &guard.dir,
+        guard.name.as_os_str(),
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| {
+        format!(
+            "cannot open the {what} just bound at {} to chmod it",
+            guard.path.display()
+        )
+    })?;
+    let st = rustix::fs::fstat(&sock).with_context(|| {
+        format!(
+            "cannot stat the {what} just bound at {}",
+            guard.path.display()
+        )
+    })?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Socket
+        || (st.st_dev, st.st_ino) != (guard.dev, guard.ino)
+    {
+        bail!(
+            "{} changed while it was being set up (someone with our uid replaced it)",
+            guard.path.display()
+        );
+    }
     // chmod through the magic link of the socket's own descriptor: it can
     // only reach the inode we just checked.
     rustix::fs::chmod(
@@ -298,8 +352,14 @@ pub fn open_private_dir(dir: &Path, what: &str, create: CreateMissing) -> anyhow
     let mut fd =
         rustix::fs::open("/", flags | OFlags::DIRECTORY, Mode::empty()).context("cannot open /")?;
     let st = rustix::fs::fstat(&fd).context("cannot stat /")?;
+    if components.is_empty() {
+        // The directory is `/` itself: it gets the private-directory rules,
+        // not only the ancestor ones.
+        check_parent_dir(&here, true, st.st_uid, st.st_mode, euid(), what)?;
+        return Ok(fd);
+    }
     let mut shared_sticky = check_ancestor(&here, st.st_uid, st.st_mode, euid(), false, what)?;
-    let last = components.len().saturating_sub(1);
+    let last = components.len() - 1;
     for (i, name) in components.into_iter().enumerate() {
         here.push(name);
         let is_last = i == last;
@@ -645,6 +705,24 @@ mod tests {
         let err = check_parent_dir(d, true, 1000, 0o41777, 1000, "test").unwrap_err();
         assert!(err.to_string().contains("mode 1777"), "{err}");
         assert!(check_parent_dir(d, false, 1000, 0o700, 1000, "test").is_err());
+    }
+
+    /// A socket directly under `/` makes `/` the socket's directory, so it
+    /// must pass the socket-directory rules, not only the ancestor ones.
+    #[test]
+    fn root_as_the_socket_directory_gets_the_socket_directory_rules() {
+        let got = open_private_dir(Path::new("/"), "test socket", CreateMissing::Last);
+        if euid() == 0 {
+            // root owns / and it isn't group/world-writable on a sane system.
+            assert!(got.is_ok(), "{:?}", got.err());
+        } else {
+            let err = got.expect_err("/ is root's, not ours: refused");
+            assert!(
+                err.to_string()
+                    .contains("refusing to use / for the test socket"),
+                "{err}"
+            );
+        }
     }
 
     fn cred(uid: u32) -> PeerCred {

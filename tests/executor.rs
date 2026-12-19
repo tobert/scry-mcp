@@ -16,6 +16,8 @@ const T: Duration = Duration::from_secs(20);
 /// A deadline no test should reach: hitting it means an interrupt or
 /// cancellation didn't work (the watchdog fires first).
 const LONG: Duration = Duration::from_secs(600);
+/// Scheduling allowance on top of a bound the executor promises.
+const SLACK: Duration = Duration::from_secs(2);
 
 /// Poll `call` until `running` exists, then drop it, as a client giving up
 /// on a cell that is known to be executing. Panics if `call` finishes.
@@ -1335,6 +1337,56 @@ async fn a_noisy_startup_does_not_block_the_worker() {
     assert!(out.stdout.is_empty(), "startup noise isn't cell output");
 }
 
+/// Python that keeps the worker's stdout pipe full from four background
+/// `yes` writers (it is grown to 1 MiB first, so every server read of it is
+/// a full buffer and stdout never looks drained), then writes `ERR_FLOOD`
+/// bytes to stderr, more than that pipe holds, so the write only completes
+/// if the server reads stderr while stdout stays busy.
+fn stdout_flood_then_big_stderr() -> String {
+    format!(
+        "import fcntl, subprocess\n\
+         fcntl.fcntl(1, 1031, 1 << 20)  # F_SETPIPE_SZ\n\
+         procs = [subprocess.Popen(['yes', 'o' * 4000]) for _ in range(4)]\n\
+         os.write(2, b'e' * {ERR_FLOOD})\n\
+         for p in procs: p.kill(); p.wait()\n"
+    )
+}
+
+const ERR_FLOOD: usize = 4 << 20;
+
+/// Sustained stdout must not starve stderr while waiting for `Ready`: the
+/// worker blocks writing stderr and would never become ready.
+#[tokio::test]
+async fn stdout_flood_does_not_starve_stderr_during_startup() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let fake = FakeWorker::new(
+        "flood-start",
+        &format!("{}ready()\nserve_runs()", stdout_flood_then_big_stderr()),
+    );
+    let ex = executor(fake.config()); // 10 s startup timeout
+    if let Err(e) = bounded("a startup flooding stdout", T, ex.create("flood")).await {
+        let e = e.to_string();
+        panic!("startup failed: {}", &e[..e.len().min(300)]);
+    }
+    let out = ex.run("flood", RunRequest::new("pass", T)).await.unwrap();
+    assert!(out.outcome.is_ok(), "{out:#?}");
+}
+
+/// The same while a cell runs: it must reach `Done`, not its deadline.
+#[tokio::test]
+async fn stdout_flood_does_not_starve_stderr_during_a_cell() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let ex = open_executor();
+    let code = format!("import os\n{}", stdout_flood_then_big_stderr());
+    let out = bounded("a cell flooding stdout", T, async {
+        run_with(&ex, "flood", &code, Duration::from_secs(10)).await
+    })
+    .await;
+    assert!(out.outcome.is_ok(), "{:#?}", out.outcome);
+    let err_bytes = out.stderr.text.len() as u64 + out.stderr.truncated_bytes;
+    assert_eq!(err_bytes, ERR_FLOOD as u64, "all of stderr was read");
+}
+
 /// A worker that fails during startup after a lot of output: the error
 /// carries bounded diagnostics, not megabytes.
 #[tokio::test]
@@ -1531,11 +1583,15 @@ async fn dropping_a_busy_notebook_is_orderly_even_if_the_caller_gives_up() {
 /// shutdown() stops everything within its bound: running cells are
 /// interrupted (and killed if they ignore it), queued and new work is
 /// refused, a worker still starting is abandoned, and every worker is
-/// reaped.
+/// reaped. The grace period (10 s) is longer than the shutdown's budget
+/// (4 s), so only shutdown cutting it short keeps the bound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_stops_everything_within_its_bound() {
     let _wd = Watchdog::new(WATCHDOG);
-    let ex = Arc::new(open_executor()); // 1 s grace
+    let mut config = worker_config();
+    config.sandbox = false;
+    config.interrupt_grace = Duration::from_secs(10);
+    let ex = Arc::new(executor(config));
     run(&ex, "idle", "pass").await;
     run(&ex, "busy", "pass").await;
     let pids = [
@@ -1557,8 +1613,16 @@ async fn shutdown_stops_everything_within_its_bound() {
         tokio::spawn(async move { ex.run("busy", RunRequest::new("pass", LONG)).await })
     };
 
-    let report = bounded("shutdown", T, ex.shutdown(Duration::from_secs(10))).await;
+    let within = Duration::from_secs(4);
+    let started = Instant::now();
+    let report = bounded("shutdown", T, ex.shutdown(within)).await;
+    let took = started.elapsed();
+    assert!(
+        took < within + SLACK,
+        "shutdown took {took:?} of {within:?}"
+    );
     assert!(report.unfinished.is_empty(), "{report:?}");
+    assert!(report.abandoned.is_empty(), "{report:?}");
     assert_eq!(report.closed, ["busy", "idle"], "{report:?}");
 
     let busy = busy.await.unwrap().unwrap();
@@ -1602,8 +1666,17 @@ async fn shutdown_abandons_a_worker_that_is_still_starting() {
         tokio::spawn(async move { ex.create("slow").await })
     };
     starting.wait(T).await;
-    let report = bounded("shutdown", T, ex.shutdown(Duration::from_secs(5))).await;
+    let within = Duration::from_secs(5);
+    let started = Instant::now();
+    let report = bounded("shutdown", T, ex.shutdown(within)).await;
+    let took = started.elapsed();
+    assert!(
+        took < within + SLACK,
+        "shutdown took {took:?} of {within:?}"
+    );
     assert!(report.unfinished.is_empty(), "{report:?}");
+    assert!(report.abandoned.is_empty(), "{report:?}");
+    assert_eq!(report.closed, ["slow"], "{report:?}");
     let err = create.await.unwrap().unwrap_err();
     assert!(matches!(err, ExecError::ShuttingDown), "{err:?}");
     assert!(ex.notebooks().is_empty());

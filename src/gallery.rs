@@ -3,10 +3,12 @@
 //! The gallery never reaches the executor: its router's state is a
 //! [`BoardsView`], which can only read boards and subscribe to changes. It
 //! answers GET and HEAD only, checks `Host` against an allowlist (a DNS
-//! rebinding defence), and sends a CSP with every response. Raw SVG is
+//! rebinding defence) with the same strictness as the MCP endpoint
+//! ([`crate::authority`]), and sends a CSP with every response. Raw SVG is
 //! model-generated and may contain `<script>`, so it is served with a CSP
 //! that sandboxes it away from the gallery's origin.
 
+use crate::authority;
 use crate::board::{BoardsView, GalleryLocation, html_escape, url_encode};
 use crate::http_serve::{self, HttpServer};
 use crate::socket::{self, SocketGuard};
@@ -144,33 +146,17 @@ impl HostPolicy {
         Self { names }
     }
 
-    /// Whether a `Host` header value names this gallery.
+    /// Whether a `Host` header value names this gallery: a well-formed
+    /// authority ([`authority::split_authority`]) whose host is on the
+    /// list. A bracketed host must be an IPv6 address.
     pub fn allows(&self, host_header: &str) -> bool {
-        let Some(host) = host_of_authority(host_header) else {
+        let Some((host, bracketed)) = authority::split_authority(host_header) else {
             return false;
         };
-        let host = host.to_ascii_lowercase();
-        self.names.contains(&host)
-    }
-}
-
-/// The host part of `host[:port]` / `[v6][:port]`, or None if malformed.
-fn host_of_authority(authority: &str) -> Option<&str> {
-    let port_ok = |p: &str| p.is_empty() || p.bytes().all(|b| b.is_ascii_digit());
-    if let Some(rest) = authority.strip_prefix('[') {
-        let (host, after) = rest.split_once(']')?;
-        match after.strip_prefix(':') {
-            Some(p) if port_ok(p) => Some(host),
-            None if after.is_empty() => Some(host),
-            _ => None,
+        if bracketed && host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
         }
-    } else {
-        match authority.rsplit_once(':') {
-            Some((host, p)) if port_ok(p) && !host.contains(':') && !host.is_empty() => Some(host),
-            Some(_) => None,
-            None if !authority.is_empty() => Some(authority),
-            None => None,
-        }
+        self.names.contains(&host.to_ascii_lowercase())
     }
 }
 
@@ -264,27 +250,18 @@ async fn host_check(
     request: Request,
     next: Next,
 ) -> Response {
-    let header_host = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok());
-    let uri_host = request.uri().authority().map(|a| a.as_str());
-    let ok = match (header_host, uri_host) {
-        (None, None) => false,
-        (h, u) => h.is_none_or(|h| hosts.allows(h)) && u.is_none_or(|u| hosts.allows(u)),
-    };
-    if ok {
-        return next.run(request).await;
+    match authority::check_host(
+        request.headers(),
+        request.uri(),
+        |h| hosts.allows(h),
+        "a name this gallery serves (localhost, 127.0.0.1, [::1] or its bind host)",
+    ) {
+        Ok(()) => next.run(request).await,
+        Err(why) => {
+            tracing::warn!("gallery refused a request (possible DNS rebinding): {why}");
+            (StatusCode::FORBIDDEN, format!("Forbidden: {why}\n")).into_response()
+        }
     }
-    tracing::warn!(
-        host = ?header_host,
-        "gallery rejected a request for a host it doesn't serve (possible DNS rebinding)"
-    );
-    (
-        StatusCode::FORBIDDEN,
-        "Forbidden: Host header is not allowed\n",
-    )
-        .into_response()
 }
 
 async fn security_headers(request: Request, next: Next) -> Response {
@@ -912,6 +889,10 @@ mod tests {
             "[::2]:3333",
             "",
             "localhost:abc",
+            "localhost:",
+            "localhost:99999",
+            "localhost:+80",
+            "[localhost]",
             "::1",
             "[::1]x",
         ] {

@@ -692,6 +692,100 @@ async fn dot_dot_in_the_socket_path_is_refused() {
     assert!(stderr.contains("contains '..'"), "{stderr}");
 }
 
+/// Startup under every file-descriptor limit from tiny upward: a run either
+/// serves, or fails and leaves no socket behind. Somewhere in the sweep the
+/// limit lands right after `bind` (the listener takes the last descriptor),
+/// which is the window where a socket used to be left unguarded.
+#[tokio::test]
+async fn startup_failure_at_any_fd_limit_leaves_no_socket() {
+    let _wd = Watchdog::new(Duration::from_secs(120));
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    let log = dir.path().join("serve.log");
+    let mut hit_after_bind = false;
+    for limit in 4..=256u64 {
+        let mut cmd = serve_cmd(&socket);
+        cmd.env("RUST_LOG", "scry_mcp=info")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .kill_on_drop(true);
+        // SAFETY: setrlimit is async-signal-safe; nothing else runs here.
+        unsafe {
+            cmd.pre_exec(move || {
+                let lim = libc::rlimit {
+                    rlim_cur: limit,
+                    rlim_max: limit,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn serve");
+        let stderr = || std::fs::read_to_string(&log).unwrap_or_default();
+        let end = tokio::time::Instant::now() + SERVE_DEADLINE;
+        let served = loop {
+            if let Some(_status) = child.try_wait().unwrap() {
+                break false;
+            }
+            if stderr().contains("Scry MCP serving") {
+                break true;
+            }
+            assert!(
+                tokio::time::Instant::now() < end,
+                "limit {limit}: neither served nor exited:\n{}",
+                stderr()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        if served {
+            unsafe { libc::kill(child.id().unwrap() as libc::pid_t, libc::SIGTERM) };
+            tokio::time::timeout(SERVE_DEADLINE, child.wait())
+                .await
+                .expect("serve exits on SIGTERM")
+                .unwrap();
+            assert!(!socket.exists(), "limit {limit}: socket left after SIGTERM");
+            break;
+        }
+        let text = stderr();
+        hit_after_bind |= text.contains("just bound");
+        assert!(
+            std::fs::symlink_metadata(&socket).is_err(),
+            "limit {limit}: startup failed and left the socket behind:\n{text}"
+        );
+    }
+    assert!(
+        hit_after_bind,
+        "no limit in the sweep failed right after bind; the test no longer exercises \
+         that window"
+    );
+}
+
+/// A socket path too long for `sockaddr_un` could still be bound through
+/// the short `/proc/self/fd/N/NAME` alias, and then advertised at a path no
+/// client can connect to. It is refused before anything is created.
+#[tokio::test]
+async fn socket_path_too_long_for_clients_is_refused() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let deep = dir.path().join("d".repeat(60));
+    std::fs::create_dir(&deep).unwrap();
+    let sock_dir = deep.join("e".repeat(60));
+    let socket = sock_dir.join("s.sock");
+    assert!(socket.as_os_str().len() > 107, "{}", socket.display());
+
+    let (status, stderr) = serve_expecting_failure(serve_cmd(&socket)).await;
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains("too long"), "{stderr}");
+    assert!(
+        stderr.contains(socket.to_str().unwrap()),
+        "names the path: {stderr}"
+    );
+    assert!(!sock_dir.exists(), "nothing was created");
+}
+
 /// SIGTERM: the socket is removed and the Python workers stop; exit status 0.
 #[tokio::test]
 async fn sigterm_removes_the_socket_and_stops_workers() {

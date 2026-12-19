@@ -238,6 +238,38 @@ async fn foreign_host_headers_are_refused() {
     }
 }
 
+/// The gallery's Host handling is as strict as the MCP endpoint's: exactly
+/// one Host, a valid port, and an absolute-form target naming the same
+/// authority as Host. (Its allowlist differs: loopback names plus the bind
+/// host, any port.)
+#[tokio::test]
+async fn host_and_request_target_must_agree() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let (_g, loc) = gallery("tcp:127.0.0.1:0").await;
+    let addr = authority(&loc);
+    let refused: &[(&str, &[(&str, &str)])] = &[
+        ("/gallery/", &[("Host", "localhost"), ("Host", "localhost")]),
+        ("/gallery/", &[("Host", "localhost:99999")]),
+        ("/gallery/", &[("Host", "localhost:")]),
+        ("http://localhost/gallery/", &[]),
+        ("http://evil.example/gallery/", &[("Host", "localhost")]),
+        ("http://localhost:1/gallery/", &[("Host", "127.0.0.1")]),
+        ("http://localhost:1/gallery/", &[("Host", "localhost:2")]),
+    ];
+    for (target, headers) in refused {
+        let r = http_tcp(&addr, "GET", target, headers, b"").await;
+        assert_eq!(r.status, 403, "{target} {headers:?}: {}", r.text());
+        assert_page_headers(&r);
+    }
+    for (target, host) in [
+        ("http://localhost/gallery/", "localhost"),
+        ("http://LOCALHOST:1/gallery/", "localhost:1"),
+    ] {
+        let r = http_tcp(&addr, "GET", target, &[("Host", host)], b"").await;
+        assert_eq!(r.status, 200, "{target} Host {host}: {}", r.text());
+    }
+}
+
 #[tokio::test]
 async fn ipv6_loopback_gallery() {
     let _wd = Watchdog::new(WATCHDOG);
@@ -303,6 +335,22 @@ async fn unix_gallery_refuses_a_symlinked_directory() {
     let err = BoundGallery::bind(&spec).await.err().expect("must refuse");
     assert!(format!("{err:#}").contains("is a symlink"), "{err:#}");
     assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+}
+
+/// The gallery socket gets the same length check as the MCP socket.
+#[tokio::test]
+async fn unix_gallery_path_too_long_for_clients_is_refused() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let deep = dir.path().join("d".repeat(60));
+    std::fs::create_dir(&deep).unwrap();
+    let sock_dir = deep.join("e".repeat(60));
+    let sock = sock_dir.join("g.sock");
+    assert!(sock.as_os_str().len() > 107, "{}", sock.display());
+    let spec: GallerySpec = format!("unix:{}", sock.display()).parse().unwrap();
+    let err = BoundGallery::bind(&spec).await.err().expect("must refuse");
+    assert!(format!("{err:#}").contains("too long"), "{err:#}");
+    assert!(!sock_dir.exists(), "nothing was created");
 }
 
 // --- through the binary: board references follow the gallery spec ------------------
@@ -572,6 +620,41 @@ async fn slow_request_heads_time_out() {
     assert!(
         closed_within(&mut s, Duration::from_secs(5)).await,
         "a half-sent request head kept its connection"
+    );
+    gallery.stop().await;
+}
+
+/// An idle keep-alive connection (one complete request answered, then
+/// nothing) is closed after the header timeout, not kept open forever: this
+/// is distinct from a half-sent head.
+#[tokio::test]
+async fn idle_keep_alive_connections_time_out() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let limits = GalleryLimits {
+        header_read_timeout: Duration::from_millis(300),
+        ..GalleryLimits::default()
+    };
+    let (gallery, addr, _state) = gallery_with(limits).await;
+    let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let host = [("Host", "localhost")];
+    assert_eq!(
+        request_keep_open(&mut s, "GET", "/gallery/style.css", &host).await,
+        200
+    );
+    // Still open right after the response: keep-alive is in effect.
+    assert!(
+        !closed_within(&mut s, Duration::from_millis(100)).await,
+        "the connection closed at once; keep-alive is not being exercised"
+    );
+    let idle_since = std::time::Instant::now();
+    assert!(
+        closed_within(&mut s, Duration::from_secs(5)).await,
+        "an idle keep-alive connection was never closed"
+    );
+    assert!(
+        idle_since.elapsed() < Duration::from_secs(3),
+        "closed only after {:?}",
+        idle_since.elapsed()
     );
     gallery.stop().await;
 }

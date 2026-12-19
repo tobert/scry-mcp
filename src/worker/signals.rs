@@ -118,7 +118,9 @@ pub fn end_cell() {
 /// `siginfo_t` as the kernel reads it for `SI_QUEUE` (the `_rt` member of
 /// the union), padded to the full 128 bytes. The libc crate doesn't expose
 /// the union fields for writing. Generic Linux layout (x86, ARM, RISC-V;
-/// not MIPS, which orders `si_code` before `si_errno`).
+/// not MIPS, which orders `si_code` before `si_errno`). The const block
+/// below checks every field's offset against libc's `siginfo_t`, so a
+/// target with another layout fails to build rather than sending garbage.
 #[repr(C)]
 struct QueuedSigInfo {
     si_signo: libc::c_int,
@@ -137,9 +139,51 @@ struct QueuedSigInfo {
 const SIGINFO_PAD: usize = 128 - 32;
 #[cfg(target_pointer_width = "32")]
 const SIGINFO_PAD: usize = 128 - 24;
-#[cfg(target_arch = "mips")]
-compile_error!("QueuedSigInfo assumes the generic Linux siginfo_t layout");
-const _: () = assert!(size_of::<QueuedSigInfo>() == size_of::<libc::siginfo_t>());
+#[cfg(any(
+    target_arch = "mips",
+    target_arch = "mips64",
+    target_arch = "mips32r6",
+    target_arch = "mips64r6"
+))]
+compile_error!("QueuedSigInfo assumes the generic Linux siginfo_t layout; MIPS differs");
+
+const _: () = {
+    use std::mem::offset_of;
+    assert!(size_of::<QueuedSigInfo>() == size_of::<libc::siginfo_t>());
+    // The header, where libc says it is.
+    assert!(offset_of!(QueuedSigInfo, si_signo) == offset_of!(libc::siginfo_t, si_signo));
+    assert!(offset_of!(QueuedSigInfo, si_errno) == offset_of!(libc::siginfo_t, si_errno));
+    assert!(offset_of!(QueuedSigInfo, si_code) == offset_of!(libc::siginfo_t, si_code));
+    // The union starts after the three ints, aligned for its widest member
+    // (the pointer in `sigval`); `_rt` is pid, uid, then the sigval.
+    let union_at = (3 * size_of::<libc::c_int>()).next_multiple_of(align_of::<libc::sigval>());
+    assert!(offset_of!(QueuedSigInfo, si_pid) == union_at);
+    assert!(offset_of!(QueuedSigInfo, si_uid) == union_at + size_of::<libc::pid_t>());
+    assert!(
+        offset_of!(QueuedSigInfo, si_value)
+            == (union_at + size_of::<libc::pid_t>() + size_of::<libc::uid_t>())
+                .next_multiple_of(align_of::<libc::sigval>())
+    );
+    // And libc's own accessors read pid and uid back from where we wrote
+    // them (the sigval is checked at run time: see the tests).
+    let probe = QueuedSigInfo {
+        si_signo: libc::SIGINT,
+        si_errno: 0,
+        si_code: libc::SI_QUEUE,
+        #[cfg(target_pointer_width = "64")]
+        _align: 0,
+        si_pid: 0x1234,
+        si_uid: 0x5678,
+        si_value: libc::sigval {
+            sival_ptr: std::ptr::null_mut(),
+        },
+        _pad: [0; SIGINFO_PAD],
+    };
+    // SAFETY: same size (asserted above), and every byte is initialized.
+    let info: libc::siginfo_t = unsafe { std::mem::transmute(probe) };
+    assert!(info.si_signo == libc::SIGINT && info.si_code == libc::SI_QUEUE);
+    assert!(unsafe { info.si_pid() } == 0x1234 && unsafe { info.si_uid() } == 0x5678);
+};
 
 /// The server's side: interrupt cell `id` in worker `pid`, delivering
 /// SIGINT to its main thread (tid == pid) so the handler never runs on
@@ -175,4 +219,32 @@ pub fn interrupt(pid: u32, id: u64) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cell id we write is the one libc (and so the worker's handler)
+    /// reads back.
+    #[test]
+    fn libc_reads_back_the_cell_id_we_queue() {
+        let id: u64 = 0x0123_4567;
+        let probe = QueuedSigInfo {
+            si_signo: libc::SIGINT,
+            si_errno: 0,
+            si_code: libc::SI_QUEUE,
+            #[cfg(target_pointer_width = "64")]
+            _align: 0,
+            si_pid: 1,
+            si_uid: 2,
+            si_value: libc::sigval {
+                sival_ptr: std::ptr::without_provenance_mut(id as usize),
+            },
+            _pad: [0; SIGINFO_PAD],
+        };
+        // SAFETY: same size (asserted at compile time), fully initialized.
+        let info: libc::siginfo_t = unsafe { std::mem::transmute(probe) };
+        assert_eq!(unsafe { info.si_value() }.sival_ptr.addr() as u64, id);
+    }
 }
