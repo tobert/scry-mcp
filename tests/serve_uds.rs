@@ -788,3 +788,136 @@ async fn sigterm_closes_keep_alive_and_sse_connections() {
     assert!(closed_within(&mut sse, Duration::from_secs(1)).await);
     assert!(!socket.exists() && !gsock.exists());
 }
+
+// --- Host/Origin are enforced before dispatch: canary tool calls ---------------
+
+/// A stateless tools/call whose cell creates `marker` (needs --no-sandbox).
+fn canary_call(id: u64, marker: &Marker) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {
+            "name": "whiteboard",
+            "arguments": { "name": "canary", "code": marker.touch_py() },
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": { "name": "canary", "version": "0" },
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }
+    }))
+    .unwrap()
+}
+
+/// 2026-07-28 HTTP requests name their method and tool in headers too.
+const CALL_HEADERS: &[(&str, &str)] = &[
+    ("Content-Type", "application/json"),
+    ("Accept", "application/json, text/event-stream"),
+    ("Mcp-Method", "tools/call"),
+    ("Mcp-Name", "whiteboard"),
+    ("MCP-Protocol-Version", "2026-07-28"),
+];
+
+/// Every refused request carries a tools/call that would create a file. The
+/// refusal must come before dispatch: no file, ever. A control request with
+/// the same body (and the allowed variants) proves the canary works.
+#[tokio::test]
+async fn refused_requests_never_reach_a_tool() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    let _serve = ServeProcess::start(&socket, &["--no-sandbox"]).await;
+
+    let send = async |target: &str, headers: &[(&str, &str)], marker: &Marker, id: u64| {
+        let mut h: Vec<(&str, &str)> = CALL_HEADERS.to_vec();
+        h.extend_from_slice(headers);
+        http_unix(&socket, "POST", target, &h, &canary_call(id, marker)).await
+    };
+
+    // Allowed: each runs its cell.
+    let allowed: &[(&str, &[(&str, &str)])] = &[
+        ("/mcp", &[("Host", "localhost")]),
+        ("/mcp", &[("Host", "LocalHost:8080")]),
+        ("/mcp", &[("Host", "127.0.0.1")]),
+        ("/mcp", &[("Host", "[::1]:9")]),
+        ("http://localhost/mcp", &[("Host", "localhost")]),
+    ];
+    for (i, (target, headers)) in allowed.iter().enumerate() {
+        let marker = Marker::new(&format!("canary-ok-{i}"));
+        let r = send(target, headers, &marker, i as u64).await;
+        assert_eq!(r.status, 200, "{target} {headers:?}: {}", r.text());
+        assert!(!r.text().contains("isError\":true"), "{}", r.text());
+        assert!(marker.exists(), "control {i} ({headers:?}) ran its cell");
+    }
+
+    // Refused: 403 (or another non-2xx), and the cell never runs.
+    let refused: &[(&str, &[(&str, &str)])] = &[
+        (
+            "/mcp",
+            &[("Host", "localhost"), ("Origin", "http://localhost")],
+        ),
+        ("/mcp", &[("Host", "localhost"), ("Origin", "null")]),
+        ("/mcp", &[("Host", "localhost"), ("Origin", "")]),
+        (
+            "/mcp",
+            &[("Host", "localhost"), ("Origin", "a"), ("Origin", "b")],
+        ),
+        ("/mcp", &[]),
+        ("/mcp", &[("Host", "localhost"), ("Host", "localhost")]),
+        ("/mcp", &[("Host", "evil.example")]),
+        ("/mcp", &[("Host", "localhost.")]),
+        ("/mcp", &[("Host", "localhost.evil.example")]),
+        ("/mcp", &[("Host", "::1")]),
+        ("/mcp", &[("Host", "[::1")]),
+        ("/mcp", &[("Host", "[::2]")]),
+        ("/mcp", &[("Host", "127.0.0.2")]),
+        ("/mcp", &[("Host", "localhost:abc")]),
+        ("http://evil.example/mcp", &[("Host", "localhost")]),
+        ("http://localhost/mcp", &[("Host", "evil.example")]),
+        ("http://localhost:1/mcp", &[("Host", "localhost:2")]),
+    ];
+    let mut markers = Vec::new();
+    for (i, (target, headers)) in refused.iter().enumerate() {
+        let marker = Marker::new(&format!("canary-no-{i}"));
+        let r = send(target, headers, &marker, 100 + i as u64).await;
+        assert_eq!(r.status, 403, "{target} {headers:?}: {}", r.text());
+        markers.push((marker, *target, *headers));
+    }
+    // Not JSON: never dispatched either (whatever status rmcp picks).
+    for (i, ctype) in ["text/plain", "application/x-www-form-urlencoded"]
+        .iter()
+        .enumerate()
+    {
+        let marker = Marker::new(&format!("canary-ctype-{i}"));
+        let h = [
+            ("Host", "localhost"),
+            ("Content-Type", *ctype),
+            ("Accept", "application/json, text/event-stream"),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "whiteboard"),
+            ("MCP-Protocol-Version", "2026-07-28"),
+        ];
+        let r = http_unix(&socket, "POST", "/mcp", &h, &canary_call(200, &marker)).await;
+        assert!(
+            !(200..300).contains(&r.status),
+            "{ctype}: {} {}",
+            r.status,
+            r.text()
+        );
+        markers.push((marker, "/mcp", &[]));
+    }
+
+    // Calls to one board run in arrival order: once this one has run, any
+    // refused call that had been dispatched would have run too.
+    let last = Marker::new("canary-last");
+    let r = send("/mcp", &[("Host", "localhost")], &last, 999).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(last.exists());
+    for (marker, target, headers) in &markers {
+        assert!(
+            !marker.exists(),
+            "{target} {headers:?} was refused but its cell ran"
+        );
+    }
+}

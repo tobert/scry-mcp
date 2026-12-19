@@ -13,8 +13,10 @@ us into it later"); don't add one.
 `serve` (`src/cli.rs`, `src/mcp_http.rs`) runs rmcp's `StreamableHttpService` stateless with
 JSON responses. Its factory hands out clones of one `ScryServer`, so every client of the
 socket shares one namespace (Amy: "a scry process has one namespace"); never build fresh
-state per request or per client. Any `Origin` header gets 403, and so does any non-loopback
-`Host`. `src/socket.rs` holds the socket rules shared with `unix:` galleries: the path is walked
+state per request or per client. `mcp_http::request_guard` enforces our Host/Origin policy before rmcp (any Origin → 403;
+exactly one loopback Host; absolute-form authority must match Host); rmcp's checks alone let
+repeated Hosts, `localhost:abc` and foreign absolute-form targets reach tools (shown by the
+canary test in `tests/serve_uds.rs`). `src/socket.rs` holds the socket rules shared with `unix:` galleries: the path is walked
 from `/` with `O_PATH|O_NOFOLLOW` (no symlinks, no `..`; every ancestor root- or euid-owned
 and not group/world-writable unless sticky), the parent dir is ours and not
 group/world-writable (created 0700), everything after goes through the dir fd (`*at` calls;

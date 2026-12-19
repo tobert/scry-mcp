@@ -155,9 +155,13 @@ Socket safety:
   only if the name is still the socket it bound. (Another process running as
   you could swap it between that check and the unlink; it could also just run
   code as you.)
-- Requests that carry an `Origin` header get 403, so no browser page can talk
-  to it. So do requests with a `Host` other than `localhost`, `127.0.0.1` or
-  `::1`.
+- scry checks every request itself before it reaches the MCP handler (rmcp's
+  own checks stay on behind it). Any `Origin` header gets 403, whatever its
+  value (`null` and empty included), so no browser page can talk to it. There
+  must be exactly one `Host` header, naming `localhost`, `127.0.0.1` or
+  `[::1]` with an optional port, and an absolute-form request target must name
+  the same host and port. Tests send real tool calls with refused headers and
+  check that nothing ran.
 
 #### kaijutsu
 
