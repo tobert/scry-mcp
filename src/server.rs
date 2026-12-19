@@ -154,36 +154,51 @@ pub struct ScryServer {
     in_flight: TaskTracker,
 }
 
-/// One lock per board name, held for a whole whiteboard call. An entry lives
-/// only while someone holds or waits for its lock.
+/// One lock per board name, held for a whole whiteboard call (including
+/// file output that outlives a dropped call). An entry lives only while
+/// someone holds or waits for its lock.
 #[derive(Default)]
 struct BoardOps {
-    locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    locks: std::sync::Mutex<HashMap<String, BoardLock>>,
+    /// Tests only: runs at the end of every guard's cleanup, after the map
+    /// mutex is released, so a test can pause one cleanup there.
+    #[cfg(test)]
+    after_cleanup: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
+struct BoardLock {
+    lock: Arc<tokio::sync::Mutex<()>>,
+    /// Guards holding or waiting for `lock`. Changed only under the map
+    /// mutex, so whichever guard takes it to zero removes the entry; it
+    /// doesn't depend on when anyone's `Arc` is released.
+    users: usize,
+}
+
+/// A lease on one board's operation lock. `Send + 'static`, so it can move
+/// into blocking work that must finish before the board is released.
 struct BoardOpGuard {
     ops: Arc<BoardOps>,
     name: String,
-    lock: Arc<tokio::sync::Mutex<()>>,
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl BoardOps {
     /// Wait (FIFO) for board `name`'s lock.
     async fn lock(self: &Arc<Self>, name: &str) -> BoardOpGuard {
-        let lock = self
-            .locks
-            .lock()
-            .unwrap()
-            .entry(name.to_string())
-            .or_default()
-            .clone();
-        // Constructed before awaiting, so a waiter dropped mid-wait still
-        // cleans up the entry.
+        let lock = {
+            let mut locks = self.locks.lock().unwrap();
+            let entry = locks.entry(name.to_string()).or_insert_with(|| BoardLock {
+                lock: Arc::default(),
+                users: 0,
+            });
+            entry.users += 1;
+            entry.lock.clone()
+        };
+        // Counted and constructed before awaiting, so a waiter dropped
+        // mid-wait still uncounts itself.
         let mut op = BoardOpGuard {
             ops: self.clone(),
             name: name.to_string(),
-            lock: lock.clone(),
             guard: None,
         };
         op.guard = Some(lock.lock_owned().await);
@@ -194,11 +209,26 @@ impl BoardOps {
 impl Drop for BoardOpGuard {
     fn drop(&mut self) {
         self.guard.take();
-        let mut locks = self.ops.locks.lock().unwrap();
-        // Ours plus the map's: nobody else holds or waits for it. Clones are
-        // only taken under this same mutex, so the count can't grow here.
-        if Arc::strong_count(&self.lock) == 2 {
-            locks.remove(&self.name);
+        {
+            let mut locks = self.ops.locks.lock().unwrap();
+            match locks.get_mut(&self.name) {
+                Some(entry) => {
+                    entry.users -= 1;
+                    if entry.users == 0 {
+                        locks.remove(&self.name);
+                    }
+                }
+                // Can't happen: an entry is removed only at zero users, and
+                // this guard is one. Not worth a panic inside drop.
+                None => tracing::error!(
+                    board = %self.name,
+                    "board operation lock entry vanished while still in use"
+                ),
+            }
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.ops.after_cleanup {
+            hook();
         }
     }
 }
@@ -313,37 +343,6 @@ impl ScryServer {
         board.updated_at = Utc::now();
     }
 
-    /// Write `<board>.png` and `<board>.svg` to the output dir, if there is
-    /// one (best effort: failures are logged and the paths left out).
-    async fn write_output_files(
-        &self,
-        name: &str,
-        rendered: &Rendered,
-    ) -> (Option<PathBuf>, Option<PathBuf>) {
-        let Some(dir) = self.state.output_dir.clone() else {
-            return (None, None);
-        };
-        let safe_name = sanitize_filename(name);
-        let png_file = dir.join(format!("{safe_name}.png"));
-        let svg_file = dir.join(format!("{safe_name}.svg"));
-        let (png, svg) = (rendered.png.clone(), rendered.svg.clone());
-        let written = tokio::task::spawn_blocking(move || {
-            let write = |path: PathBuf, bytes: &[u8]| match std::fs::write(&path, bytes) {
-                Ok(()) => Some(path),
-                Err(e) => {
-                    tracing::warn!("Failed to write {}: {e}", path.display());
-                    None
-                }
-            };
-            (write(png_file, &png), write(svg_file, svg.as_bytes()))
-        })
-        .await;
-        written.unwrap_or_else(|e| {
-            tracing::warn!("writing output files for board {name} crashed: {e}");
-            (None, None)
-        })
-    }
-
     // The description is completed in `new()` with the sandbox posture and
     // timeout; this static text is only its first part.
     #[tool(name = "whiteboard", description = WHITEBOARD_DESCRIPTION)]
@@ -387,9 +386,11 @@ impl ScryServer {
         // One whiteboard call per board at a time, across every client of
         // this server: create, run, render, publish and file output happen
         // under this lock, so boards change in the order cells ran and no
-        // result is lost to a half-set-up board. Waiters queue FIFO.
+        // result is lost to a half-set-up board. Waiters queue FIFO. The
+        // lease moves into the file write, which keeps it until the files
+        // are written even if this call is dropped meanwhile.
         let ct = &context.ct;
-        let _board_op = tokio::select! {
+        let board_op = tokio::select! {
             biased;
             _ = ct.cancelled() => return Ok(cancelled_before_running(&name)),
             guard = self.board_ops.lock(&name) => guard,
@@ -492,7 +493,8 @@ impl ScryServer {
             board_name: name.clone(),
             event_type,
         });
-        let (png_path, svg_path) = self.write_output_files(&name, &rendered).await;
+        let (png_path, svg_path) =
+            write_output_files(self.state.output_dir.clone(), &name, &rendered, board_op).await;
 
         let mut header = format!("Board: {name}\nSize: {w}x{h}");
         if let Some(url) = self.state.board_url(&name) {
@@ -665,6 +667,43 @@ fn snippet(s: &str, max: usize) -> String {
 struct Rendered {
     svg: String,
     png: Vec<u8>,
+}
+
+/// Write `<board>.png` and `<board>.svg` to `dir`, if there is one (best
+/// effort: failures are logged and the paths left out). `lease` is the
+/// board's operation lock: it moves into the blocking write and is released
+/// only when the files are written, so a call dropped while waiting here
+/// can't let the board's next call write the same files concurrently.
+async fn write_output_files(
+    dir: Option<PathBuf>,
+    name: &str,
+    rendered: &Rendered,
+    lease: BoardOpGuard,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let Some(dir) = dir else {
+        drop(lease);
+        return (None, None);
+    };
+    let safe_name = sanitize_filename(name);
+    let png_file = dir.join(format!("{safe_name}.png"));
+    let svg_file = dir.join(format!("{safe_name}.svg"));
+    let (png, svg) = (rendered.png.clone(), rendered.svg.clone());
+    let written = tokio::task::spawn_blocking(move || {
+        let _lease = lease;
+        let write = |path: PathBuf, bytes: &[u8]| match std::fs::write(&path, bytes) {
+            Ok(()) => Some(path),
+            Err(e) => {
+                tracing::warn!("Failed to write {}: {e}", path.display());
+                None
+            }
+        };
+        (write(png_file, &png), write(svg_file, svg.as_bytes()))
+    })
+    .await;
+    written.unwrap_or_else(|e| {
+        tracing::warn!("writing output files for board {name} crashed: {e}");
+        (None, None)
+    })
 }
 
 /// Validate, add alt text, and rasterize. Blocking; errors are the text for
@@ -880,6 +919,121 @@ mod tests {
         drop(waiting);
         drop(a);
         assert!(ops.locks.lock().unwrap().is_empty());
+    }
+
+    thread_local! {
+        /// Marks the thread whose guard cleanup the hook should pause.
+        static PAUSE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Two guards for one board dropping on different threads, with the
+    /// first paused after its cleanup decision until the second has
+    /// finished: the entry must still go away. (Counting Arc references
+    /// left it behind: each cleanup saw the other's reference.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_guard_drops_remove_the_entry() {
+        let (b_done_tx, b_done_rx) = std::sync::mpsc::channel::<()>();
+        let b_done_rx = std::sync::Mutex::new(b_done_rx);
+        let ops = Arc::new(BoardOps {
+            after_cleanup: Some(Box::new(move || {
+                if PAUSE_HERE.with(|p| p.get()) {
+                    let _ = b_done_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10));
+                }
+            })),
+            ..BoardOps::default()
+        });
+
+        let a = ops.lock("x").await;
+        let (registered_tx, registered_rx) = tokio::sync::oneshot::channel();
+        let b = tokio::spawn({
+            let ops = ops.clone();
+            async move {
+                let mut waiting = Box::pin(ops.lock("x"));
+                assert!(
+                    futures_poll_once(&mut waiting).await.is_none(),
+                    "a holds it"
+                );
+                registered_tx.send(()).unwrap();
+                let b = waiting.await;
+                drop(b);
+                b_done_tx.send(()).unwrap();
+            }
+        });
+        registered_rx.await.unwrap();
+        // A's cleanup on a thread of its own, paused after its decision.
+        tokio::task::spawn_blocking(move || {
+            PAUSE_HERE.with(|p| p.set(true));
+            drop(a);
+            PAUSE_HERE.with(|p| p.set(false));
+        })
+        .await
+        .unwrap();
+        b.await.unwrap();
+        assert!(
+            ops.locks.lock().unwrap().is_empty(),
+            "an entry outlived every holder"
+        );
+    }
+
+    /// Opens a FIFO for reading without blocking when dropped, so a writer
+    /// stuck opening it always gets released (else the runtime can't shut
+    /// down if the test fails).
+    struct ReleaseFifo(std::path::PathBuf);
+    impl Drop for ReleaseFifo {
+        fn drop(&mut self) {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _r = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&self.0);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// A whiteboard call dropped while its output files are being written
+    /// must not release the board before the write finishes, or the next
+    /// call's write could race it. The PNG path is a FIFO, so the write
+    /// blocks until the test reads it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_call_keeps_its_board_until_its_files_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("b.png");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let _release = ReleaseFifo(fifo.clone());
+
+        let ops = Arc::new(BoardOps::default());
+        let lease = ops.lock("b").await;
+        let rendered = Rendered {
+            svg: "<svg/>".into(),
+            png: vec![1, 2, 3],
+        };
+        let mut write = Box::pin(write_output_files(
+            Some(dir.path().to_path_buf()),
+            "b",
+            &rendered,
+            lease,
+        ));
+        assert!(
+            futures_poll_once(&mut write).await.is_none(),
+            "the write blocks on the FIFO"
+        );
+        drop(write);
+
+        let early = tokio::time::timeout(Duration::from_millis(300), ops.lock("b")).await;
+        assert!(
+            early.is_err(),
+            "the board was released while its file write was still running"
+        );
+
+        let read = tokio::task::spawn_blocking(move || std::fs::read(&fifo).unwrap());
+        assert_eq!(read.await.unwrap(), vec![1, 2, 3]);
+        let next = tokio::time::timeout(Duration::from_secs(5), ops.lock("b")).await;
+        assert!(next.is_ok(), "the board is free once the write is done");
+        assert_eq!(std::fs::read(dir.path().join("b.svg")).unwrap(), b"<svg/>");
     }
 
     async fn futures_poll_once<F: std::future::Future + Unpin>(f: &mut F) -> Option<F::Output> {
