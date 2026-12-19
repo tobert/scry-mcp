@@ -1,16 +1,17 @@
-use crate::board::{Board, BoardEvent, BoardEventType, SharedState, Snapshot, sanitize_filename, validate_board_name};
-use pyo3::Python;
+use crate::board::{
+    Board, BoardEvent, BoardEventType, SharedState, Snapshot, sanitize_filename,
+    validate_board_name,
+};
 use crate::python;
 use crate::render;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
+use pyo3::Python;
 use rmcp::ServerHandler;
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{
-    CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig,
-};
+use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::schemars;
 use rmcp::{tool, tool_handler, tool_router};
 
@@ -133,7 +134,9 @@ impl ScryServer {
             Ok(r) => r,
             Err(e) => {
                 // Python errors → CallToolResult::error so the model sees the traceback
-                return Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())]));
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    e.to_string(),
+                )]));
             }
         };
 
@@ -161,7 +164,9 @@ impl ScryServer {
         // it. This catches model mistakes (unescaped &, `--` in comments,
         // unclosed tags) with a clearer error than the renderer would give.
         if let Err(e) = render::validate_xml(&svg_content) {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())]));
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                e.to_string(),
+            )]));
         }
 
         // Inject <desc> into the SVG so the alt text travels with the asset.
@@ -171,7 +176,9 @@ impl ScryServer {
             match render::inject_svg_desc(&svg_content, &alt) {
                 Ok(s) => s,
                 Err(e) => {
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())]));
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(
+                        e.to_string(),
+                    )]));
                 }
             }
         };
@@ -366,7 +373,9 @@ impl ServerHandler for ScryServer {
     fn get_info(&self) -> ServerConfig {
         let server_info = Implementation::new("scry-mcp", env!("CARGO_PKG_VERSION"))
             .with_title("Scry — Computational Scrying Glass")
-            .with_description("MCP server for generating SVG visuals via Python code with live web gallery");
+            .with_description(
+                "MCP server for generating SVG visuals via Python code with live web gallery",
+            );
         // No protocol version pin: rmcp negotiates across
         // `supported_protocol_versions()` (all KNOWN_VERSIONS), answering
         // `initialize` for 2025-11-25 and older and `server/discover` for

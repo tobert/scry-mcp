@@ -84,12 +84,24 @@ pub fn create_namespace(py: Python<'_>, width: u32, height: u32) -> PyResult<Py<
 
     // Pre-import safe stdlib modules
     let safe_modules = [
-        "math", "random", "json", "re", "textwrap", "itertools", "functools",
-        "collections", "colorsys", "hashlib", "string", "dataclasses",
+        "math",
+        "random",
+        "json",
+        "re",
+        "textwrap",
+        "itertools",
+        "functools",
+        "collections",
+        "colorsys",
+        "hashlib",
+        "string",
+        "dataclasses",
     ];
     for module_name in &safe_modules {
         match PyModule::import(py, *module_name) {
-            Ok(m) => { globals.set_item(*module_name, m)?; }
+            Ok(m) => {
+                globals.set_item(*module_name, m)?;
+            }
             Err(e) => {
                 tracing::warn!("Failed to import {module_name}: {e}");
             }
@@ -122,7 +134,9 @@ pub fn execute_python(
 
     // Update dimensions in case they changed
     globals.set_item("WIDTH", width).map_err(ScryError::from)?;
-    globals.set_item("HEIGHT", height).map_err(ScryError::from)?;
+    globals
+        .set_item("HEIGHT", height)
+        .map_err(ScryError::from)?;
 
     // Create SVG callback
     let svg_storage: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -141,7 +155,8 @@ pub fn execute_python(
     let captured_out = string_io.call0().map_err(ScryError::from)?;
     let sys = PyModule::import(py, "sys").map_err(ScryError::from)?;
     let old_stdout = sys.getattr("stdout").map_err(ScryError::from)?;
-    sys.setattr("stdout", &captured_out).map_err(ScryError::from)?;
+    sys.setattr("stdout", &captured_out)
+        .map_err(ScryError::from)?;
 
     // Convert code to CString for py.run
     let c_code = CString::new(code)
@@ -301,9 +316,17 @@ mod tests {
         with_py(|py| {
             let ns = create_namespace(py, 800, 600).unwrap();
             let result = execute_python(py, &ns, "x = math.sqrt(16)\nprint(x)", 800, 600);
-            assert!(result.is_ok(), "math should be available: {:?}", result.err());
+            assert!(
+                result.is_ok(),
+                "math should be available: {:?}",
+                result.err()
+            );
             let r = result.unwrap();
-            assert!(r.stdout.contains("4.0"), "should print 4.0, got: {}", r.stdout);
+            assert!(
+                r.stdout.contains("4.0"),
+                "should print 4.0, got: {}",
+                r.stdout
+            );
         });
     }
 
@@ -322,7 +345,11 @@ mod tests {
             let ns = create_namespace(py, 800, 600).unwrap();
             execute_python(py, &ns, "counter = 1", 800, 600).unwrap();
             let result = execute_python(py, &ns, "counter += 1\nprint(counter)", 800, 600).unwrap();
-            assert!(result.stdout.contains('2'), "counter should be 2, got: {}", result.stdout);
+            assert!(
+                result.stdout.contains('2'),
+                "counter should be 2, got: {}",
+                result.stdout
+            );
         });
     }
 
