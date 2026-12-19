@@ -237,6 +237,38 @@ async fn foreign_host_headers_are_refused() {
     }
 }
 
+/// The gallery's Host handling is as strict as the MCP endpoint's: exactly
+/// one Host, a valid port, and an absolute-form target naming the same
+/// authority as Host. (Its allowlist differs: loopback names plus the bind
+/// host, any port.)
+#[tokio::test]
+async fn host_and_request_target_must_agree() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let (_g, loc) = gallery("tcp:127.0.0.1:0").await;
+    let addr = authority(&loc);
+    let refused: &[(&str, &[(&str, &str)])] = &[
+        ("/gallery/", &[("Host", "localhost"), ("Host", "localhost")]),
+        ("/gallery/", &[("Host", "localhost:99999")]),
+        ("/gallery/", &[("Host", "localhost:")]),
+        ("http://localhost/gallery/", &[]),
+        ("http://evil.example/gallery/", &[("Host", "localhost")]),
+        ("http://localhost:1/gallery/", &[("Host", "127.0.0.1")]),
+        ("http://localhost:1/gallery/", &[("Host", "localhost:2")]),
+    ];
+    for (target, headers) in refused {
+        let r = http_tcp(&addr, "GET", target, headers, b"").await;
+        assert_eq!(r.status, 403, "{target} {headers:?}: {}", r.text());
+        assert_page_headers(&r);
+    }
+    for (target, host) in [
+        ("http://localhost/gallery/", "localhost"),
+        ("http://LOCALHOST:1/gallery/", "localhost:1"),
+    ] {
+        let r = http_tcp(&addr, "GET", target, &[("Host", host)], b"").await;
+        assert_eq!(r.status, 200, "{target} Host {host}: {}", r.text());
+    }
+}
+
 #[tokio::test]
 async fn ipv6_loopback_gallery() {
     let _wd = Watchdog::new(WATCHDOG);

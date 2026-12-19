@@ -168,9 +168,9 @@ Socket safety:
   own checks stay on behind it). Any `Origin` header gets 403, whatever its
   value (`null` and empty included), so no browser page can talk to it. There
   must be exactly one `Host` header, naming `localhost`, `127.0.0.1` or
-  `[::1]` with an optional port, and an absolute-form request target must name
-  the same host and port. Tests send real tool calls with refused headers and
-  check that nothing ran.
+  `[::1]` with an optional port (0 to 65535), and an absolute-form request
+  target must name the same host and port. Tests send real tool calls with
+  refused headers and check that nothing ran.
 
 #### kaijutsu
 
@@ -212,8 +212,11 @@ The gallery has no access to the Python executor. Its handlers get a read-only
 view of the board store. Hardening:
 
 - GET and HEAD only; every other method gets 405.
-- The `Host` header must be `localhost`, `127.0.0.1`, `[::1]` or the configured
-  bind host (any port), or the request gets 403. This blocks DNS rebinding.
+- There must be exactly one `Host` header, naming `localhost`, `127.0.0.1`,
+  `[::1]` or the configured bind host, with an optional port (0 to 65535); an
+  absolute-form request target must name the same host and port. Anything
+  else gets 403. This blocks DNS rebinding. (The same rules as the MCP
+  endpoint, with a different list of names.)
 - Pages carry a Content-Security-Policy with no inline script (`script-src
   'self'`; the live-reload script is `/gallery/app.js`), plus
   `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
