@@ -217,6 +217,64 @@ Anything that can connect to that port can run code as you. The forwarded
 requests are still checked: `Host` must be a loopback name, and any `Origin` is
 refused.
 
+### Running as a systemd user service
+
+[`contrib/systemd/scry-mcp.service`](contrib/systemd/scry-mcp.service) runs
+`scry-mcp serve --socket %t/scry/mcp.sock` (that is,
+`$XDG_RUNTIME_DIR/scry/mcp.sock`) from `~/.cargo/bin` as a user service:
+
+```
+cargo install --path .
+cp contrib/systemd/scry-mcp.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now scry-mcp.service
+journalctl --user -u scry-mcp -f      # scry logs to stderr
+```
+
+The unit's comments explain each setting. In short:
+
+- `Type=notify`: scry sends `READY=1` (with a `STATUS=` naming the socket)
+  once the socket is serving and every loadout has been probed, so a unit
+  ordered `After=scry-mcp.service` starts when scry can actually answer.
+  `STOPPING=1` is sent when shutdown begins. scry removes `NOTIFY_SOCKET`
+  from its environment at startup, so Python workers never inherit it. A
+  `NOTIFY_SOCKET` scry can't use (not an absolute path or `@abstract` name)
+  stops startup; a notification that can't be sent is logged as an error
+  and scry keeps serving (systemd then times the start out).
+- `KillMode=mixed` with `TimeoutStopSec=30`: SIGTERM reaches only scry,
+  which drains, interrupts and reaps its own workers (about 21 s at worst,
+  see [Timeouts](#timeouts-interrupts-and-restarts)); the cgroup-wide
+  SIGKILL that follows catches anything a cell started that escaped its
+  process group.
+- `Restart=on-failure`: after a crash or SIGKILL, the next start replaces
+  the stale socket and reopens the same archive.
+- No socket activation: scry checks the socket path and holds its lock
+  itself.
+- The sandbox stays on in the example. A commented `ExecStart` shows the
+  `--no-sandbox` variant.
+
+Things to know before you enable it:
+
+- **One shared namespace, code execution as you.** Every client allowed to
+  connect (your uid only) shares the same boards and Python state, and runs
+  code as you, with the sandbox or without it. Don't put secrets in it.
+- **Browsers are refused.** Any `Origin` header gets 403, and `Host` must be
+  `localhost`, `127.0.0.1` or `[::1]`.
+- **Restarts keep the archive, not Python.** Boards and cell logs survive
+  (`$XDG_STATE_HOME/scry/mcp-<hash8>`, by default under `~/.local/state`;
+  the same archive a plain `scry-mcp serve` on that socket uses). Every notebook starts again with an
+  empty namespace, and its first result says so and names its cell log.
+
+kaijutsu's `mcp.toml` (give the socket path literally; don't assume `~` or
+`$XDG_RUNTIME_DIR` are expanded):
+
+```toml
+[servers.scry]
+transport = "unix_socket"
+socket = "/run/user/1000/scry/mcp.sock"   # /run/user/<your uid>/scry/mcp.sock
+url = "http://localhost/mcp"              # the default; shown for clarity
+```
+
 ### Gallery
 
 `--gallery tcp:HOST:PORT` or `--gallery unix:PATH` serves a live, read-only web
@@ -607,8 +665,9 @@ Killing a worker means SIGKILL to the worker itself and to its process group.
 **A process group is not containment**: a subprocess that starts its own
 session or group (`setsid`, `start_new_session=True`, most daemons) escapes
 that kill, and subprocesses also outlive a server that dies abruptly. Run
-scry in a container or a systemd scope (a cgroup) if every descendant must
-go when scry does.
+scry in a container or a systemd unit or scope (a cgroup) if every
+descendant must go when scry does; the [user
+service](#running-as-a-systemd-user-service) does this.
 
 ## Examples
 

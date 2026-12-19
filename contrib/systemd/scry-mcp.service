@@ -1,0 +1,76 @@
+# scry-mcp as a systemd *user* service: MCP over Streamable HTTP at
+# http://localhost/mcp on the Unix socket $XDG_RUNTIME_DIR/scry/mcp.sock.
+# See README.md, "Running as a systemd user service".
+#
+#   cp contrib/systemd/scry-mcp.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now scry-mcp.service
+#
+# One process, one namespace: every client of the socket (only your uid can
+# connect) shares the same boards and Python state, and runs code as you.
+# A restart keeps the archive ($XDG_STATE_HOME/scry/mcp-<hash8>, by default
+# ~/.local/state/scry/mcp-<hash8>, the same one a plain `scry-mcp serve`
+# uses) but starts every notebook with an empty Python namespace.
+#
+# No socket activation (no scry-mcp.socket), on purpose: scry walks and
+# checks the whole socket path itself, holds an flock on mcp.sock.lock for
+# its lifetime, replaces only a stale socket, and refuses a live one. A
+# socket systemd created and handed over would bypass all of that.
+
+[Unit]
+Description=Scry MCP: Python notebooks and SVG boards on a private Unix socket
+Documentation=https://github.com/tobert/scry-mcp
+# A start that keeps failing (a malformed loadout, another scry already on
+# the socket) stops after 5 tries in 2 minutes instead of looping forever.
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+# scry sends READY=1 once the socket is serving and the loadout probes are
+# done, and STOPPING=1 when it begins to shut down. Only the main process
+# may notify; its Python workers never see NOTIFY_SOCKET.
+Type=notify
+NotifyAccess=main
+
+# The advisory sandbox stays ON here (scry's default): it stops a model's
+# mistakes, not an attacker, and Python runs with your full privileges
+# either way. Amy's zorak runs with --no-sandbox, so cells get open(), any
+# import, subprocesses and the network. To do the same, swap the ExecStart
+# lines, or override it with `systemctl --user edit scry-mcp` (a drop-in
+# needs an empty `ExecStart=` line before the new one).
+ExecStart=%h/.cargo/bin/scry-mcp serve --socket %t/scry/mcp.sock
+#ExecStart=%h/.cargo/bin/scry-mcp serve --socket %t/scry/mcp.sock --no-sandbox
+
+# A clean stop (SIGTERM) exits 0 and is not restarted; a crash, SIGKILL
+# (e.g. the OOM killer) or a failed start is. After SIGKILL the next start
+# replaces the stale socket and reopens the archive.
+Restart=on-failure
+RestartSec=2
+
+# Startup is bounded by the loadout probes, one worker per loadout in
+# parallel: each gets up to 30 s to spawn and 30 s more to become ready,
+# then up to 10 s to be reaped (~70 s), plus reading the archive, which
+# grows with it (nothing is pruned automatically).
+TimeoutStartSec=120
+
+# SIGTERM goes to scry's main process only. scry then drains MCP requests
+# (5 s), cancels what is left (2 s), stops the gallery (2 s), interrupts
+# and reaps its own workers (10 s) and waits for results in flight (2 s):
+# about 21 s at worst. KillMode=control-group would SIGTERM every Python
+# worker at the same moment, killing running cells before scry could let
+# them finish or interrupt them. With mixed, the SIGKILL after
+# TimeoutStopSec, and the cleanup once scry has exited, still reach the
+# whole cgroup, including subprocesses a cell started in their own session
+# or process group, which scry's own kill can't reach.
+KillMode=mixed
+TimeoutStopSec=30
+
+# Light hardening that a general Python runtime doesn't notice: no setuid
+# or file-capability privilege gains (sudo in a subprocess won't work).
+# Left out on purpose: ProtectHome/ProtectSystem/PrivateTmp change what
+# cells can read and write (your data, /tmp shared with your other tools),
+# and in a user unit they need user namespaces.
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
