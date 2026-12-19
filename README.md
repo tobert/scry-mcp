@@ -151,10 +151,19 @@ Socket safety:
   stale socket that nothing is listening on is removed and replaced, and the
   log says so. A path that isn't a socket, or a socket owned by another user,
   is never touched; scry exits with an error.
+- The socket path must fit in a Unix socket address (at most 107 bytes),
+  since that is the path clients connect to. A longer one is refused before
+  anything is created.
 - At shutdown, or if startup fails after the bind, scry removes the socket
-  only if the name is still the socket it bound. (Another process running as
-  you could swap it between that check and the unlink; it could also just run
-  code as you.)
+  only if the name is still the socket it bound. Right after binding, scry
+  reads the new socket's identity with a directory-relative `fstatat`, which
+  needs no new file descriptor, so even running out of descriptors after
+  the bind still cleans up. The one exception: if that `fstatat` itself
+  fails, or finds something other than a socket of yours, scry can't tell
+  the socket from one someone else put there, so it leaves it in place and
+  says so as it exits. (Another process running as you could swap the name
+  between the identity check and the unlink; it could also just run code as
+  you.)
 - scry checks every request itself before it reaches the MCP handler (rmcp's
   own checks stay on behind it). Any `Origin` header gets 403, whatever its
   value (`null` and empty included), so no browser page can talk to it. There

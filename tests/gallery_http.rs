@@ -304,6 +304,22 @@ async fn unix_gallery_refuses_a_symlinked_directory() {
     assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
 }
 
+/// The gallery socket gets the same length check as the MCP socket.
+#[tokio::test]
+async fn unix_gallery_path_too_long_for_clients_is_refused() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let deep = dir.path().join("d".repeat(60));
+    std::fs::create_dir(&deep).unwrap();
+    let sock_dir = deep.join("e".repeat(60));
+    let sock = sock_dir.join("g.sock");
+    assert!(sock.as_os_str().len() > 107, "{}", sock.display());
+    let spec: GallerySpec = format!("unix:{}", sock.display()).parse().unwrap();
+    let err = BoundGallery::bind(&spec).await.err().expect("must refuse");
+    assert!(format!("{err:#}").contains("too long"), "{err:#}");
+    assert!(!sock_dir.exists(), "nothing was created");
+}
+
 // --- through the binary: board references follow the gallery spec ------------------
 
 fn gallery_line(text: &str) -> String {
