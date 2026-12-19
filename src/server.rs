@@ -1,9 +1,12 @@
+use crate::archive::{
+    Archive, BoardRef, CellEntry, CellStatus, Loaded, NewVersion, NotebookHistory, SavedVersion,
+};
 use crate::board::{
-    AppState, Board, BoardEvent, BoardEventType, SharedState, Snapshot, sanitize_filename,
-    validate_board_name,
+    AppState, Board, BoardEvent, BoardEventType, SharedState, Snapshot, validate_board_name,
 };
 use crate::exec::{
-    ExecError, Executor, Outcome, RunOutput, RunRequest, SAFE_MODULES, SANDBOX_BLOCKED_BUILTINS,
+    ExecError, Executor, Outcome, Restart, RunOutput, RunRequest, SAFE_MODULES,
+    SANDBOX_BLOCKED_BUILTINS,
 };
 use crate::render;
 use base64::Engine;
@@ -12,14 +15,16 @@ use chrono::Utc;
 use futures_core::future::BoxFuture;
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{
+    CallToolResult, ContentBlock, Implementation, MetaObject, ServerCapabilities, ServerConfig,
+};
 use rmcp::schemars;
 use rmcp::service::RequestContext;
 use rmcp::{RoleServer, ServerHandler};
 use rmcp::{tool, tool_handler, tool_router};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::task::TaskTracker;
 
@@ -52,6 +57,9 @@ pub struct ServerOptions {
     pub exec_timeout: Duration,
     /// Who else uses this instance; stated to models before they use it.
     pub instance: Instance,
+    /// Where cells and board versions are archived, if anywhere. Load what
+    /// it held with [`ScryServer::restore`].
+    pub archive: Option<Arc<Archive>>,
     /// Tests only: awaited at fixed points of every whiteboard call, so a
     /// test can hold one call there while another proceeds.
     #[doc(hidden)]
@@ -63,6 +71,10 @@ impl std::fmt::Debug for ServerOptions {
         f.debug_struct("ServerOptions")
             .field("exec_timeout", &self.exec_timeout)
             .field("instance", &self.instance)
+            .field(
+                "archive",
+                &self.archive.as_ref().map(|a| a.root().to_path_buf()),
+            )
             .field("hook", &self.hook.as_ref().map(|_| "<hook>"))
             .finish()
     }
@@ -73,6 +85,7 @@ impl Default for ServerOptions {
         Self {
             exec_timeout: Duration::from_secs(30),
             instance: Instance::Stdio,
+            archive: None,
             hook: None,
         }
     }
@@ -120,22 +133,32 @@ impl Instance {
     }
 }
 
+/// Whether this instance archives, and where. Stated to models before they
+/// use it.
+fn archive_posture(archive: Option<&Archive>) -> String {
+    match archive {
+        Some(a) => format!(
+            "Archive: ON, in {}. Every cell (code, output, status) and every published board \
+             version is written to disk there and kept; nothing is deleted automatically, so \
+             anything a cell prints is retained. Archived boards are shown again after a \
+             restart. Python state is never restored: after a restart, or when a board's \
+             worker dies, its namespace starts empty, and that call's result says so and \
+             names the board's cell log so you can re-run what you need.",
+            a.root().display()
+        ),
+        None => "Archive: OFF. Boards, cells and Python state live in memory only and are \
+                 gone when the server exits."
+            .to_string(),
+    }
+}
+
 /// Where outputs go besides the tool result, and how long state lives.
-fn retention_posture(state: &AppState) -> String {
-    let mut s = String::from(
-        "Boards and Python state live in memory until the server exits; nothing is reloaded \
-         after a restart.",
-    );
+fn retention_posture(state: &AppState, archive: Option<&Archive>) -> String {
+    let mut s = archive_posture(archive);
     if let Some(gallery) = &state.gallery {
         s.push_str(&format!(
             " Boards are viewable in the gallery: {}.",
             gallery.describe()
-        ));
-    }
-    if let Some(dir) = &state.output_dir {
-        s.push_str(&format!(
-            " Each render is also written to {} as <board>.png and <board>.svg.",
-            dir.display()
         ));
     }
     s
@@ -152,6 +175,27 @@ pub struct ScryServer {
     /// Every whiteboard call in progress (shared by every clone), so
     /// shutdown can wait for them.
     in_flight: TaskTracker,
+    /// Cell numbering and namespace freshness per notebook (shared by every
+    /// clone). Read and written only under the notebook's [`BoardOps`] lock.
+    notebooks: Arc<Mutex<HashMap<String, NotebookState>>>,
+}
+
+/// What the server tracks about a notebook between calls.
+#[derive(Debug, Clone, Copy)]
+struct NotebookState {
+    history: NotebookHistory,
+    /// No cell has run in the current namespace yet: the next result that
+    /// ran a cell says the namespace is new, if there were earlier cells.
+    fresh: bool,
+}
+
+impl Default for NotebookState {
+    fn default() -> Self {
+        Self {
+            history: NotebookHistory::default(),
+            fresh: true,
+        }
+    }
 }
 
 /// One lock per board name, held for a whole whiteboard call. An entry lives
@@ -230,12 +274,14 @@ impl ScryServer {
     pub fn new(state: SharedState, executor: Arc<dyn Executor>, options: ServerOptions) -> Self {
         let mut tool_router = Self::tool_router();
         let description = format!(
-            "{} {} {} Each board runs in its own Python worker process; a cell running longer \
-             than {}s is interrupted (KeyboardInterrupt), and if it doesn't stop the worker is \
-             killed and the board's Python state is lost (the next call says so).",
+            "{} {} {} {} Each board runs in its own Python worker process; a cell running \
+             longer than {}s is interrupted (KeyboardInterrupt), and if it doesn't stop the \
+             worker is killed and the board's Python state is lost (the next call says so). \
+             Every result names its cell as `Cell: <board>#<n>`.",
             WHITEBOARD_DESCRIPTION,
             options.instance.posture(),
             sandbox_posture(executor.sandboxed()),
+            archive_posture(options.archive.as_deref()),
             options.exec_timeout.as_secs(),
         );
         tool_router
@@ -251,7 +297,92 @@ impl ScryServer {
             options,
             board_ops: Arc::default(),
             in_flight: TaskTracker::new(),
+            notebooks: Arc::default(),
         }
+    }
+
+    /// Load what [`Archive::open`] found: archived boards go into the board
+    /// store (the gallery and `whiteboard_list` show them at once), and
+    /// cell numbering continues from each notebook's log. No notebook is
+    /// live until its next call, which starts a fresh namespace and says so.
+    pub async fn restore(&self, loaded: Loaded) {
+        let mut boards = self.state.boards.write().await;
+        for board in loaded.boards {
+            boards.insert(board.name.clone(), board);
+        }
+        drop(boards);
+        let mut notebooks = self.notebooks.lock().unwrap();
+        for (name, history) in loaded.notebooks {
+            notebooks.insert(
+                name,
+                NotebookState {
+                    history,
+                    fresh: true,
+                },
+            );
+        }
+    }
+
+    /// The archive, if this instance has one.
+    pub fn archive(&self) -> Option<&Arc<Archive>> {
+        self.options.archive.as_ref()
+    }
+
+    /// Number the next cell of `notebook`. Returns its number and the
+    /// notebook's state before it.
+    fn begin_cell(&self, notebook: &str) -> (u64, NotebookState) {
+        let mut notebooks = self.notebooks.lock().unwrap();
+        let state = notebooks.entry(notebook.to_string()).or_default();
+        let before = *state;
+        state.history.last_cell += 1;
+        state.history.cells += 1;
+        (state.history.last_cell, before)
+    }
+
+    fn set_fresh(&self, notebook: &str, fresh: bool) {
+        self.notebooks
+            .lock()
+            .unwrap()
+            .entry(notebook.to_string())
+            .or_default()
+            .fresh = fresh;
+    }
+
+    /// Append `entry` to the cell log (if this instance archives), and put
+    /// the cell id in the result's `_meta`. `entry.duration_ms` is the
+    /// executor's measure of the run when there was one; otherwise the
+    /// caller sets the wall-clock time. A failed append makes the
+    /// result an error that says what wasn't saved.
+    async fn conclude(&self, mut entry: CellEntry, mut result: CallToolResult) -> CallToolResult {
+        entry.finished_at = Utc::now();
+        let mut meta = MetaObject::new();
+        meta.0.insert(
+            "scry/cell".into(),
+            serde_json::json!({
+                "id": entry.id,
+                "notebook": entry.notebook,
+                "cell": entry.cell,
+                "status": entry.status,
+            }),
+        );
+        result.meta = Some(meta);
+        let Some(archive) = self.options.archive.clone() else {
+            return result;
+        };
+        let id = entry.id.clone();
+        let saved = tokio::task::spawn_blocking(move || archive.append_cell(&entry)).await;
+        let failure = match saved {
+            Ok(Ok(_)) => return result,
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(e) => format!("the archive writer crashed: {e}"),
+        };
+        tracing::error!(cell = %id, "cell log entry NOT saved: {failure}");
+        result.is_error = Some(true);
+        result.content.push(ContentBlock::text(format!(
+            "ARCHIVE ERROR: cell {id} ran as reported above, but its cell log entry was NOT \
+             saved: {failure}"
+        )));
+        result
     }
 
     /// The whiteboard calls in progress, across every clone.
@@ -278,6 +409,7 @@ impl ScryServer {
                 alt: String::new(),
                 created_at: now,
                 updated_at: now,
+                version: 0,
                 history: Vec::new(),
             },
         );
@@ -286,9 +418,19 @@ impl ScryServer {
 
     /// Make `rendered` the board's current image, pushing the old one to
     /// history. Called under the board's operation lock, after
-    /// [`Self::ensure_board`], so the record exists.
-    async fn publish(&self, name: &str, rendered: &Rendered, alt: &str, w: u32, h: u32) {
-        const MAX_HISTORY: usize = 50;
+    /// [`Self::ensure_board`], so the record exists. `saved` is the
+    /// archived version, if there is an archive; otherwise versions are
+    /// numbered in memory. Returns the version number.
+    async fn publish(
+        &self,
+        name: &str,
+        rendered: &Rendered,
+        alt: &str,
+        (w, h): (u32, u32),
+        saved: Option<&SavedVersion>,
+        at: chrono::DateTime<Utc>,
+    ) -> u64 {
+        const MAX_HISTORY: usize = crate::archive::MEMORY_HISTORY;
         let mut boards = self.state.boards.write().await;
         let board = boards
             .get_mut(name)
@@ -302,46 +444,68 @@ impl ScryServer {
                 png: std::mem::replace(&mut board.png, Arc::from(&[][..])),
                 alt: std::mem::take(&mut board.alt),
                 timestamp: board.updated_at,
+                version: board.version,
             };
             board.history.push(old);
         }
-        board.svg = Arc::from(rendered.svg.as_str());
-        board.png = Arc::from(rendered.png.as_slice());
+        board.svg = rendered.svg.clone();
+        board.png = rendered.png.clone();
         board.alt = alt.to_string();
         board.width = w;
         board.height = h;
-        board.updated_at = Utc::now();
+        board.updated_at = at;
+        board.version = saved.map_or(board.version + 1, |s| s.version);
+        board.version
     }
 
-    /// Write `<board>.png` and `<board>.svg` to the output dir, if there is
-    /// one (best effort: failures are logged and the paths left out).
-    async fn write_output_files(
+    /// Durably save `rendered` as the next version of board `name`, if this
+    /// instance archives.
+    async fn archive_version(
         &self,
         name: &str,
         rendered: &Rendered,
-    ) -> (Option<PathBuf>, Option<PathBuf>) {
-        let Some(dir) = self.state.output_dir.clone() else {
-            return (None, None);
+        alt: &str,
+        (w, h): (u32, u32),
+        cell: u64,
+        at: chrono::DateTime<Utc>,
+    ) -> Result<Option<SavedVersion>, String> {
+        let Some(archive) = self.options.archive.clone() else {
+            return Ok(None);
         };
-        let safe_name = sanitize_filename(name);
-        let png_file = dir.join(format!("{safe_name}.png"));
-        let svg_file = dir.join(format!("{safe_name}.svg"));
-        let (png, svg) = (rendered.png.clone(), rendered.svg.clone());
-        let written = tokio::task::spawn_blocking(move || {
-            let write = |path: PathBuf, bytes: &[u8]| match std::fs::write(&path, bytes) {
-                Ok(()) => Some(path),
-                Err(e) => {
-                    tracing::warn!("Failed to write {}: {e}", path.display());
-                    None
-                }
-            };
-            (write(png_file, &png), write(svg_file, svg.as_bytes()))
+        let board_created_at = self
+            .state
+            .boards
+            .read()
+            .await
+            .get(name)
+            .map(|b| b.created_at)
+            .expect("the board record is created before its cell runs, under the same lock");
+        let (name, svg, png, alt) = (
+            name.to_string(),
+            rendered.svg.clone(),
+            rendered.png.clone(),
+            alt.to_string(),
+        );
+        let saved = tokio::task::spawn_blocking(move || {
+            archive.save_board_version(&NewVersion {
+                board: &name,
+                svg: &svg,
+                png: &png,
+                alt: &alt,
+                width: w,
+                height: h,
+                board_created_at,
+                published_at: at,
+                notebook: &name,
+                cell,
+            })
         })
         .await;
-        written.unwrap_or_else(|e| {
-            tracing::warn!("writing output files for board {name} crashed: {e}");
-            (None, None)
-        })
+        match saved {
+            Ok(Ok(saved)) => Ok(Some(saved)),
+            Ok(Err(e)) => Err(format!("{e:#}")),
+            Err(e) => Err(format!("the archive writer crashed: {e}")),
+        }
     }
 
     // The description is completed in `new()` with the sandbox posture and
@@ -409,7 +573,9 @@ impl ScryServer {
             r = self.executor.create(&name) => r,
         };
         match created {
-            Ok(()) | Err(ExecError::AlreadyExists(_)) => {}
+            // A new namespace: the next cell that runs is its first.
+            Ok(()) => self.set_fresh(&name, true),
+            Err(ExecError::AlreadyExists(_)) => {}
             Err(e) => return Ok(error_result(e.to_string())),
         }
         let new_record = self.ensure_board(&name, w, h).await;
@@ -421,6 +587,32 @@ impl ScryServer {
             return Ok(cancelled_before_running(&name));
         }
 
+        // From here the cell has a number, and every way out goes through
+        // `conclude`, which logs it.
+        let (cell, before) = self.begin_cell(&name);
+        let cell_id = format!("{name}#{cell}");
+        let mut entry = CellEntry {
+            cell,
+            id: cell_id.clone(),
+            notebook: name.clone(),
+            code: code.clone(),
+            status: CellStatus::NotRun,
+            error: None,
+            svg_error: None,
+            archive_error: None,
+            stdout: String::new(),
+            stdout_truncated_bytes: 0,
+            stderr: String::new(),
+            stderr_truncated_bytes: 0,
+            board_version: None,
+            new_namespace: before.fresh,
+            restart_reason: None,
+            sandbox: self.executor.sandboxed(),
+            started_at: Utc::now(),
+            finished_at: Utc::now(),
+            duration_ms: 0,
+        };
+
         let hook_code = self.options.hook.as_ref().map(|_| code.clone());
         let request = RunRequest::new(code, self.options.exec_timeout)
             .with_global("WIDTH", w)
@@ -431,37 +623,69 @@ impl ScryServer {
             biased;
             _ = ct.cancelled() => {
                 tracing::info!(board = %name, "whiteboard call cancelled by the client");
-                return Ok(error_result(
-                    "Cancelled by the client. If the cell had not started it will not run; \
-                     if it was running it was sent SIGINT and will be killed if it ignores \
-                     that.",
-                ));
+                let msg = "Cancelled by the client. If the cell had not started it will not run; \
+                           if it was running it was sent SIGINT and will be killed if it ignores \
+                           that.";
+                entry.status = CellStatus::Cancelled;
+                entry.error = Some(format!("{msg} Its output was not captured."));
+                entry.duration_ms = wall_ms(entry.started_at);
+                return Ok(self
+                    .conclude(entry, error_result(format!("Cell: {cell_id}\n\n{msg}")))
+                    .await);
             }
             r = self.executor.run(&name, request) => r,
         };
         let result = match run {
             Ok(r) => r,
-            Err(e) => return Ok(error_result(e.to_string())),
+            Err(e) => {
+                entry.status = match e {
+                    ExecError::WorkerFailed { .. } => CellStatus::WorkerFailed,
+                    _ => CellStatus::NotRun,
+                };
+                entry.error = Some(e.to_string());
+                entry.duration_ms = wall_ms(entry.started_at);
+                return Ok(self
+                    .conclude(entry, error_result(format!("Cell: {cell_id}\n\n{e}")))
+                    .await);
+            }
         };
-        // From here on every response goes through `respond`, which puts
-        // the restart notice first and keeps the cell's output.
+        entry.status = CellStatus::of(&result.outcome);
+        entry.set_output(&result.stdout, &result.stderr);
+        entry.duration_ms = result.elapsed.as_millis() as u64;
+        entry.restart_reason = result.restarted.as_ref().map(|r| r.reason.clone());
+        entry.new_namespace = before.fresh || result.restarted.is_some();
+        // A cell ran in this namespace; if it died, the next one is new.
+        self.set_fresh(&name, result.outcome.notebook_died());
+        // From here on every response goes through `CellReport`, which puts
+        // the cell id and any new-namespace notice first and keeps the
+        // cell's output.
+        let notice = namespace_notice(
+            &name,
+            result.restarted.as_ref(),
+            before,
+            self.options.archive.as_deref(),
+        );
         let report = CellReport {
-            board: &name,
+            cell: &cell_id,
+            notice,
             result: &result,
         };
 
         if !result.outcome.is_ok() {
-            return Ok(report.failure(failure_summary(&name, &result)));
+            let summary = failure_summary(&name, &result);
+            entry.error = Some(summary.clone());
+            return Ok(self.conclude(entry, report.failure(summary)).await);
         }
         let Some(svg) = result.svg.clone() else {
             if let Some(board) = self.state.boards.write().await.get_mut(&name) {
                 board.updated_at = Utc::now();
             }
-            return Ok(report.success(
+            let ok = report.success(
                 vec![],
                 vec!["Code executed successfully but svg() was not called.".into()],
                 vec![],
-            ));
+            );
+            return Ok(self.conclude(entry, ok).await);
         };
 
         // Validation, <desc>, rasterizing and PNG metadata are CPU-bound:
@@ -473,16 +697,46 @@ impl ScryServer {
         };
         let rendered = match rendered {
             Ok(Ok(r)) => r,
-            Ok(Err(msg)) => return Ok(report.failure(msg)),
+            Ok(Err(msg)) => {
+                entry.svg_error = Some(msg.clone());
+                return Ok(self.conclude(entry, report.failure(msg)).await);
+            }
             Err(e) => {
-                return Ok(report.failure(format!("SVG rendering crashed: {e}")));
+                let msg = format!("SVG rendering crashed: {e}");
+                entry.svg_error = Some(msg.clone());
+                return Ok(self.conclude(entry, report.failure(msg)).await);
             }
         };
 
         if let (Some(hook), Some(code)) = (&self.options.hook, &hook_code) {
             hook(HookPoint::BeforePublish, &name, code).await;
         }
-        self.publish(&name, &rendered, &alt, w, h).await;
+        // Write-through: the version is durable before anyone sees it, and
+        // a board never shows what the archive doesn't have.
+        let at = Utc::now();
+        let saved = match self
+            .archive_version(&name, &rendered, &alt, (w, h), cell, at)
+            .await
+        {
+            Ok(saved) => saved,
+            Err(e) => {
+                tracing::error!(board = %name, "board version NOT saved: {e}");
+                let msg = format!(
+                    "ARCHIVE ERROR: the cell ran and its SVG rendered, but saving it as a new \
+                     version of board '{name}' failed: {e}. The new image was NOT saved and the \
+                     board was NOT updated; it still shows its previous image."
+                );
+                entry.archive_error = Some(msg.clone());
+                return Ok(self.conclude(entry, report.failure(msg)).await);
+            }
+        };
+        let version = self
+            .publish(&name, &rendered, &alt, (w, h), saved.as_ref(), at)
+            .await;
+        entry.board_version = Some(BoardRef {
+            board: name.clone(),
+            version,
+        });
         let event_type = if new_record {
             BoardEventType::Created
         } else {
@@ -492,17 +746,17 @@ impl ScryServer {
             board_name: name.clone(),
             event_type,
         });
-        let (png_path, svg_path) = self.write_output_files(&name, &rendered).await;
 
-        let mut header = format!("Board: {name}\nSize: {w}x{h}");
+        let mut header = format!("Board: {name}\nVersion: {version}\nSize: {w}x{h}");
         if let Some(url) = self.state.board_url(&name) {
             header.push_str(&format!("\nGallery: {url}"));
         }
-        if let Some(ref p) = png_path {
-            header.push_str(&format!("\nPNG: {}", p.display()));
-        }
-        if let Some(ref p) = svg_path {
-            header.push_str(&format!("\nSVG: {}", p.display()));
+        if let Some(saved) = &saved {
+            header.push_str(&format!(
+                "\nPNG: {}\nSVG: {}",
+                saved.png.display(),
+                saved.svg.display()
+            ));
         }
         let mut trailer = vec![format!(
             "--- SVG (snippet) ---\n{}",
@@ -512,19 +766,21 @@ impl ScryServer {
         if !alt.is_empty() {
             trailer.push(format!("--- Alt ---\n{alt}"));
         }
-        Ok(report.success(
+        let ok = report.success(
             vec![ContentBlock::image(
                 BASE64.encode(&rendered.png),
                 "image/png",
             )],
             vec![header],
             trailer,
-        ))
+        );
+        Ok(self.conclude(entry, ok).await)
     }
 
     #[tool(
         name = "whiteboard_list",
-        description = "List all active boards with their thumbnails, URLs, and metadata."
+        description = "List all boards (including those loaded from the archive after a \
+                       restart) with their thumbnails, versions, URLs, and metadata."
     )]
     async fn whiteboard_list(&self) -> Result<CallToolResult, rmcp::ErrorData> {
         // Collect data under read lock, release before base64 encoding
@@ -536,6 +792,7 @@ impl ScryServer {
             created: String,
             updated: String,
             history_len: usize,
+            version: u64,
             alt: String,
             png: Arc<[u8]>,
         }
@@ -558,6 +815,7 @@ impl ScryServer {
                     created: b.created_at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
                     updated: b.updated_at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
                     history_len: b.history.len(),
+                    version: b.version,
                     alt: b.alt.clone(),
                     png: b.png.clone(),
                 })
@@ -567,8 +825,9 @@ impl ScryServer {
         let mut content = Vec::new();
         for b in board_data {
             let mut info = format!(
-                "Board: {}\nSize: {}x{}\nCreated: {}\nUpdated: {}\nHistory: {} snapshots",
-                b.name, b.width, b.height, b.created, b.updated, b.history_len,
+                "Board: {}\nVersion: {}\nSize: {}x{}\nCreated: {}\nUpdated: {}\nHistory: {} \
+                 earlier versions in memory",
+                b.name, b.version, b.width, b.height, b.created, b.updated, b.history_len,
             );
             if let Some(ref url) = b.url {
                 info.push_str(&format!("\nGallery: {url}"));
@@ -608,7 +867,7 @@ impl ServerHandler for ScryServer {
                 self.options.exec_timeout.as_secs(),
                 self.options.instance.posture(),
                 sandbox_posture(self.executor.sandboxed()),
-                retention_posture(&self.state),
+                retention_posture(&self.state, self.options.archive.as_deref()),
             ))
     }
 }
@@ -627,15 +886,48 @@ fn output_sections(result: &RunOutput) -> Vec<String> {
     parts
 }
 
-/// Plain statement that the notebook's Python state was lost, if it was.
-fn restart_notice(name: &str, result: &RunOutput) -> Option<String> {
-    let restart = result.restarted.as_ref()?;
-    Some(format!(
-        "NOTE: board '{name}' was restarted with a fresh Python interpreter because {}. \
-         All Python state from earlier calls (variables, functions, imports) was lost; \
-         this call ran in the new interpreter. The board's last rendered image is kept.",
-        restart.reason
-    ))
+/// Plain statement that this cell ran in a new, empty namespace, when the
+/// model might expect otherwise: the worker died and was restarted, or the
+/// notebook had cells before (in an earlier scry process) and this is its
+/// first in this one. Points at the archived cells, if there are any.
+fn namespace_notice(
+    name: &str,
+    restarted: Option<&Restart>,
+    before: NotebookState,
+    archive: Option<&Archive>,
+) -> Option<String> {
+    let earlier = before.history.cells;
+    let archived = match archive {
+        Some(a) if earlier > 0 => format!(
+            " Its {earlier} earlier cell(s), with their code and output, are archived in {} \
+             (one JSON object per line; `code` is each cell's source); re-run what you need.",
+            a.cell_log_path(name).display()
+        ),
+        Some(_) => String::new(),
+        None => " This instance has no archive, so earlier cells are not kept.".into(),
+    };
+    if let Some(restart) = restarted {
+        return Some(format!(
+            "NOTE: board '{name}' was restarted with a fresh Python interpreter because {}. \
+             All Python state from earlier calls (variables, functions, imports) was lost; \
+             this call ran in the new interpreter. The board's last rendered image is \
+             kept.{archived}",
+            restart.reason
+        ));
+    }
+    if before.fresh && earlier > 0 {
+        return Some(format!(
+            "NOTE: board '{name}' has a new, empty Python namespace: scry was restarted since \
+             its last cell, and Python state is never restored. This call ran in the new \
+             interpreter. The board's last rendered image is kept.{archived}"
+        ));
+    }
+    None
+}
+
+/// Milliseconds since `started`, for cells the executor didn't time.
+fn wall_ms(started: chrono::DateTime<Utc>) -> u64 {
+    (Utc::now() - started).num_milliseconds().max(0) as u64
 }
 
 /// A tool error with one text block.
@@ -663,8 +955,8 @@ fn snippet(s: &str, max: usize) -> String {
 
 /// A rendered board: the final SVG (with `<desc>`) and its PNG.
 struct Rendered {
-    svg: String,
-    png: Vec<u8>,
+    svg: Arc<str>,
+    png: Arc<[u8]>,
 }
 
 /// Validate, add alt text, and rasterize. Blocking; errors are the text for
@@ -685,21 +977,25 @@ fn render_board(svg: String, alt: &str) -> Result<Rendered, String> {
     } else {
         render::inject_png_itxt(&png, "Description", alt)
     };
-    Ok(Rendered { svg, png })
+    Ok(Rendered {
+        svg: Arc::from(svg),
+        png: Arc::from(png),
+    })
 }
 
 /// Every response after a cell ran is built here, so none of them can drop
-/// the restart notice (always first) or what the cell printed.
+/// the cell id (always first), the new-namespace notice (right after it) or
+/// what the cell printed.
 struct CellReport<'a> {
-    board: &'a str,
+    cell: &'a str,
+    notice: Option<String>,
     result: &'a RunOutput,
 }
 
 impl CellReport<'_> {
     fn text(&self, lead: Vec<String>, trailer: Vec<String>) -> String {
-        let mut parts: Vec<String> = restart_notice(self.board, self.result)
-            .into_iter()
-            .collect();
+        let mut parts = vec![format!("Cell: {}", self.cell)];
+        parts.extend(self.notice.clone());
         parts.extend(lead);
         parts.extend(output_sections(self.result));
         parts.extend(trailer);
@@ -718,7 +1014,7 @@ impl CellReport<'_> {
         CallToolResult::success(blocks)
     }
 
-    /// The notice, the cell's output, then what went wrong, so the
+    /// The id, the notice, the cell's output, then what went wrong, so the
     /// explanation is never buried.
     fn failure(&self, summary: String) -> CallToolResult {
         error_result(self.text(vec![], vec![summary]))
@@ -842,20 +1138,30 @@ mod tests {
     }
 
     #[test]
-    fn report_puts_the_restart_notice_first_and_keeps_output() {
+    fn report_puts_the_cell_and_restart_notice_first_and_keeps_output() {
         let mut result = output(Outcome::Ok);
         result.restarted = Some(crate::exec::Restart {
             reason: "it crashed".into(),
         });
         result.stdout.text = "printed".into();
         let report = CellReport {
-            board: "b",
+            cell: "b#4",
+            notice: namespace_notice(
+                "b",
+                result.restarted.as_ref(),
+                NotebookState::default(),
+                None,
+            ),
             result: &result,
         };
         let r = report.failure("SVG render failed: boom".into());
         let v = serde_json::to_value(&r).unwrap();
         let text = v["content"][0]["text"].as_str().unwrap();
-        assert!(text.starts_with("NOTE: board 'b' was restarted"), "{text}");
+        assert!(
+            text.starts_with("Cell: b#4\n\nNOTE: board 'b' was restarted"),
+            "{text}"
+        );
+        assert!(text.contains("no archive"), "{text}");
         assert!(text.contains("--- stdout ---\nprinted"), "{text}");
         assert!(text.ends_with("SVG render failed: boom"), "{text}");
         assert_eq!(v["isError"], true);

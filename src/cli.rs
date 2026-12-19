@@ -4,6 +4,7 @@
 //! help and exits non-zero rather than silently starting an MCP server on
 //! stdio.
 
+use crate::archive::{self, Archive};
 use crate::board::{AppState, BoardsView};
 use crate::exec::{Executor, WorkerConfig, WorkerExecutor};
 use crate::gallery::{BoundGallery, GallerySpec, RunningGallery};
@@ -106,13 +107,14 @@ impl ExecArgs {
         ServerOptions {
             exec_timeout: Duration::from_secs(self.exec_timeout),
             instance,
+            archive: None,
             hook: None,
         }
     }
 }
 
-/// Where board output goes besides the MCP response: the web gallery and/or
-/// files on disk. Shared by every verb that serves MCP.
+/// Where board output goes besides the MCP response: the web gallery and
+/// the archive. Shared by every verb that serves MCP.
 #[derive(Debug, Args)]
 pub struct OutputArgs {
     /// Serve the read-only web gallery on its own listener: tcp:HOST:PORT
@@ -120,9 +122,27 @@ pub struct OutputArgs {
     /// without a gallery.
     #[arg(long, value_name = "SPEC")]
     pub gallery: Option<GallerySpec>,
-    /// Directory to write PNG/SVG output files. Created if it doesn't exist.
-    #[arg(long)]
+    /// Archive every cell and board version in this directory, and load it
+    /// at startup. Created 0700 if missing; it must be empty or an archive,
+    /// and one process at a time may use it. Nothing in it is ever deleted.
+    /// [default for serve: $XDG_STATE_HOME/scry/<socket-stem>-<hash8>; for
+    /// stdio: no archive]
+    #[arg(long, value_name = "PATH")]
+    pub state_dir: Option<PathBuf>,
+    /// Removed in favour of --state-dir; kept (hidden) to say so.
+    #[arg(long, hide = true, value_name = "DIR", value_parser = output_dir_removed)]
     pub output_dir: Option<PathBuf>,
+}
+
+/// `--output-dir` is gone: fail with directions rather than "unexpected
+/// argument".
+fn output_dir_removed(_: &str) -> Result<PathBuf, String> {
+    Err(
+        "--output-dir was removed. Board versions (SVG and PNG, every version) are now \
+         written to the archive: pass --state-dir PATH (serve archives by default) and find \
+         them under PATH/boards/."
+            .into(),
+    )
 }
 
 /// How long an orderly shutdown may take when the client ends the session:
@@ -149,17 +169,37 @@ struct Runtime {
 const IN_FLIGHT_GRACE: Duration = Duration::from_secs(2);
 
 impl Runtime {
-    async fn start(args: &RuntimeArgs, instance: Instance) -> anyhow::Result<Self> {
+    /// `state_dir`: where to archive, if anywhere (`--state-dir`, or the
+    /// verb's default).
+    async fn start(
+        args: &RuntimeArgs,
+        instance: Instance,
+        state_dir: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
         // Everything fallible comes before the gallery starts serving, so
         // an error here leaves nothing running.
         let worker_bin =
             std::env::current_exe().context("cannot locate the scry-mcp binary to run workers")?;
-        let output_dir = args.output.output_dir.clone();
-        if let Some(ref dir) = output_dir {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("Failed to create output directory {}", dir.display()))?;
-            tracing::info!("File output enabled: {}", dir.display());
-        }
+        let archived = match state_dir {
+            Some(dir) => {
+                let (archive, loaded) = tokio::task::spawn_blocking(move || Archive::open(&dir))
+                    .await
+                    .context("opening the archive crashed")??;
+                let cells: u64 = loaded.notebooks.values().map(|n| n.cells).sum();
+                tracing::info!(
+                    "Archive: {} ({} board(s), {} notebook(s), {cells} cell(s) loaded; \
+                     nothing is deleted automatically)",
+                    archive.root().display(),
+                    loaded.boards.len(),
+                    loaded.notebooks.len(),
+                );
+                Some((Arc::new(archive), loaded))
+            }
+            None => {
+                tracing::info!("No archive: boards and cells are kept in memory only");
+                None
+            }
+        };
 
         // Bind before creating the store, so board URLs carry the real
         // address (e.g. the port chosen for tcp:HOST:0).
@@ -167,7 +207,7 @@ impl Runtime {
             Some(spec) => Some(BoundGallery::bind(spec).await?),
             None => None,
         };
-        let state = AppState::new(bound.as_ref().map(|g| g.location().clone()), output_dir);
+        let state = AppState::new(bound.as_ref().map(|g| g.location().clone()));
         let executor = Arc::new(args.exec.executor(worker_bin));
         tracing::info!(
             "Python workers: sandbox {}, cell timeout {}s, max {} notebooks",
@@ -179,11 +219,12 @@ impl Runtime {
             args.exec.exec_timeout,
             executor.config().max_workers,
         );
-        let server = ScryServer::new(
-            state.clone(),
-            executor.clone(),
-            args.exec.server_options(instance),
-        );
+        let mut options = args.exec.server_options(instance);
+        options.archive = archived.as_ref().map(|(a, _)| a.clone());
+        let server = ScryServer::new(state.clone(), executor.clone(), options);
+        if let Some((_, loaded)) = archived {
+            server.restore(loaded).await;
+        }
         let gallery = bound.map(|g| {
             tracing::info!("Gallery (read-only) on {}", g.location().describe());
             g.serve(BoardsView::new(&state))
@@ -265,7 +306,12 @@ impl Signals {
 pub async fn run_stdio(args: StdioArgs) -> anyhow::Result<()> {
     let mut signals = Signals::install()?;
     tracing::info!("Scry MCP starting on stdio");
-    let runtime = Runtime::start(&args.runtime, Instance::Stdio).await?;
+    let runtime = Runtime::start(
+        &args.runtime,
+        Instance::Stdio,
+        args.runtime.output.state_dir.clone(),
+    )
+    .await?;
     // No `?` from here to the shutdown: every way out goes through it.
     let (served, within) = serve_stdio(&runtime, &mut signals).await;
     runtime.shutdown(within).await;
@@ -316,6 +362,18 @@ pub fn serve_socket_path(args: &ServeArgs) -> anyhow::Result<PathBuf> {
     }
 }
 
+/// `serve`'s default state dir for the socket at `socket` (bound, so it
+/// exists): keyed by the socket's canonical path.
+fn serve_state_dir(socket: &std::path::Path) -> anyhow::Result<PathBuf> {
+    let canonical = std::fs::canonicalize(socket)
+        .with_context(|| format!("cannot resolve the socket path {}", socket.display()))?;
+    archive::default_state_dir(
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        &canonical,
+    )
+}
+
 /// How long in-flight MCP requests get to finish after SIGINT/SIGTERM.
 const DRAIN: Duration = Duration::from_secs(5);
 /// How long cancelled requests get to answer before connections are cut.
@@ -331,11 +389,16 @@ pub async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     // From here an early return drops the guard, which removes the socket.
     let mcp = socket::bind_private(&path, "MCP socket").await?;
     let socket_path = mcp.guard.path().to_path_buf();
+    let state_dir = match &args.runtime.output.state_dir {
+        Some(dir) => dir.clone(),
+        None => serve_state_dir(&socket_path)?,
+    };
     let runtime = Runtime::start(
         &args.runtime,
         Instance::Shared {
             socket: socket_path.clone(),
         },
+        Some(state_dir),
     )
     .await?;
 
@@ -422,7 +485,7 @@ mod tests {
             "stdio",
             "--gallery",
             "tcp:[::1]:3333",
-            "--output-dir",
+            "--state-dir",
             "/tmp/x",
         ])
         .expect("stdio with args parses");
@@ -437,7 +500,7 @@ mod tests {
                 port: 3333
             })
         );
-        assert_eq!(output.output_dir, Some(PathBuf::from("/tmp/x")));
+        assert_eq!(output.state_dir, Some(PathBuf::from("/tmp/x")));
     }
 
     #[test]
@@ -454,7 +517,7 @@ mod tests {
             "7",
             "--max-workers",
             "3",
-            "--output-dir",
+            "--state-dir",
             "/tmp/y",
         ])
         .expect("serve with args parses");
@@ -472,7 +535,7 @@ mod tests {
                 "/run/user/1000/s/gallery.sock"
             )))
         );
-        assert_eq!(rt.output.output_dir, Some(PathBuf::from("/tmp/y")));
+        assert_eq!(rt.output.state_dir, Some(PathBuf::from("/tmp/y")));
         assert!(rt.exec.no_sandbox);
         assert_eq!(rt.exec.exec_timeout, 7);
         assert_eq!(rt.exec.max_workers, 3);
@@ -486,7 +549,16 @@ mod tests {
     }
 
     #[test]
-    fn the_old_gallery_flags_are_gone() {
+    fn stdio_has_no_archive_by_default() {
+        let cli = Cli::try_parse_from(["scry-mcp", "stdio"]).unwrap();
+        let Command::Stdio(args) = cli.command else {
+            panic!("expected stdio");
+        };
+        assert_eq!(args.runtime.output.state_dir, None);
+    }
+
+    #[test]
+    fn the_old_gallery_and_output_flags_are_gone() {
         for flag in ["--port", "--address"] {
             let err = Cli::try_parse_from(["scry-mcp", "stdio", flag, "3333"])
                 .expect_err("old flag must not parse");
@@ -496,6 +568,24 @@ mod tests {
                 "{flag}"
             );
         }
+    }
+
+    #[test]
+    fn output_dir_is_removed_with_directions() {
+        for verb in ["stdio", "serve"] {
+            let err = Cli::try_parse_from(["scry-mcp", verb, "--output-dir", "/tmp/x"])
+                .expect_err("--output-dir must not parse");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{err}");
+            let msg = err.to_string();
+            assert!(msg.contains("--output-dir was removed"), "{msg}");
+            assert!(msg.contains("--state-dir"), "{msg}");
+        }
+        let help = Cli::command()
+            .find_subcommand_mut("stdio")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(!help.contains("--output-dir"), "{help}");
     }
 
     #[test]
