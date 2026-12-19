@@ -309,10 +309,30 @@ The default of 30 s keeps the deadline plus the grace period under the common
 60 s client request timeout. That way the model gets scry's explanation rather
 than a bare client timeout while the cell keeps spinning.
 
-When the client ends the session, or scry gets SIGTERM or SIGINT, running
-cells are interrupted, those that don't stop are killed, and every worker is
-reaped before scry exits (within 10 s after a session ends, 2 s after a
-signal, since MCP stdio clients send SIGKILL soon after SIGTERM).
+When the client ends the session, or scry gets SIGTERM or SIGINT, scry
+shuts down in steps, each with its own bound. These add up; there is no
+single overall deadline:
+
+1. MCP stops. `stdio`, session ended: rmcp gives calls in flight up to 5 s.
+   `stdio`, signal: no wait. `serve`, signal: the socket stops accepting,
+   requests in flight get up to 5 s to finish, then they are cancelled
+   (their cells interrupted) and get up to 2 s more to answer, then any
+   connection still open is closed.
+2. The gallery, if any, stops: requests get up to 2 s, then its connections
+   are closed and its socket removed.
+3. The workers stop: running cells are interrupted, those that don't stop
+   are killed, and workers are reaped. This step gets 10 s, except 2 s for
+   `stdio` after a signal, since MCP stdio clients send SIGKILL soon after
+   SIGTERM. A worker still not done when it runs out is left to die with
+   scry (`PR_SET_PDEATHSIG`), and the log names it.
+4. Tool calls still unwinding get up to 2 s to send their results.
+
+So the worst cases are about 19 s for `stdio` after the session ends, 6 s
+for `stdio` after a signal, and 21 s for `serve` after a signal; normally
+each step finishes at once. `serve` removes its MCP socket last. With a
+gallery, a `stdio` client's SIGKILL can land before step 3 is done; the
+workers still die with scry, and a `unix:` gallery's socket is left behind
+until the next start removes it as stale.
 
 `--max-workers` (default 16) caps the number of boards. Creating one more fails
 with an error that lists the existing boards; nothing is evicted. Workers die

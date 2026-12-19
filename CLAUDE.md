@@ -24,8 +24,10 @@ sticky), the parent dir is ours and not group/world-writable (created 0700), eve
 goes through the dir fd (`*at` calls; bind/connect via `/proc/self/fd/N/NAME`), `PATH.lock` is
 flocked for the process lifetime (makes check-unlink-bind race-free), the socket is 0600, a
 peer whose `SO_PEERCRED` uid isn't our euid gets 403, a live socket means refuse to start, a
-stale one is replaced, a non-socket is never touched, and on shutdown the socket is unlinked
-only if it is still our inode. The instructions and whiteboard description state the instance
+stale one is replaced, a non-socket is never touched, the given path must fit `sockaddr_un`
+(checked before anything is created, since the `/proc` alias would bind anyway), the
+`SocketGuard` is armed right after bind from an `fstatat` that needs no new fd, and the socket
+is unlinked only if it is still our inode. The instructions and whiteboard description state the instance
 posture (`server::Instance`: shared + socket path, or private stdio), the sandbox state, and
 the retention.
 
@@ -33,14 +35,16 @@ Both listeners run on `src/http_serve.rs`, our own accept loop (not `axum::serve
 connection task lives in a `JoinSet`, so `stop()` really closes keep-alive and SSE connections
 and `Drop` aborts them. Both verbs stop through one `cli::Runtime::shutdown` (gallery, then
 `Executor::shutdown`, then in-flight tool calls) on success, error and signals; keep `?` out
-of the span between `Runtime::start` and it. Whiteboard calls hold a per-board lock
-(`server::BoardOps`) from create to publish, and every post-execution response goes through
-`CellReport`.
+of the span between `Runtime::start` and it. Whiteboard calls hold a per-board lease
+(`server::BoardOps`, holders counted under its mutex) from create through file output; the lease
+moves into the blocking file write so a dropped call can't release the board early. Every
+post-execution response goes through `CellReport`.
 
 The gallery (`--gallery tcp:HOST:PORT|unix:PATH`, `src/gallery.rs`) has its own listener and
 router, with `GalleryLimits` (connections, SSE streams, header timeout). Its state is
 `board::BoardsView`, a read-only view of the board store with no path to the executor. It
-allows GET/HEAD only, checks `Host` against loopback names plus the bind host, and sends a CSP
+allows GET/HEAD only, checks `Host` against loopback names plus the bind host with the same
+`src/authority.rs` rules as MCP (one Host, u16 port, absolute-form must match), and sends a CSP
 on every response. Pages load `/gallery/app.js` and `/gallery/style.css`, so keep inline script
 and inline event handlers out of them. Raw SVG gets `SVG_CSP` (sandbox). Handlers copy what
 they need out of the board store (`svg`/`png` are `Arc`s) and build pages after releasing its
