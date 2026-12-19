@@ -17,6 +17,20 @@
 //! An untagged SIGINT (`kill -INT` by a person) interrupts whatever cell is
 //! running. If user code replaces the handler (`signal.signal(SIGINT, ...)`)
 //! these guarantees are gone, but the server still escalates to SIGKILL.
+//!
+//! **Invariant: the check-and-trip only ever runs on the main thread** (the
+//! one running cells; its tid is the pid). The main thread can't be inside
+//! `begin_cell`/`end_cell`/the post-cell signal check while its own handler
+//! runs, so "is this cell current? then trip" is atomic with respect to cell
+//! teardown, and a late signal can't trip Python after the cell ended. It
+//! also makes the main thread's blocking syscall (`time.sleep`, `read`)
+//! return EINTR, which tripping from another thread would not.
+//!
+//! The server keeps the invariant by sending thread-directed signals
+//! ([`interrupt`] uses `rt_tgsigqueueinfo` to tid == pid). Anything else (a
+//! process-directed `kill`/`sigqueue` the kernel hands to a background
+//! thread, or a thread signalled directly) is forwarded by the handler to
+//! the main thread, payload intact, and handled there.
 
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,13 +50,29 @@ fn trip() {
 
 extern "C" fn on_sigint(_sig: libc::c_int, info: *mut libc::siginfo_t, _ctx: *mut libc::c_void) {
     let saved_errno = unsafe { *libc::__errno_location() };
-    let (queued, id) = unsafe {
-        let info = &*info;
-        (
-            info.si_code == libc::SI_QUEUE,
-            info.si_value().sival_ptr.addr() as u64,
-        )
-    };
+    // getpid/gettid/tgkill/rt_tgsigqueueinfo are plain syscalls:
+    // async-signal-safe.
+    let pid = unsafe { libc::getpid() };
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as libc::pid_t;
+    let queued = unsafe { (*info).si_code == libc::SI_QUEUE };
+    if tid != pid {
+        // Not the main thread: hand the signal to it (see the module docs).
+        // A thread-directed signal to the main thread can't come back here.
+        unsafe {
+            if queued {
+                // si_code SI_QUEUE (negative) may be sent to any thread of
+                // our own process; the payload travels unchanged.
+                libc::syscall(libc::SYS_rt_tgsigqueueinfo, pid, pid, libc::SIGINT, info);
+            } else {
+                // A non-negative si_code can't be forged from a non-leader
+                // thread; untagged needs no payload anyway.
+                libc::syscall(libc::SYS_tgkill, pid, pid, libc::SIGINT);
+            }
+            *libc::__errno_location() = saved_errno;
+        }
+        return;
+    }
+    let id = unsafe { (*info).si_value().sival_ptr.addr() as u64 };
     if queued {
         REQUESTED.fetch_max(id, Ordering::SeqCst);
         if id != 0 && CURRENT.load(Ordering::SeqCst) == id {
@@ -85,12 +115,63 @@ pub fn end_cell() {
     CURRENT.store(0, Ordering::SeqCst);
 }
 
-/// The server's side: interrupt cell `id` in worker `pid`.
+/// `siginfo_t` as the kernel reads it for `SI_QUEUE` (the `_rt` member of
+/// the union), padded to the full 128 bytes. The libc crate doesn't expose
+/// the union fields for writing. Generic Linux layout (x86, ARM, RISC-V;
+/// not MIPS, which orders `si_code` before `si_errno`).
+#[repr(C)]
+struct QueuedSigInfo {
+    si_signo: libc::c_int,
+    si_errno: libc::c_int,
+    si_code: libc::c_int,
+    // The union is pointer-aligned: on 64-bit it starts at offset 16.
+    #[cfg(target_pointer_width = "64")]
+    _align: libc::c_int,
+    si_pid: libc::pid_t,
+    si_uid: libc::uid_t,
+    si_value: libc::sigval,
+    _pad: [u8; SIGINFO_PAD],
+}
+
+#[cfg(target_pointer_width = "64")]
+const SIGINFO_PAD: usize = 128 - 32;
+#[cfg(target_pointer_width = "32")]
+const SIGINFO_PAD: usize = 128 - 24;
+#[cfg(target_arch = "mips")]
+compile_error!("QueuedSigInfo assumes the generic Linux siginfo_t layout");
+const _: () = assert!(size_of::<QueuedSigInfo>() == size_of::<libc::siginfo_t>());
+
+/// The server's side: interrupt cell `id` in worker `pid`, delivering
+/// SIGINT to its main thread (tid == pid) so the handler never runs on
+/// another thread (see the module docs).
+///
+/// The caller must own `pid` as an unreaped child, so it can't name a
+/// reused process.
 pub fn interrupt(pid: u32, id: u64) -> io::Result<()> {
-    let value = libc::sigval {
-        sival_ptr: std::ptr::without_provenance_mut(id as usize),
+    let info = QueuedSigInfo {
+        si_signo: libc::SIGINT,
+        si_errno: 0,
+        si_code: libc::SI_QUEUE,
+        #[cfg(target_pointer_width = "64")]
+        _align: 0,
+        si_pid: unsafe { libc::getpid() },
+        si_uid: unsafe { libc::getuid() },
+        si_value: libc::sigval {
+            sival_ptr: std::ptr::without_provenance_mut(id as usize),
+        },
+        _pad: [0; SIGINFO_PAD],
     };
-    if unsafe { libc::sigqueue(pid as libc::pid_t, libc::SIGINT, value) } != 0 {
+    let pid = pid as libc::pid_t;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_rt_tgsigqueueinfo,
+            pid,
+            pid,
+            libc::SIGINT,
+            &info as *const QueuedSigInfo,
+        )
+    };
+    if rc != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

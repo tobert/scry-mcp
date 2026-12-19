@@ -956,3 +956,109 @@ async fn startup_failure_reports_the_workers_stderr() {
     assert!(err.contains("worker"), "{err}");
     assert!(ex.notebooks().is_empty());
 }
+
+// --- signal delivery and cell teardown (review findings) ----------------------
+
+/// Formatting an exception runs its `__str__`, which can print. That output
+/// belongs to this cell, so it must be flushed after the traceback is built,
+/// not left in a buffer for the next cell's flush.
+#[tokio::test]
+async fn output_while_formatting_the_exception_stays_with_its_cell() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let ex = executor(worker_config());
+    let code = "class E(Exception):\n    def __str__(self):\n        \
+                print('exception-formatting-output', end='')\n        return 'boom'\n\nraise E()\n";
+    let out = run(&ex, "fmt", code).await;
+    assert!(traceback(&out).contains("E: boom"), "{out:#?}");
+    assert_eq!(out.stdout.text, "exception-formatting-output", "{out:#?}");
+    let next = run(&ex, "fmt", "print('next')").await;
+    assert_eq!(ok(&next), "next\n", "nothing leaked into the next cell");
+}
+
+/// The main-thread-sleeping cell used by the delivery tests below: it reports
+/// whether a KeyboardInterrupt woke it, and how long it slept. `fire` is a
+/// function body run on a background thread 0.2 s in.
+fn sleep_until_interrupted(fire: &str) -> String {
+    format!(
+        "import ctypes, os, platform, signal, threading, time\n\
+         def fire():\n    time.sleep(0.2)\n{fire}\n\
+         t = threading.Thread(target=fire)\nt.start()\nt0 = time.monotonic()\n\
+         try:\n    time.sleep(30)\n    print('slept through')\n\
+         except KeyboardInterrupt:\n    print('caught after', round(time.monotonic() - t0, 1))\n\
+         t.join()\n"
+    )
+}
+
+/// A person's `kill -INT` interrupts whatever cell is running. If the kernel
+/// hands it to a background thread, the handler must still wake the main
+/// thread, which is the one blocked in a syscall that needs EINTR.
+#[tokio::test]
+async fn untagged_sigint_on_a_background_thread_wakes_the_main_thread() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let ex = open_executor();
+    run(&ex, "bg-untagged", "pass").await;
+    // pthread_kill from the thread to itself: the handler runs on that thread.
+    let code =
+        sleep_until_interrupted("    signal.pthread_kill(threading.get_ident(), signal.SIGINT)");
+    // The deadline must not be what wakes it: 10 s vs. a 30 s sleep.
+    let out = run_with(&ex, "bg-untagged", &code, Duration::from_secs(10)).await;
+    assert!(ok(&out).starts_with("caught after"), "{out:#?}");
+}
+
+/// A tagged SIGINT for the running cell that lands on a background thread is
+/// forwarded to the main thread instead of tripping Python from there (which
+/// wouldn't interrupt a blocking call on the main thread, and races cell
+/// teardown).
+#[tokio::test]
+async fn tagged_sigint_on_a_background_thread_wakes_the_main_thread() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let ex = open_executor();
+    run(&ex, "bg-tagged", "pass").await; // cell 1; the next is cell 2
+    // rt_tgsigqueueinfo to this thread with si_code SI_QUEUE and the value
+    // of cell 2, laid out as the kernel's siginfo_t on 64-bit Linux.
+    let code = sleep_until_interrupted(
+        "    nr = {'x86_64': 297, 'aarch64': 240}[platform.machine()]\n    \
+         libc = ctypes.CDLL(None, use_errno=True)\n    \
+         info = (ctypes.c_int * 32)()\n    \
+         info[0] = signal.SIGINT; info[2] = -1; info[4] = os.getpid(); info[5] = os.getuid()\n    \
+         info[6] = 2\n    \
+         r = libc.syscall(ctypes.c_long(nr), os.getpid(), threading.get_native_id(), signal.SIGINT, info)\n    \
+         assert r == 0, ctypes.get_errno()",
+    );
+    let out = run_with(&ex, "bg-tagged", &code, Duration::from_secs(10)).await;
+    assert!(ok(&out).starts_with("caught after"), "{out:#?}");
+}
+
+/// The server's interrupt reaches the main thread while background threads
+/// are busy, so a cell blocked in `time.sleep` stops at once instead of
+/// being killed after the grace period.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_reaches_the_main_thread_with_busy_background_threads() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let ex = Arc::new(open_executor()); // 1 s grace
+    run(&ex, "busy-bg", "pass").await;
+    let running = Marker::new("busy-bg");
+    let code = format!(
+        "import threading, time\nstop = False\n\
+         def spin():\n    n = 0\n    while not stop: n += 1\n\
+         threads = [threading.Thread(target=spin) for _ in range(4)]\n\
+         for t in threads: t.start()\n\
+         try:\n    {}\n    time.sleep(300)\nfinally:\n    stop = True\n    \
+         for t in threads: t.join()\n",
+        running.touch_py()
+    );
+    let runner = {
+        let ex = ex.clone();
+        tokio::spawn(async move { ex.run("busy-bg", RunRequest::new(code, LONG)).await })
+    };
+    running.wait(T).await;
+    assert!(ex.interrupt("busy-bg").unwrap());
+    let out = runner.await.unwrap().unwrap();
+    match &out.outcome {
+        Outcome::Interrupted {
+            cause: InterruptCause::Request,
+            traceback: Some(tb),
+        } => assert!(tb.contains("KeyboardInterrupt"), "{tb}"),
+        other => panic!("expected an interrupted cell, got {other:?}"),
+    }
+}

@@ -160,21 +160,29 @@ pub fn run_cell(
     if let Err(e) = py.check_signals() {
         tracing::debug!("discarded an interrupt that arrived as the cell ended: {e}");
     }
-    flush_python_streams(py);
 
-    match result {
+    // Build the whole result before the final flush: formatting an exception
+    // runs its __str__, and dropping it can run finalizers, and either can
+    // print. That output is this cell's.
+    let cell = match result {
         Ok(()) => CellResult {
             svg: nb.svg.lock().unwrap().take(),
             error: None,
         },
-        Err(err) => CellResult {
-            svg: None,
-            error: Some(CellError {
+        Err(err) => {
+            let error = CellError {
                 keyboard_interrupt: err.is_instance_of::<PyKeyboardInterrupt>(py),
                 traceback: format_traceback(py, &err),
-            }),
-        },
-    }
+            };
+            drop(err);
+            CellResult {
+                svg: None,
+                error: Some(error),
+            }
+        }
+    };
+    flush_python_streams(py);
+    cell
 }
 
 fn set_vars(
