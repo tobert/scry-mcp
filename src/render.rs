@@ -11,15 +11,21 @@ static FONTDB: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
     Arc::new(db)
 });
 
+/// Font resolver built once over the shared database, so each render doesn't
+/// re-index every face.
+static FONT_RESOLVER: LazyLock<usvg::FontdbResolver> =
+    LazyLock::new(|| usvg::FontdbResolver::new(|| FONTDB.clone()));
+
 /// Maximum dimension (width or height) for rendered output in pixels.
 const MAX_DIMENSION: u32 = 8192;
 
 pub fn svg_to_png(svg_str: &str) -> Result<Vec<u8>, ScryError> {
-    let options = usvg::Options {
-        fontdb: FONTDB.clone(),
+    let options = usvg::Options::default();
+    let resolvers = usvg::Resolvers {
+        font: &*FONT_RESOLVER,
         ..Default::default()
     };
-    let tree = usvg::Tree::from_str(svg_str, &options)?;
+    let tree = usvg::Tree::from_str(svg_str, &options, &resolvers)?;
     let size = tree.size().to_int_size();
 
     if size.width() == 0 || size.height() == 0 {
