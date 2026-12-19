@@ -3,10 +3,23 @@
 //! Channels: the worker's fd 0 is one end of a socketpair carrying protocol
 //! frames; its fds 1 and 2 are pipes whose read ends this process owns, so
 //! cell output never mixes with the protocol and survives the worker's death.
-//! When `Done` arrives the worker has already flushed, so draining the pipes
-//! to empty collects everything the cell wrote. (Output from threads or
+//! When `Done` arrives the worker has already flushed, so what is buffered in
+//! the pipes at that moment is the rest of the cell's output. Draining takes
+//! exactly that (a `FIONREAD` snapshot) and stops: output from threads or
 //! un-awaited subprocesses that keep writing after the cell returns lands in
-//! the next cell's output.)
+//! the next cell's output, and can't keep a drain going forever.
+//!
+//! One state machine drives a cell from the first byte of its `Run` frame to
+//! `Done`: delivery, execution and the deadline, `interrupt()`, cancellation,
+//! worker exit and output all live in one `select!`. A frame that was only
+//! partly written when its cell was abandoned is never followed by another:
+//! the worker is killed and the notebook marked dead.
+//!
+//! Worker exit is observed through a pidfd, not through protocol EOF: a
+//! process the cell forked inherits the socket (CLOEXEC only covers exec)
+//! and can hold it open after the worker is gone. The pidfd turns readable
+//! when the worker exits but doesn't reap it, which keeps the invariant
+//! below: observe the exit → SIGKILL the original process group → reap.
 //!
 //! Signals: only the task driving a cell ever signals its worker, and it
 //! clears its own record of the cell before reaping. `interrupt()` and a
@@ -16,15 +29,23 @@
 //! Process hygiene:
 //! - Each worker leads its own process group, so when we kill a worker the
 //!   SIGKILL to the group also takes down anything the cell started (ffmpeg,
-//!   subprocesses).
+//!   subprocesses). The leader is also SIGKILLed directly (through its
+//!   pidfd), since unrestricted code can move it to another group.
+//! - **Process groups are not containment.** A descendant that calls
+//!   `setsid()`/`setpgid()` (daemons, `start_new_session=True`) leaves the
+//!   group and survives the kill. Containing a whole process tree needs a
+//!   cgroup, which scry doesn't set up.
 //! - `PR_SET_PDEATHSIG(SIGKILL)` (set in `pre_exec`, then `getppid()` checked
 //!   to close the race with a parent that already died) kills workers with
 //!   the server. It covers the worker only: subprocesses a cell started
 //!   outlive a server that dies abruptly. Forks happen on a dedicated thread;
 //!   see [`super::spawner`].
-//! - Workers are only reaped right after their group is SIGKILLed, so the
-//!   pgid can't be reused by an unrelated process while we still signal it.
-//!   Dropped workers are killed and reaped by tokio's `kill_on_drop`.
+//! - Workers are only reaped after the leader and its group are SIGKILLed,
+//!   so neither the pid nor the pgid can be reused by an unrelated process
+//!   while we still signal them. Reaping is bounded ([`REAP_TIMEOUT`]); a
+//!   worker stuck in the kernel past that is left to tokio's orphan reaper
+//!   and never signalled again. Dropped workers are killed and reaped by
+//!   tokio's `kill_on_drop`.
 
 use super::protocol::{self, CellResult, FromWorker, KIND_LOG, KIND_MSG, ToWorker};
 use super::spawner;
@@ -34,13 +55,14 @@ use super::{
 use futures_core::future::BoxFuture;
 use std::collections::HashMap;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::unix::pipe;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::Child;
@@ -48,6 +70,23 @@ use tokio::sync::{Notify, mpsc};
 
 /// Per-stream output kept for one cell. More is counted and dropped.
 pub const MAX_CAPTURE_BYTES: usize = 1 << 20;
+
+/// Per-stream output kept from a worker's startup, for the log or the
+/// startup error.
+const STARTUP_DIAG_BYTES: usize = 64 << 10;
+
+/// How long reaping may take after SIGKILL. Only a task stuck in the
+/// kernel (uninterruptible sleep) takes longer.
+pub const REAP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// After the protocol channel closes, how long the worker gets to finish
+/// exiting before it is killed, so its own exit status is what we report.
+/// (Python closes the socket during finalization, before it exits.)
+const EXIT_AFTER_EOF: Duration = Duration::from_secs(1);
+
+/// errno the `pre_exec` hook returns when the server died before the worker
+/// could set `PR_SET_PDEATHSIG`. A constant, so the hook needn't allocate.
+const ERRNO_PARENT_GONE: i32 = libc::EOWNERDEAD;
 
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -97,17 +136,33 @@ struct OutputPipe {
 }
 
 impl OutputPipe {
-    /// Read everything buffered in the pipe right now, without waiting.
+    /// Read what is buffered in the pipe right now, and no more: the byte
+    /// count is snapshotted first (`FIONREAD`), so a writer that keeps the
+    /// pipe full can't keep this going. Never waits.
     ///
     /// Raw `read(2)` on purpose: tokio's `try_read` answers WouldBlock
     /// whenever the reactor hasn't *yet* seen the pipe become readable,
     /// which would drop output that is already there.
-    fn drain_now(&mut self, into: &mut CaptureBuf) {
+    fn drain_buffered(&mut self, into: &mut CaptureBuf) {
+        if !self.open {
+            return;
+        }
+        let fd = self.rx.as_raw_fd();
+        let mut avail: libc::c_int = 0;
+        if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut avail) } != 0 {
+            let e = io::Error::last_os_error();
+            tracing::warn!("FIONREAD on a worker output pipe failed: {e}");
+            self.open = false;
+            return;
+        }
+        let mut left = usize::try_from(avail).unwrap_or(0);
         let mut buf = [0u8; 16 * 1024];
-        while self.open {
-            let n = unsafe { libc::read(self.rx.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        while left > 0 {
+            let want = left.min(buf.len());
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), want) };
             if n > 0 {
                 into.push(&buf[..n as usize]);
+                left -= n as usize;
                 continue;
             }
             if n == 0 {
@@ -115,68 +170,136 @@ impl OutputPipe {
                 break;
             }
             match io::Error::last_os_error().kind() {
-                io::ErrorKind::WouldBlock => break,
                 io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => break,
                 kind => {
                     tracing::warn!("reading worker output failed: {kind}");
                     self.open = false;
+                    break;
                 }
             }
         }
     }
 }
 
+fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: pidfd_open returned a new descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+}
+
+fn pidfd_send_signal(pidfd: &OwnedFd, sig: libc::c_int) -> io::Result<()> {
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            sig,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 struct Worker {
     child: Child,
+    /// The leader's pidfd: readable once it exits, before it is reaped.
+    exit: AsyncFd<OwnedFd>,
     proto: OwnedWriteHalf,
     events: mpsc::Receiver<Event>,
+    /// The protocol reader task. Aborted when the worker is killed: a fork
+    /// child can keep the socket open, so it might never see EOF.
+    reader: tokio::task::JoinHandle<()>,
     stdout: OutputPipe,
     stderr: OutputPipe,
     pid: u32,
     next_id: u64,
+    /// Reaped, or handed to tokio's orphan reaper: either way no longer
+    /// ours to signal.
     reaped: bool,
 }
 
 impl Worker {
-    async fn send(&mut self, msg: &ToWorker) -> io::Result<()> {
-        self.write_frame(&protocol::encode_msg(msg)?).await
+    /// Whether the leader has exited, without waiting or reaping.
+    fn exited(&self) -> io::Result<bool> {
+        let mut pfd = libc::pollfd {
+            fd: self.exit.get_ref().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            match unsafe { libc::poll(&mut pfd, 1, 0) } {
+                0 => return Ok(false),
+                n if n > 0 => return Ok(pfd.revents & libc::POLLIN != 0),
+                _ => {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+        }
     }
 
-    async fn write_frame(&mut self, frame: &[u8]) -> io::Result<()> {
-        self.proto.write_all(frame).await?;
-        self.proto.flush().await
-    }
-
-    /// SIGKILL the whole process group, then reap the leader. The group id
-    /// is still held by the unreaped leader when we signal it, so it can't
-    /// name anyone else's processes.
+    /// SIGKILL the leader (directly: it may have left its group) and its
+    /// original process group (what the cell started), then reap the leader.
+    /// Both signals go out while the leader is unreaped, so neither its pid
+    /// nor the pgid can name anyone else's processes.
     async fn kill_and_reap(&mut self) -> String {
         if self.reaped {
             return "already reaped".into();
         }
+        if let Err(e) = pidfd_send_signal(self.exit.get_ref(), libc::SIGKILL)
+            && e.raw_os_error() != Some(libc::ESRCH)
+        {
+            tracing::error!(pid = self.pid, "SIGKILL to the worker failed: {e}");
+        }
         killpg(self.pid, libc::SIGKILL);
-        let status = match self.child.wait().await {
-            Ok(status) => describe_status(status),
-            Err(e) => format!("unknown exit status ({e})"),
+        self.reader.abort();
+        let status = match tokio::time::timeout(REAP_TIMEOUT, self.child.wait()).await {
+            Ok(Ok(status)) => describe_status(status),
+            Ok(Err(e)) => format!("unknown exit status ({e})"),
+            Err(_) => {
+                tracing::error!(
+                    pid = self.pid,
+                    "worker did not exit within {REAP_TIMEOUT:?} of SIGKILL; leaving it to \
+                     the runtime's orphan reaper"
+                );
+                format!("did not exit within {REAP_TIMEOUT:?} of SIGKILL")
+            }
         };
         self.reaped = true;
         status
     }
 
-    /// Whatever is sitting in the output pipes, as text (for diagnostics).
-    fn drain_text(&mut self) -> (Captured, Captured) {
-        let (mut out, mut err) = (CaptureBuf::default(), CaptureBuf::default());
-        self.stdout.drain_now(&mut out);
-        self.stderr.drain_now(&mut err);
-        (out.finish(), err.finish())
+    /// Wait (bounded) for the leader to exit on its own: after the channel
+    /// closes, so the status we report is its own rather than our SIGKILL.
+    async fn await_exit(&self, within: Duration) {
+        let _ = tokio::time::timeout(within, self.exit.readable()).await;
+    }
+
+    /// Kill and reap, then take what's buffered in the output pipes.
+    async fn kill_and_drain(&mut self, out: &mut CaptureBuf, err: &mut CaptureBuf) -> String {
+        let status = self.kill_and_reap().await;
+        self.stdout.drain_buffered(out);
+        self.stderr.drain_buffered(err);
+        status
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.reader.abort();
         if !self.reaped {
-            // The Child's kill_on_drop SIGKILLs the leader and tokio reaps it;
-            // this takes the rest of the group with it.
+            // The Child's kill_on_drop SIGKILLs the leader and tokio reaps
+            // it; this takes the rest of the group with it.
+            let _ = pidfd_send_signal(self.exit.get_ref(), libc::SIGKILL);
             killpg(self.pid, libc::SIGKILL);
         }
     }
@@ -245,16 +368,31 @@ async fn reader_loop(mut proto: OwnedReadHalf, notebook: String, tx: mpsc::Sende
     }
 }
 
-/// Bytes kept from one stream, up to [`MAX_CAPTURE_BYTES`].
-#[derive(Default)]
+/// Bytes kept from one stream, up to a limit ([`MAX_CAPTURE_BYTES`] for a
+/// cell); the rest is counted.
 struct CaptureBuf {
     bytes: Vec<u8>,
     dropped: u64,
+    limit: usize,
+}
+
+impl Default for CaptureBuf {
+    fn default() -> Self {
+        Self::with_limit(MAX_CAPTURE_BYTES)
+    }
 }
 
 impl CaptureBuf {
+    fn with_limit(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            dropped: 0,
+            limit,
+        }
+    }
+
     fn push(&mut self, chunk: &[u8]) {
-        let room = MAX_CAPTURE_BYTES.saturating_sub(self.bytes.len());
+        let room = self.limit.saturating_sub(self.bytes.len());
         let keep = room.min(chunk.len());
         self.bytes.extend_from_slice(&chunk[..keep]);
         self.dropped += (chunk.len() - keep) as u64;
@@ -409,7 +547,8 @@ async fn spawn_worker(config: &WorkerConfig, notebook: &str) -> Result<Worker, E
         .process_group(0);
     let parent = std::process::id() as libc::pid_t;
     // SAFETY: the closure runs between fork and exec and only makes
-    // async-signal-safe calls (prctl, getppid) on the success path.
+    // async-signal-safe calls (prctl, getppid), and allocates nothing on
+    // any path: errors are raw errnos, explained in the parent.
     unsafe {
         cmd.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
@@ -418,7 +557,7 @@ async fn spawn_worker(config: &WorkerConfig, notebook: &str) -> Result<Worker, E
             // If the server died between fork and prctl, the death
             // signal will never come: we've already been reparented.
             if libc::getppid() != parent {
-                return Err(io::Error::other("server exited before the worker started"));
+                return Err(io::Error::from_raw_os_error(ERRNO_PARENT_GONE));
             }
             Ok(())
         });
@@ -429,9 +568,13 @@ async fn spawn_worker(config: &WorkerConfig, notebook: &str) -> Result<Worker, E
     // Bounded too: a wedged fork must not hold the notebook forever. A child
     // that appears after we gave up is dropped, and so killed.
     let child = match tokio::time::timeout(config.startup_timeout, spawner::spawn(cmd)).await {
-        Ok(spawned) => {
-            spawned.map_err(|e| spawn_err(format!("{}: {e}", config.worker_bin.display())))?
+        Ok(Ok(child)) => child,
+        Ok(Err(e)) if e.raw_os_error() == Some(ERRNO_PARENT_GONE) => {
+            return Err(spawn_err(
+                "the server exited before the worker could set its parent-death signal".into(),
+            ));
         }
+        Ok(Err(e)) => return Err(spawn_err(format!("{}: {e}", config.worker_bin.display()))),
         Err(_) => {
             return Err(spawn_err(format!(
                 "spawning did not complete within {:?}",
@@ -442,15 +585,27 @@ async fn spawn_worker(config: &WorkerConfig, notebook: &str) -> Result<Worker, E
     let pid = child
         .id()
         .ok_or_else(|| spawn_err("worker exited before its pid was read".into()))?;
+    // Still our unreaped child (nothing waits on it yet), so the pid can't
+    // have been reused.
+    let exit = pidfd_open(pid)
+        // SAFETY: the OwnedFd is moved into the AsyncFd, which keeps it
+        // open (and unreplaced) for as long as it is registered.
+        .and_then(|fd| {
+            unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
+                .map_err(io::Error::from)
+        })
+        .map_err(|e| io_err("opening a pidfd for the worker", e))?;
     let ours = tokio::net::UnixStream::from_std(ours)
         .map_err(|e| io_err("registering the protocol socket", e))?;
     let (read_half, write_half) = ours.into_split();
     let (tx, events) = mpsc::channel(16);
-    tokio::spawn(reader_loop(read_half, notebook.to_string(), tx));
+    let reader = tokio::spawn(reader_loop(read_half, notebook.to_string(), tx));
     let mut worker = Worker {
         child,
+        exit,
         proto: write_half,
         events,
+        reader,
         stdout: OutputPipe {
             rx: out_r,
             open: true,
@@ -464,53 +619,27 @@ async fn spawn_worker(config: &WorkerConfig, notebook: &str) -> Result<Worker, E
         reaped: false,
     };
 
-    let init = ToWorker::Init {
+    let init = protocol::encode_msg(&ToWorker::Init {
         notebook: notebook.to_string(),
         sandbox: config.sandbox,
-    };
-    let ready = async {
-        worker.send(&init).await.map_err(|e| {
-            // A worker that dies at once (bad binary, missing Python) can
-            // close its end before init is written; that is the same
-            // failure as EOF below, so say so.
-            if matches!(
-                e.kind(),
-                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-            ) {
-                format!("the worker exited during startup (sending init: {e})")
-            } else {
-                format!("sending init: {e}")
-            }
-        })?;
-        match worker.events.recv().await {
-            Some(Event::Msg(FromWorker::Ready {
-                pid: reported,
-                python,
-            })) => {
-                tracing::info!(
-                    notebook,
-                    pid,
-                    sandbox = config.sandbox,
-                    "worker ready (Python {})",
-                    python.lines().next().unwrap_or("")
-                );
-                if reported != pid {
-                    return Err(format!("worker reported pid {reported}, expected {pid}"));
-                }
-                Ok(())
-            }
-            Some(Event::Msg(FromWorker::Fatal { message })) => Err(message),
-            Some(Event::Msg(other)) => Err(format!("unexpected message before ready: {other:?}")),
-            Some(Event::Broken(e)) => Err(e),
-            Some(Event::Eof) | None => Err("the worker exited during startup".into()),
-        }
-    };
-    let failure = match tokio::time::timeout(config.startup_timeout, ready).await {
+    })
+    .map_err(|e| io_err("encoding init", e))?;
+    // What Python prints while it starts (site hooks, warnings) is drained
+    // as we wait, so it can't fill a pipe and block the worker before it
+    // says it's ready. Kept, bounded, for the log or the error.
+    let mut out = CaptureBuf::with_limit(STARTUP_DIAG_BYTES);
+    let mut err = CaptureBuf::with_limit(STARTUP_DIAG_BYTES);
+    let failure = match tokio::time::timeout(
+        config.startup_timeout,
+        await_ready(&mut worker, &init, &mut out, &mut err, config, notebook),
+    )
+    .await
+    {
         Ok(Ok(())) => {
-            // Anything printed while Python started is noise for the
-            // server log, not output of the first cell.
-            let (out, err) = worker.drain_text();
-            for (name, text) in [("stdout", out), ("stderr", err)] {
+            worker.stdout.drain_buffered(&mut out);
+            worker.stderr.drain_buffered(&mut err);
+            // Startup noise is for the server log, not the first cell.
+            for (name, text) in [("stdout", out.finish()), ("stderr", err.finish())] {
                 if !text.is_empty() {
                     tracing::warn!(notebook, "worker {name} during startup: {}", text.render());
                 }
@@ -523,15 +652,104 @@ async fn spawn_worker(config: &WorkerConfig, notebook: &str) -> Result<Worker, E
             config.startup_timeout
         ),
     };
-    let status = worker.kill_and_reap().await;
-    let (out, err) = worker.drain_text();
+    let status = worker.kill_and_drain(&mut out, &mut err).await;
     let mut message = format!("{failure} [{status}]");
-    for (name, text) in [("stdout", out), ("stderr", err)] {
+    for (name, text) in [("stdout", out.finish()), ("stderr", err.finish())] {
         if !text.is_empty() {
             message.push_str(&format!("\n--- worker {name} ---\n{}", text.render()));
         }
     }
     Err(spawn_err(message))
+}
+
+/// One wakeup of the startup loop.
+enum Boot {
+    Event(Option<Event>),
+    Exited(io::Result<()>),
+    Sent(io::Result<usize>),
+    Stdout(io::Result<usize>),
+    Stderr(io::Result<usize>),
+}
+
+/// Send `init` and wait for `Ready`, draining both output pipes meanwhile.
+async fn await_ready(
+    worker: &mut Worker,
+    init: &[u8],
+    out: &mut CaptureBuf,
+    err: &mut CaptureBuf,
+    config: &WorkerConfig,
+    notebook: &str,
+) -> Result<(), String> {
+    let mut sent = 0;
+    let mut out_buf = vec![0u8; 16 * 1024];
+    let mut err_buf = vec![0u8; 16 * 1024];
+    loop {
+        let step = tokio::select! {
+            biased;
+            ev = worker.events.recv() => Boot::Event(ev),
+            r = worker.exit.readable() => Boot::Exited(r.map(drop)),
+            // write() is cancel-safe: if another branch wins, nothing was written.
+            n = worker.proto.write(&init[sent..]), if sent < init.len() => Boot::Sent(n),
+            n = worker.stdout.rx.read(&mut out_buf), if worker.stdout.open => Boot::Stdout(n),
+            n = worker.stderr.rx.read(&mut err_buf), if worker.stderr.open => Boot::Stderr(n),
+        };
+        match step {
+            Boot::Sent(Ok(0)) => return Err("the protocol socket accepted no bytes".into()),
+            Boot::Sent(Ok(n)) => sent += n,
+            Boot::Sent(Err(e)) => {
+                // A worker that dies at once (bad binary, missing Python)
+                // can close its end before init is written; that is the
+                // same failure as an exit, so say so.
+                return Err(
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ) {
+                        format!("the worker exited during startup (sending init: {e})")
+                    } else {
+                        format!("sending init: {e}")
+                    },
+                );
+            }
+            Boot::Stdout(Ok(0)) => worker.stdout.open = false,
+            Boot::Stdout(Ok(n)) => out.push(&out_buf[..n]),
+            Boot::Stderr(Ok(0)) => worker.stderr.open = false,
+            Boot::Stderr(Ok(n)) => err.push(&err_buf[..n]),
+            Boot::Stdout(Err(e)) | Boot::Stderr(Err(e)) => {
+                return Err(format!("reading the worker's output: {e}"));
+            }
+            Boot::Exited(Ok(())) => return Err("the worker exited during startup".into()),
+            Boot::Exited(Err(e)) => return Err(format!("watching the worker process: {e}")),
+            Boot::Event(Some(Event::Msg(FromWorker::Ready {
+                pid: reported,
+                python,
+            }))) => {
+                tracing::info!(
+                    notebook,
+                    pid = worker.pid,
+                    sandbox = config.sandbox,
+                    "worker ready (Python {})",
+                    python.lines().next().unwrap_or("")
+                );
+                if reported != worker.pid {
+                    return Err(format!(
+                        "worker reported pid {reported}, expected {}",
+                        worker.pid
+                    ));
+                }
+                return Ok(());
+            }
+            Boot::Event(Some(Event::Msg(FromWorker::Fatal { message }))) => return Err(message),
+            Boot::Event(Some(Event::Msg(other))) => {
+                return Err(format!("unexpected message before ready: {other:?}"));
+            }
+            Boot::Event(Some(Event::Broken(e))) => return Err(e),
+            Boot::Event(Some(Event::Eof) | None) => {
+                worker.await_exit(EXIT_AFTER_EOF).await;
+                return Err("the worker exited during startup".into());
+            }
+        }
+    }
 }
 
 async fn create_on(
@@ -607,12 +825,17 @@ impl Drop for Unpublish<'_> {
     }
 }
 
-/// If the worker died while idle, reap it and say why. A dead worker is
-/// noticed through its protocol channel: the reader task queues EOF.
+/// If the worker died while idle, reap it and say why. Exit is seen through
+/// the pidfd (a fork child can hold the protocol socket open, so EOF may
+/// never come); a broken or chatty channel through the reader task.
 async fn idle_death(worker: &mut Worker) -> Option<String> {
     use tokio::sync::mpsc::error::TryRecvError;
     let what = match worker.events.try_recv() {
-        Err(TryRecvError::Empty) => return None,
+        Err(TryRecvError::Empty) => match worker.exited() {
+            Ok(false) => return None,
+            Ok(true) => "exited while idle".to_string(),
+            Err(e) => format!("could not be watched ({e})"),
+        },
         Ok(Event::Eof) | Err(TryRecvError::Disconnected) => "exited while idle".to_string(),
         Ok(Event::Broken(e)) => format!("broke the protocol while idle ({e})"),
         Ok(Event::Msg(m)) => format!("sent an unexpected message while idle ({m:?})"),
@@ -720,15 +943,18 @@ enum DriveError {
 /// One wakeup of the cell loop.
 enum Step {
     Event(Option<Event>),
+    Exited(io::Result<()>),
+    Sent(io::Result<usize>),
     Stdout(io::Result<usize>),
     Stderr(io::Result<usize>),
     Interrupt(InterruptCause),
     GraceOver,
 }
 
-/// Send one cell and collect its output until `Done`, enforcing the
-/// deadline and serving interrupt/cancel requests. `Ok(None)`: cancelled
-/// before sending.
+/// Deliver one cell and collect its output until `Done`. Delivery is part
+/// of the cell: the deadline, interrupts and cancellation apply while the
+/// frame is still being written, and output is drained meanwhile.
+/// `Ok(None)`: cancelled before any byte was sent.
 async fn drive_cell(
     worker: &mut Worker,
     slot: &Slot,
@@ -767,6 +993,8 @@ async fn drive_cell(
             "interrupting the cell: {}",
             cause.describe()
         );
+        // Tagged with the cell id, so a worker still reading this cell's
+        // frame raises as soon as the cell starts.
         if let Err(e) = crate::worker::signals::interrupt(pid, id) {
             tracing::warn!(pid, "sending SIGINT failed: {e}");
         }
@@ -774,19 +1002,8 @@ async fn drive_cell(
         *grace_deadline = Some(tokio::time::Instant::now() + config.interrupt_grace);
     };
 
-    if let Err(e) = worker.write_frame(&frame).await {
-        // The worker died before taking the cell (between the idle check
-        // and now). The reader has, or will have, EOF; report it as a crash.
-        tracing::warn!(pid, "sending the cell failed: {e}");
-        *slot.running.lock().unwrap() = None;
-        let status = worker.kill_and_reap().await;
-        worker.stdout.drain_now(&mut stdout);
-        worker.stderr.drain_now(&mut stderr);
-        let outcome = Outcome::Crashed { status };
-        return Ok(Some((outcome, stdout.finish(), stderr.finish(), None)));
-    }
-
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut sent = 0;
     let mut out_buf = vec![0u8; 64 * 1024];
     let mut err_buf = vec![0u8; 64 * 1024];
 
@@ -796,15 +1013,41 @@ async fn drive_cell(
         let step = tokio::select! {
             biased;
             ev = worker.events.recv() => Step::Event(ev),
+            r = worker.exit.readable() => Step::Exited(r.map(drop)),
             _ = tokio::time::sleep_until(grace_deadline.unwrap_or(deadline)), if grace_deadline.is_some() => Step::GraceOver,
             _ = tokio::time::sleep_until(deadline), if grace_deadline.is_none() => Step::Interrupt(InterruptCause::Deadline(timeout)),
             _ = interrupt.notified() => Step::Interrupt(InterruptCause::Request),
             _ = ticket.cancel.notified() => Step::Interrupt(InterruptCause::Cancelled),
-            // read() is cancel-safe: if another branch wins, nothing was read.
+            // write() and read() are cancel-safe: if another branch wins,
+            // nothing was written or read.
+            n = worker.proto.write(&frame[sent..]), if sent < frame.len() => Step::Sent(n),
             n = worker.stdout.rx.read(&mut out_buf), if worker.stdout.open => Step::Stdout(n),
             n = worker.stderr.rx.read(&mut err_buf), if worker.stderr.open => Step::Stderr(n),
         };
         match step {
+            Step::Sent(Ok(0)) => {
+                return Err(DriveError::Worker(
+                    "the protocol socket accepted no bytes".into(),
+                ));
+            }
+            Step::Sent(Ok(n)) => sent += n,
+            Step::Sent(Err(e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                // The worker closed its end: it died before taking the cell
+                // (between the idle check and now) or while reading it.
+                tracing::warn!(pid, "sending the cell failed: {e}");
+                *slot.running.lock().unwrap() = None;
+                let status = worker.kill_and_drain(&mut stdout, &mut stderr).await;
+                let outcome = Outcome::Crashed { status };
+                return Ok(Some((outcome, stdout.finish(), stderr.finish(), None)));
+            }
+            Step::Sent(Err(e)) => {
+                return Err(DriveError::Worker(format!("sending the cell: {e}")));
+            }
             Step::Stdout(Ok(0)) => worker.stdout.open = false,
             Step::Stdout(Ok(n)) => stdout.push(&out_buf[..n]),
             Step::Stderr(Ok(0)) => worker.stderr.open = false,
@@ -818,26 +1061,30 @@ async fn drive_cell(
             Step::GraceOver => {
                 tracing::warn!(
                     pid,
-                    "cell ignored SIGINT for {:?}; killing its process group",
-                    config.interrupt_grace
+                    "cell ignored SIGINT for {:?} ({} of {} bytes of it delivered); killing \
+                     the worker and its process group",
+                    config.interrupt_grace,
+                    sent,
+                    frame.len()
                 );
                 *slot.running.lock().unwrap() = None;
-                let status = worker.kill_and_reap().await;
+                let status = worker.kill_and_drain(&mut stdout, &mut stderr).await;
                 tracing::warn!(pid, "worker {status}");
-                worker.stdout.drain_now(&mut stdout);
-                worker.stderr.drain_now(&mut stderr);
                 let outcome = Outcome::Killed {
                     cause: interrupted.expect("the grace period follows an interrupt"),
                     grace: config.interrupt_grace,
                 };
                 return Ok(Some((outcome, stdout.finish(), stderr.finish(), None)));
             }
-            Step::Event(Some(Event::Msg(FromWorker::Done { id: done, result }))) if done == id => {
+            // A worker answers only after reading the whole frame.
+            Step::Event(Some(Event::Msg(FromWorker::Done { id: done, result })))
+                if done == id && sent == frame.len() =>
+            {
                 *slot.running.lock().unwrap() = None;
-                // The worker flushed before sending Done: what's left in the
-                // pipes is the rest of this cell's output.
-                worker.stdout.drain_now(&mut stdout);
-                worker.stderr.drain_now(&mut stderr);
+                // The worker flushed before sending Done: what's buffered in
+                // the pipes now is the rest of this cell's output.
+                worker.stdout.drain_buffered(&mut stdout);
+                worker.stderr.drain_buffered(&mut stderr);
                 let svg = result.svg.clone();
                 let outcome = cell_outcome(result, interrupted);
                 let svg = if outcome.is_ok() { svg } else { None };
@@ -850,18 +1097,25 @@ async fn drive_cell(
             }
             Step::Event(Some(Event::Msg(other))) => {
                 return Err(DriveError::Worker(format!(
-                    "unexpected message during cell {id}: {other:?}"
+                    "unexpected message during cell {id} ({sent} of {} bytes sent): {other:?}",
+                    frame.len()
                 )));
             }
             Step::Event(Some(Event::Broken(e))) => return Err(DriveError::Worker(e)),
-            Step::Event(Some(Event::Eof) | None) => {
+            // Exit seen through the pidfd, or the channel closing: either
+            // way the worker is gone. Clean up its group, reap it, and
+            // report its real exit status.
+            Step::Exited(Ok(())) | Step::Event(Some(Event::Eof) | None) => {
                 *slot.running.lock().unwrap() = None;
-                let status = worker.kill_and_reap().await;
-                // Everything the worker wrote before dying is in our pipes.
-                worker.stdout.drain_now(&mut stdout);
-                worker.stderr.drain_now(&mut stderr);
+                worker.await_exit(EXIT_AFTER_EOF).await;
+                let status = worker.kill_and_drain(&mut stdout, &mut stderr).await;
                 let outcome = Outcome::Crashed { status };
                 return Ok(Some((outcome, stdout.finish(), stderr.finish(), None)));
+            }
+            Step::Exited(Err(e)) => {
+                return Err(DriveError::Worker(format!(
+                    "watching the worker process: {e}"
+                )));
             }
         }
     }

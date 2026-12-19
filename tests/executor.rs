@@ -801,7 +801,8 @@ async fn idle_worker_death_restarts_and_runs_the_cell() {
     run(&ex, "idle", "x = 1").await;
     let pid = ex.worker_pid("idle").await.unwrap();
     unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Exited (and not yet reaped: only the executor reaps it).
+    assert!(eventually(T, || is_zombie(pid)).await, "worker exited");
     let out = run(&ex, "idle", "print('x' in globals())").await;
     assert_eq!(ok(&out).trim(), "False", "ran in a fresh worker");
     let reason = out.restarted.expect("restart reported").reason;
@@ -1061,4 +1062,375 @@ async fn interrupt_reaches_the_main_thread_with_busy_background_threads() {
         } => assert!(tb.contains("KeyboardInterrupt"), "{tb}"),
         other => panic!("expected an interrupted cell, got {other:?}"),
     }
+}
+
+// --- process machinery: delivery, exit observation, draining, kill ----------
+
+/// Bound an executor call that a regression could hang in an await (the
+/// watchdog is the backstop for synchronous hangs).
+async fn bounded<F: std::future::Future>(what: &str, within: Duration, f: F) -> F::Output {
+    tokio::time::timeout(within, f)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not finish within {within:?}"))
+}
+
+/// A worker that is up but never reads its socket again (stopped, wedged,
+/// or a fork child holding the socket after the worker died). A cell larger
+/// than the socket buffer can't be delivered; the deadline must still
+/// apply, and a partly written frame means the worker can't be reused.
+#[tokio::test]
+async fn a_cell_that_cannot_be_delivered_still_hits_its_deadline() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let fake = FakeWorker::new(
+        "deaf",
+        "signal.signal(signal.SIGINT, signal.SIG_IGN)\nready()\ntime.sleep(1000)",
+    );
+    let ex = executor(fake.config()); // 1 s grace
+    ex.create("deaf").await.unwrap();
+    let pid = ex.worker_pid("deaf").await.unwrap();
+    let big = format!("x = 1\n#{}", "y".repeat(8 << 20));
+    let req = RunRequest::new(big.clone(), Duration::from_secs(1));
+    let out = bounded("the undeliverable run", T, ex.run("deaf", req))
+        .await
+        .unwrap();
+    match &out.outcome {
+        Outcome::Killed {
+            cause: InterruptCause::Deadline(_),
+            ..
+        } => {}
+        other => panic!("expected killed after the deadline, got {other:?}"),
+    }
+    assert!(!pid_exists(pid), "the worker was killed and reaped");
+    assert!(out.outcome.notebook_died());
+}
+
+/// The same for a cancelled call and for interrupt(): both act during
+/// delivery, not only once the frame is out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_and_interrupt_act_while_a_cell_is_being_delivered() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let fake = FakeWorker::new(
+        "deaf2",
+        "signal.signal(signal.SIGINT, signal.SIG_IGN)\nready()\ntime.sleep(1000)",
+    );
+    let ex = Arc::new(executor(fake.config()));
+    ex.create("deaf2").await.unwrap();
+    let big = format!("#{}", "y".repeat(8 << 20));
+
+    let runner = {
+        let ex = ex.clone();
+        let big = big.clone();
+        tokio::spawn(async move { ex.run("deaf2", RunRequest::new(big, LONG)).await })
+    };
+    assert!(
+        eventually(T, || ex.interrupt("deaf2").unwrap()).await,
+        "the delivering cell counts as running"
+    );
+    let out = bounded("the interrupted delivery", T, runner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            out.outcome,
+            Outcome::Killed {
+                cause: InterruptCause::Request,
+                ..
+            }
+        ),
+        "{out:#?}"
+    );
+
+    // Cancel the next one mid-delivery. (It first restarts the fake
+    // worker; a cell that can't finish waits as long as we let it.)
+    assert_eq!(
+        ex.worker_pid("deaf2").await,
+        None,
+        "dead until the next run"
+    );
+    let gave_up = tokio::time::timeout(
+        Duration::from_secs(2),
+        ex.run("deaf2", RunRequest::new(big, LONG)),
+    )
+    .await;
+    assert!(gave_up.is_err());
+    // The cancellation escalated to a kill on its own; the next caller is
+    // told why. (This fake never answers, so that cell hits its deadline.)
+    let next = RunRequest::new("pass", Duration::from_secs(1));
+    let out = bounded(
+        "the run after a cancelled delivery",
+        T,
+        ex.run("deaf2", next),
+    )
+    .await
+    .unwrap();
+    let reason = out.restarted.expect("restart reported").reason;
+    assert!(reason.contains("the call was cancelled"), "{reason}");
+}
+
+/// A worker that exits while a process it forked keeps the protocol socket
+/// open sends no EOF. Its exit is still noticed at once (through a pidfd),
+/// reported as the crash it is with its real status, and its group cleaned
+/// up, instead of waiting out the deadline and calling it a kill.
+#[tokio::test]
+async fn worker_exit_is_seen_even_when_a_fork_child_holds_the_socket() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let ex = open_executor();
+    run(&ex, "forked", "pass").await;
+    let pid = ex.worker_pid("forked").await.unwrap();
+    let code = "import os, time\npid = os.fork()\nif pid == 0:\n    time.sleep(1000)\n    \
+                os._exit(0)\nprint('child', pid, flush=True)\nos._exit(3)\n";
+    let req = RunRequest::new(code, LONG);
+    let out = bounded("a run whose worker exited", T, ex.run("forked", req))
+        .await
+        .unwrap();
+    match &out.outcome {
+        Outcome::Crashed { status } => assert_eq!(status, "exit status 3"),
+        other => panic!("expected crashed, got {other:?} in {out:#?}"),
+    }
+    let child: u32 = out
+        .stdout
+        .text
+        .trim()
+        .strip_prefix("child ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(!pid_exists(pid), "the worker was reaped");
+    assert!(
+        eventually(T, || pid_not_running(child)).await,
+        "the fork child died with the worker's process group"
+    );
+}
+
+/// The same while idle: a worker killed between cells is noticed before
+/// the next cell is sent, even though its fork child keeps the socket open.
+#[tokio::test]
+async fn idle_worker_exit_is_seen_even_when_a_fork_child_holds_the_socket() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let ex = open_executor();
+    let out = run(
+        &ex,
+        "idle-fork",
+        "import os, time\nx = 1\nif os.fork() == 0:\n    time.sleep(1000)\n    os._exit(0)\n",
+    )
+    .await;
+    ok(&out);
+    let pid = ex.worker_pid("idle-fork").await.unwrap();
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    assert!(eventually(T, || is_zombie(pid)).await, "worker exited");
+    let req = RunRequest::new("print('x' in globals())", LONG);
+    let out = bounded("the run after an idle death", T, ex.run("idle-fork", req))
+        .await
+        .unwrap();
+    assert_eq!(ok(&out).trim(), "False", "ran in a fresh worker");
+    let reason = out.restarted.expect("restart reported").reason;
+    assert!(reason.contains("exited while idle"), "{reason}");
+    assert!(reason.contains("SIGKILL"), "{reason}");
+    assert!(!pid_exists(pid), "the dead worker was reaped");
+}
+
+/// Subprocesses that keep writing after the cell returns must not keep the
+/// server draining forever: draining after `Done` takes what was buffered
+/// and stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_writers_after_the_cell_do_not_wedge_the_call() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let ex = open_executor();
+    let start = "import subprocess\n\
+                 procs = [subprocess.Popen(['yes', 'y' * 4000]) for _ in range(4)]\n\
+                 procs += [subprocess.Popen('yes e >&2', shell=True) for _ in range(2)]\n";
+    let out = bounded("a cell leaving writers behind", T, async {
+        run(&ex, "flood", start).await
+    })
+    .await;
+    ok(&out);
+    for _ in 0..3 {
+        let out = bounded("a cell during a flood", T, async {
+            run(&ex, "flood", "pass").await
+        })
+        .await;
+        ok(&out);
+    }
+    let out = bounded("stopping the writers", T, async {
+        run(&ex, "flood", "for p in procs: p.kill(); p.wait()").await
+    })
+    .await;
+    ok(&out);
+    // Once the writers are gone, the flood is drained and output is clean.
+    let out = run(&ex, "flood", "print('quiet')").await;
+    assert_eq!(ok(&out), "quiet\n");
+}
+
+/// A worker that leaves its process group and ignores SIGINT is still
+/// killed: the leader is SIGKILLed directly, not only through its original
+/// group (which it is no longer in).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_that_leaves_its_process_group_is_still_killed() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let ex = Arc::new(open_executor()); // 1 s grace
+    run(&ex, "escape", "pass").await;
+    let pid = ex.worker_pid("escape").await.unwrap();
+    let running = Marker::new("escape");
+    // A helper in a new group of its own, which the worker then joins.
+    let code = format!(
+        "import os, signal, subprocess\n\
+         helper = subprocess.Popen(['sleep', '1000'], process_group=0)\n\
+         print('helper', helper.pid, flush=True)\n\
+         os.setpgid(0, helper.pid)\n\
+         signal.signal(signal.SIGINT, signal.SIG_IGN)\n\
+         {}\nwhile True: pass\n",
+        running.touch_py()
+    );
+    let runner = {
+        let ex = ex.clone();
+        tokio::spawn(async move { ex.run("escape", RunRequest::new(code, LONG)).await })
+    };
+    running.wait(T).await;
+    assert_ne!(stat_field(pid, 5), Some(pid as i64), "left its own group");
+    assert!(ex.interrupt("escape").unwrap());
+    let out = bounded("killing an escaped worker", T, runner)
+        .await
+        .unwrap()
+        .unwrap();
+    let helper: u32 = out
+        .stdout
+        .text
+        .trim()
+        .strip_prefix("helper ")
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("no helper pid in {out:#?}"));
+    // Process groups are not containment: the helper's group is not ours
+    // to kill. Clean it up by hand (it was reparented; check it's ours).
+    if std::fs::read(format!("/proc/{helper}/cmdline")).is_ok_and(|c| c == b"sleep\x001000\x00") {
+        unsafe { libc::kill(helper as libc::pid_t, libc::SIGKILL) };
+    }
+    assert!(matches!(out.outcome, Outcome::Killed { .. }), "{out:#?}");
+    assert!(!pid_exists(pid), "the worker was killed and reaped");
+}
+
+/// Startup output must not wedge startup: the server drains both pipes
+/// while waiting for `Ready`.
+#[tokio::test]
+async fn a_noisy_startup_does_not_block_the_worker() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let fake = FakeWorker::new(
+        "noisy",
+        "os.write(1, b'o' * (2 << 20))\nos.write(2, b'e' * (2 << 20))\nready()\nserve_runs()",
+    );
+    let ex = executor(fake.config()); // 10 s startup timeout
+    bounded("a noisy startup", T, ex.create("noisy"))
+        .await
+        .unwrap();
+    let out = ex.run("noisy", RunRequest::new("pass", T)).await.unwrap();
+    assert!(out.outcome.is_ok(), "{out:#?}");
+    assert!(out.stdout.is_empty(), "startup noise isn't cell output");
+}
+
+/// A worker that fails during startup after a lot of output: the error
+/// carries bounded diagnostics, not megabytes.
+#[tokio::test]
+async fn startup_failure_diagnostics_are_bounded() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let fake = FakeWorker::new(
+        "noisy-fatal",
+        "os.write(2, b'e' * (2 << 20))\nos.write(2, b'FATAL-TAIL')\nsys.exit(5)",
+    );
+    let ex = executor(fake.config());
+    let err = bounded("a failing startup", T, ex.create("nf"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("exited during startup"),
+        "{}",
+        &err[..200.min(err.len())]
+    );
+    assert!(
+        err.contains("exit status 5"),
+        "{}",
+        &err[..200.min(err.len())]
+    );
+    assert!(err.contains("--- worker stderr ---"));
+    assert!(err.contains("more bytes truncated"), "says it was cut");
+    assert!(err.len() < 256 << 10, "bounded: {} bytes", err.len());
+}
+
+// --- adversarial workers ------------------------------------------------------
+
+#[tokio::test]
+async fn oversized_frame_from_a_worker_kills_it() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let fake = FakeWorker::new(
+        "big-frame",
+        "ready()\nrecv()\nsend_raw(struct.pack('>I', 64 * 1024 * 1024 + 2))\ntime.sleep(1000)",
+    );
+    let ex = executor(fake.config());
+    ex.create("bf").await.unwrap();
+    let pid = ex.worker_pid("bf").await.unwrap();
+    let err = bounded(
+        "a run answered by a huge frame",
+        T,
+        ex.run("bf", RunRequest::new("x", T)),
+    )
+    .await
+    .unwrap_err();
+    let ExecError::WorkerFailed { message, .. } = &err else {
+        panic!("expected a worker failure, got {err:?}");
+    };
+    assert!(message.contains("invalid frame length"), "{message}");
+    assert!(!pid_exists(pid), "killed and reaped");
+}
+
+#[tokio::test]
+async fn eof_in_the_middle_of_a_result_kills_the_worker() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let fake = FakeWorker::new(
+        "half-frame",
+        "ready()\nrecv()\nsend_raw(struct.pack('>I', 100) + b'\\x00{\"ty')\ns.close()\ntime.sleep(1000)",
+    );
+    let ex = executor(fake.config());
+    ex.create("hf").await.unwrap();
+    let pid = ex.worker_pid("hf").await.unwrap();
+    let err = bounded(
+        "a run with a truncated result",
+        T,
+        ex.run("hf", RunRequest::new("x", T)),
+    )
+    .await
+    .unwrap_err();
+    let ExecError::WorkerFailed { message, .. } = &err else {
+        panic!("expected a worker failure, got {err:?}");
+    };
+    assert!(message.contains("middle of a frame"), "{message}");
+    assert!(!pid_exists(pid), "killed and reaped");
+}
+
+#[tokio::test]
+async fn done_for_the_wrong_cell_kills_the_worker_and_restart_is_reported() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let fake = FakeWorker::new(
+        "wrong-id",
+        "ready()\nm = recv()\n\
+         send({'type': 'done', 'id': m['id'] + 41, 'result': {'svg': None, 'error': None}})\n\
+         time.sleep(1000)",
+    );
+    let ex = executor(fake.config());
+    ex.create("wi").await.unwrap();
+    let pid = ex.worker_pid("wi").await.unwrap();
+    let err = bounded(
+        "a run answered for another cell",
+        T,
+        ex.run("wi", RunRequest::new("x", T)),
+    )
+    .await
+    .unwrap_err();
+    let ExecError::WorkerFailed { message, .. } = &err else {
+        panic!("expected a worker failure, got {err:?}");
+    };
+    assert!(
+        message.contains("unexpected message during cell 1"),
+        "{message}"
+    );
+    assert!(!pid_exists(pid), "killed and reaped");
 }
