@@ -119,7 +119,14 @@ async fn discover_raw_json_rpc_without_initialize() {
     };
 
     send(json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta": meta}})).await;
-    let discover: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    let discover: Value = serde_json::from_str(
+        &tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+            .await
+            .expect("server did not answer within 10s")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(discover["id"], 1, "{discover}");
     let result = &discover["result"];
     let versions: Vec<&str> = result["supportedVersions"]
@@ -137,7 +144,14 @@ async fn discover_raw_json_rpc_without_initialize() {
     assert!(result["capabilities"]["tools"].is_object(), "{discover}");
 
     send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta": meta}})).await;
-    let list: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    let list: Value = serde_json::from_str(
+        &tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+            .await
+            .expect("server did not answer within 10s")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(list["id"], 2, "{list}");
     assert!(list.get("error").is_none(), "tools/list failed: {list}");
     assert_eq!(

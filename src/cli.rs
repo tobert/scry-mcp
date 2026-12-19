@@ -147,6 +147,11 @@ mod tests {
     #[test]
     fn output_args_are_not_global() {
         // `--port` belongs to a verb; it must not be accepted before one.
-        assert!(Cli::try_parse_from(["scry-mcp", "--port", "3333"]).is_err());
+        // A verb is present here, so the only way this fails is that `--port`
+        // is unknown at the top level. (Without the verb, clap would error for
+        // the missing subcommand whether or not `--port` were global.)
+        let err = Cli::try_parse_from(["scry-mcp", "--port", "3333", "stdio"])
+            .expect_err("--port before the verb must not parse");
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 }

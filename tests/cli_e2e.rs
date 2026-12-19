@@ -73,17 +73,39 @@ async fn bare_invocation_prints_help_and_fails() {
     // stdin is left open (piped, never written) on purpose: if a bare
     // invocation ever starts an MCP server again, it blocks reading stdin and
     // the deadline fails the test instead of EOF quietly ending the session.
-    let child = Command::new(BIN)
+    // `wait_with_output` would close stdin first, so hold our end open
+    // explicitly until the child has exited.
+    let mut child = Command::new(BIN)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .expect("spawn bare scry-mcp");
-    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+    let stdin_held_open = child.stdin.take().expect("piped stdin");
+    let mut child_stdout = child.stdout.take().expect("piped stdout");
+    let mut child_stderr = child.stderr.take().expect("piped stderr");
+    let collect = async {
+        use tokio::io::AsyncReadExt;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (r1, r2, status) = tokio::join!(
+            child_stdout.read_to_end(&mut out),
+            child_stderr.read_to_end(&mut err),
+            child.wait(),
+        );
+        r1.expect("read stdout");
+        r2.expect("read stderr");
+        (status.expect("wait for bare scry-mcp"), out, err)
+    };
+    let (status, out, err) = tokio::time::timeout(Duration::from_secs(10), collect)
         .await
-        .expect("bare scry-mcp must exit promptly, not wait on stdin")
-        .expect("wait for bare scry-mcp");
+        .expect("bare scry-mcp must exit promptly, not wait on stdin");
+    drop(stdin_held_open);
+    let output = std::process::Output {
+        status,
+        stdout: out,
+        stderr: err,
+    };
 
     assert!(!output.status.success(), "bare scry-mcp must exit non-zero");
     let stderr = String::from_utf8_lossy(&output.stderr);
