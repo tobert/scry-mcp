@@ -18,6 +18,7 @@ const DEADLINE: Duration = Duration::from_secs(30);
 
 #[tokio::test]
 async fn stdio_verb_serves_mcp() {
+    let _wd = Watchdog::new(WATCHDOG);
     let mut cmd = Command::new(BIN);
     cmd.arg("stdio").env("RUST_LOG", "warn");
     let (transport, _stderr) = TokioChildProcess::builder(cmd)
@@ -67,6 +68,7 @@ async fn stdio_verb_serves_mcp() {
 
 #[tokio::test]
 async fn bare_invocation_prints_help_and_fails() {
+    let _wd = Watchdog::new(WATCHDOG);
     // stdin is left open (piped, never written) on purpose: if a bare
     // invocation ever starts an MCP server again, it blocks reading stdin and
     // the deadline fails the test instead of EOF quietly ending the session.
@@ -123,16 +125,33 @@ async fn bare_invocation_prints_help_and_fails() {
 }
 
 /// SIGKILLs leftover pids on drop, so a failing test doesn't leak a
-/// spinning worker.
-struct KillOnDrop(Vec<u32>);
+/// spinning worker. Armed before anything can panic, then extended as pids
+/// are discovered.
+#[derive(Default)]
+struct KillOnDrop(std::sync::Mutex<Vec<u32>>);
+
+impl KillOnDrop {
+    fn add(&self, pid: u32) {
+        self.0.lock().unwrap().push(pid);
+    }
+}
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
-        for &pid in &self.0 {
-            if !pid_gone(pid) {
+        for &pid in self.0.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if !pid_not_running(pid) {
                 unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
             }
         }
+    }
+}
+
+/// Aborts a task on drop (a failing test must not leave it running).
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -142,14 +161,20 @@ impl Drop for KillOnDrop {
 /// stop it.
 #[tokio::test]
 async fn workers_die_when_the_server_is_killed() {
+    let _wd = Watchdog::new(WATCHDOG);
     let mut cmd = Command::new(BIN);
-    cmd.args(["stdio", "--exec-timeout", "600"])
+    // Unsandboxed so the busy cell can say it is running by creating a file.
+    cmd.args(["stdio", "--exec-timeout", "600", "--no-sandbox"])
         .env("RUST_LOG", "warn");
     let (transport, _stderr) = TokioChildProcess::builder(cmd)
         .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn scry-mcp stdio");
     let server_pid = transport.id().expect("server pid");
+    // Armed before anything can panic; workers are added as they're found.
+    let cleanup = KillOnDrop::default();
+    cleanup.add(server_pid);
+    let running = Marker::new("busy");
 
     let run = async {
         let client = client_config(ProtocolVersion::V_2025_11_25)
@@ -165,10 +190,10 @@ async fn workers_die_when_the_server_is_killed() {
         assert!(!is_error(&result), "{result}");
         // Never answers: the worker spins until something kills it.
         let peer = client.peer().clone();
-        let busy_call = tokio::spawn(async move {
-            peer.call_tool(whiteboard_call("busy", "while True: pass"))
-                .await
-        });
+        let spin = format!("{}\nwhile True: pass", running.touch_py());
+        let busy_call =
+            tokio::spawn(async move { peer.call_tool(whiteboard_call("busy", &spin)).await });
+        let _abort_busy = AbortOnDrop(busy_call);
 
         let find_workers = || -> Vec<u32> {
             children_of(server_pid)
@@ -186,7 +211,9 @@ async fn workers_die_when_the_server_is_killed() {
             find_workers()
         );
         let workers = find_workers();
-        let _cleanup = KillOnDrop(workers.clone());
+        for &pid in &workers {
+            cleanup.add(pid);
+        }
         for &pid in &workers {
             assert_eq!(
                 stat_field(pid, 5),
@@ -194,17 +221,18 @@ async fn workers_die_when_the_server_is_killed() {
                 "worker leads its own process group"
             );
         }
-        // Let the busy worker get into its loop.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The busy worker is in its loop: it will never read its socket
+        // again, so only PR_SET_PDEATHSIG can stop it.
+        running.wait(Duration::from_secs(10)).await;
 
         unsafe { libc::kill(server_pid as libc::pid_t, libc::SIGKILL) };
         for pid in workers {
+            // Reparented, so not ours to reap: "not running" is the claim.
             assert!(
-                eventually(Duration::from_secs(10), || pid_gone(pid)).await,
+                eventually(Duration::from_secs(10), || pid_not_running(pid)).await,
                 "worker {pid} outlived its server"
             );
         }
-        busy_call.abort();
         drop(client);
     };
     tokio::time::timeout(DEADLINE, run)
@@ -215,11 +243,15 @@ async fn workers_die_when_the_server_is_killed() {
 /// `scry-mcp worker` is internal; run by hand it refuses clearly.
 #[tokio::test]
 async fn worker_verb_refuses_to_run_without_the_server() {
+    let _wd = Watchdog::new(WATCHDOG);
     let output = Command::new(BIN)
         .arg("worker")
         .stdin(Stdio::null())
-        .output()
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(DEADLINE, output)
         .await
+        .expect("scry-mcp worker must exit promptly")
         .expect("run scry-mcp worker");
     assert_eq!(output.status.code(), Some(70));
     let stderr = String::from_utf8_lossy(&output.stderr);

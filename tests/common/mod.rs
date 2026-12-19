@@ -121,12 +121,25 @@ pub fn is_error(result: &Value) -> bool {
     result["isError"].as_bool().unwrap_or(false)
 }
 
-/// Whether `pid` is gone: no /proc entry, or a zombie awaiting its reaper.
-pub fn pid_gone(pid: u32) -> bool {
+/// Whether `pid` is no longer *running*: it has no /proc entry, or it is a
+/// zombie awaiting its reaper. This says nothing about who reaps it; use
+/// [`pid_exists`] to assert that a process we own was reaped.
+pub fn pid_not_running(pid: u32) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Err(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        // ESRCH: the process vanished between open and read.
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => true,
+        Err(e) => panic!("reading /proc/{pid}/stat: {e}"),
         Ok(stat) => stat_state(&stat) == Some('Z'),
     }
+}
+
+/// Whether `pid` is a zombie (exited, not yet reaped).
+pub fn is_zombie(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| stat_state(&s))
+        == Some('Z')
 }
 
 /// Whether /proc has any entry (zombie included) for `pid`.
@@ -178,4 +191,153 @@ pub fn children_of(pid: u32) -> Vec<u32> {
     kids.sort();
     kids.dedup();
     kids
+}
+
+/// Aborts the whole test process if the test that created it is still running
+/// after `limit`. Independent of tokio: it fires even when a runtime thread is
+/// stuck in a synchronous loop, where `tokio::time::timeout` never would.
+/// Hold it for the test's lifetime: `let _wd = Watchdog::new(WATCHDOG);`.
+pub struct Watchdog {
+    _done: std::sync::mpsc::Sender<()>,
+}
+
+/// The default per-test watchdog limit.
+pub const WATCHDOG: Duration = Duration::from_secs(90);
+
+impl Watchdog {
+    pub fn new(limit: Duration) -> Self {
+        let name = std::thread::current()
+            .name()
+            .unwrap_or("<unnamed test>")
+            .to_string();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+                eprintln!("\nWATCHDOG: test `{name}` still running after {limit:?}; aborting");
+                std::process::abort();
+            }
+        });
+        Self { _done: tx }
+    }
+}
+
+/// A path in the temp dir unique to this test process and call.
+pub fn unique_temp_path(tag: &str) -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("scry-test-{}-{n}-{tag}", std::process::id()))
+}
+
+/// A file a cell creates to say "I got here", so tests wait on a state
+/// transition rather than sleeping and hoping. Removed on drop.
+pub struct Marker {
+    path: std::path::PathBuf,
+}
+
+impl Marker {
+    pub fn new(tag: &str) -> Self {
+        let path = unique_temp_path(tag);
+        let _ = std::fs::remove_file(&path);
+        Self { path }
+    }
+
+    /// The path as a Python string literal.
+    pub fn py(&self) -> String {
+        let s = self.path.to_str().expect("utf-8 temp path");
+        assert!(!s.contains(['\'', '\\']), "unexpected temp path {s}");
+        format!("'{s}'")
+    }
+
+    /// A Python statement that creates the marker (needs `open`, so an
+    /// unrestricted notebook).
+    pub fn touch_py(&self) -> String {
+        format!("open({}, 'w').close()", self.py())
+    }
+
+    pub fn exists(&self) -> bool {
+        self.path.exists()
+    }
+
+    pub fn touch(&self) {
+        std::fs::write(&self.path, b"").expect("create marker");
+    }
+
+    /// Wait until the marker exists; panics after `within`.
+    #[track_caller]
+    pub fn wait(&self, within: Duration) -> impl std::future::Future<Output = ()> + '_ {
+        let caller = std::panic::Location::caller();
+        async move {
+            assert!(
+                eventually(within, || self.exists()).await,
+                "marker {} not created within {within:?} (waited at {caller})",
+                self.path.display()
+            );
+        }
+    }
+}
+
+impl Drop for Marker {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A fake `scry-mcp worker`: a Python script that speaks the worker protocol
+/// on fd 0 and then misbehaves as `body` says. The prelude reads `Init` and
+/// defines `ready()`, `send(msg)`, `send_raw(bytes)`, `recv()` and
+/// `serve_runs()`. Point `WorkerConfig::worker_bin` at [`FakeWorker::path`].
+pub struct FakeWorker {
+    path: std::path::PathBuf,
+}
+
+const FAKE_PRELUDE: &str = r#"#!/usr/bin/env -S python3 -I
+import json, os, signal, socket, struct, sys, time
+s = socket.socket(fileno=0)
+def recvn(n):
+    b = b""
+    while len(b) < n:
+        c = s.recv(n - len(b))
+        if not c:
+            sys.exit(0)
+        b += c
+    return b
+def recv():
+    (n,) = struct.unpack(">I", recvn(4))
+    return json.loads(recvn(n)[1:])
+def send_raw(b):
+    s.sendall(b)
+def send(msg):
+    p = json.dumps(msg).encode()
+    s.sendall(struct.pack(">I", len(p) + 1) + b"\x00" + p)
+def ready():
+    send({"type": "ready", "pid": os.getpid(), "python": "fake"})
+def serve_runs():
+    while True:
+        m = recv()
+        send({"type": "done", "id": m["id"], "result": {"svg": None, "error": None}})
+assert recv()["type"] == "init"
+"#;
+
+impl FakeWorker {
+    pub fn new(tag: &str, body: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let path = unique_temp_path(&format!("fake-{tag}.py"));
+        std::fs::write(&path, format!("{FAKE_PRELUDE}{body}\n")).expect("write fake worker");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fake worker");
+        Self { path }
+    }
+
+    pub fn config(&self) -> WorkerConfig {
+        let mut config = WorkerConfig::new(&self.path);
+        config.interrupt_grace = Duration::from_secs(1);
+        config.startup_timeout = Duration::from_secs(10);
+        config
+    }
+}
+
+impl Drop for FakeWorker {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }

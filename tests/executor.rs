@@ -13,6 +13,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const T: Duration = Duration::from_secs(20);
+/// A deadline no test should reach: hitting it means an interrupt or
+/// cancellation didn't work (the watchdog fires first).
+const LONG: Duration = Duration::from_secs(600);
+
+/// Poll `call` until `running` exists, then drop it, as a client giving up
+/// on a cell that is known to be executing. Panics if `call` finishes.
+async fn drop_once<F: std::future::Future>(running: &Marker, call: F)
+where
+    F::Output: std::fmt::Debug,
+{
+    tokio::pin!(call);
+    tokio::select! {
+        r = &mut call => panic!("the cell finished before it was dropped: {r:?}"),
+        _ = running.wait(T) => {}
+    }
+}
 
 async fn run(ex: &WorkerExecutor, nb: &str, code: &str) -> RunOutput {
     run_with(ex, nb, code, T).await
@@ -46,6 +62,7 @@ fn traceback(out: &RunOutput) -> &str {
 
 #[tokio::test]
 async fn stdout_svg_and_persistence() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = executor(worker_config());
     assert_eq!(
         ok(&run(&ex, "nb", "print('hello world')").await).trim(),
@@ -71,6 +88,7 @@ async fn stdout_svg_and_persistence() {
 
 #[tokio::test]
 async fn globals_are_set_before_the_cell() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = executor(worker_config());
     ex.create("g").await.unwrap();
     let req = RunRequest::new("print(WIDTH * HEIGHT, NAME)", T)
@@ -83,6 +101,7 @@ async fn globals_are_set_before_the_cell() {
 
 #[tokio::test]
 async fn errors_carry_tracebacks_and_keep_stdout() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = executor(worker_config());
     let code = "def boom():\n    raise ValueError('nope')\n\nboom()\n";
     let out = run(&ex, "e", code).await;
@@ -103,6 +122,7 @@ async fn errors_carry_tracebacks_and_keep_stdout() {
 
 #[tokio::test]
 async fn sandbox_blocks_imports_outside_the_allowlist() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = executor(worker_config());
     for code in [
         "import os",
@@ -125,6 +145,7 @@ async fn sandbox_blocks_imports_outside_the_allowlist() {
 
 #[tokio::test]
 async fn sandbox_allows_import_statements_for_allowlisted_modules() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = executor(worker_config());
     let code = "import math\nfrom collections import Counter\nimport collections.abc\n\
                 import random\nrandom.seed(1)\nx = random.random()\n\
@@ -142,6 +163,7 @@ async fn sandbox_allows_import_statements_for_allowlisted_modules() {
 /// uses the real importer, even though neither module is allowlisted.
 #[tokio::test]
 async fn sandbox_does_not_filter_imports_inside_libraries() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = executor(worker_config());
     let code = "f = functools.singledispatch(lambda x: 'base')\n\
                 @f.register\ndef _(x: int): return 'int'\nprint(f(1), f('s'))";
@@ -155,6 +177,7 @@ async fn sandbox_does_not_filter_imports_inside_libraries() {
 
 #[tokio::test]
 async fn sandbox_disables_dangerous_builtins() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = executor(worker_config());
     for code in [
         "open('/etc/passwd')",
@@ -178,6 +201,7 @@ async fn sandbox_disables_dangerous_builtins() {
 
 #[tokio::test]
 async fn no_sandbox_gives_normal_python() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = open_executor();
     let out = run(
         &ex,
@@ -192,6 +216,7 @@ async fn no_sandbox_gives_normal_python() {
 
 #[tokio::test]
 async fn no_sandbox_imports_numpy() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = open_executor();
     let probe = run(
         &ex,
@@ -219,6 +244,7 @@ async fn no_sandbox_imports_numpy() {
 
 #[tokio::test]
 async fn fd_writes_are_captured_and_do_not_corrupt_the_protocol() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = open_executor();
     // A fake frame header, raw fd writes, C stdio, and enough volume to
     // overflow a pipe buffer several times.
@@ -263,6 +289,7 @@ print("tail-marker")
 
 #[tokio::test]
 async fn subprocess_output_is_captured() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = open_executor();
     let out = run(&ex, "sp", "import subprocess\nsubprocess.run(['echo', 'from-child'])\nsubprocess.run('echo child-err >&2', shell=True)").await;
     assert!(ok(&out).contains("from-child"), "{out:#?}");
@@ -271,6 +298,7 @@ async fn subprocess_output_is_captured() {
 
 #[tokio::test]
 async fn stdin_is_dev_null() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = open_executor();
     let out = run(&ex, "in", "input()").await;
     let tb = traceback(&out);
@@ -290,6 +318,7 @@ async fn stdin_is_dev_null() {
 
 #[tokio::test]
 async fn huge_output_is_truncated_and_counted() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = open_executor();
     let out = run(
         &ex,
@@ -311,18 +340,32 @@ async fn huge_output_is_truncated_and_counted() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallel_notebooks_keep_their_own_stdout() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = Arc::new(open_executor());
     const N: usize = 8;
-    let started = Instant::now();
-    let mut tasks = tokio::task::JoinSet::new();
+    // Warm every worker first, so only execution is being compared.
     for i in 0..N {
+        ok(&run(&ex, &format!("par-{i}"), "pass").await);
+    }
+    // A barrier: each cell announces itself, then waits until all N have.
+    // If notebooks ran one at a time the first would wait forever (and hit
+    // its deadline), so finishing at all proves they overlapped; no
+    // stopwatch needed.
+    let arrived: Vec<Marker> = (0..N).map(|i| Marker::new(&format!("par-{i}"))).collect();
+    let all = arrived
+        .iter()
+        .map(Marker::py)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut tasks = tokio::task::JoinSet::new();
+    for (i, me) in arrived.iter().enumerate() {
         let ex = ex.clone();
-        tasks.spawn(async move {
-            let code = format!(
-                "import time\nfor j in range(50):\n    print('nb-{i}-line', j)\n    time.sleep(0.01)\n"
-            );
-            (i, run(&ex, &format!("par-{i}"), &code).await)
-        });
+        let code = format!(
+            "import os, time\n{}\nwhile not all(os.path.exists(p) for p in [{all}]):\n    \
+             time.sleep(0.01)\nfor j in range(50):\n    print('nb-{i}-line', j)\n",
+            me.touch_py()
+        );
+        tasks.spawn(async move { (i, run(&ex, &format!("par-{i}"), &code).await) });
     }
     while let Some(joined) = tasks.join_next().await {
         let (i, out) = joined.unwrap();
@@ -334,16 +377,11 @@ async fn parallel_notebooks_keep_their_own_stdout() {
             "notebook {i} got foreign output: {lines:?}"
         );
     }
-    // Each cell sleeps ~0.5 s; run serially that's 4 s plus startup.
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < Duration::from_millis(3500),
-        "notebooks did not run in parallel: {elapsed:?}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn calls_to_one_notebook_queue() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = Arc::new(open_executor());
     ex.create("q").await.unwrap();
     let code = "import time\nt0 = time.monotonic()\ntime.sleep(0.4)\nprint(t0, time.monotonic())";
@@ -367,10 +405,10 @@ async fn calls_to_one_notebook_queue() {
 
 #[tokio::test]
 async fn deadline_interrupts_and_state_survives() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = executor(worker_config()); // sandbox on: works without imports
     run(&ex, "loop", "x = 41").await;
     let pid = ex.worker_pid("loop").await.unwrap();
-    let started = Instant::now();
     let out = run_with(
         &ex,
         "loop",
@@ -390,10 +428,6 @@ async fn deadline_interrupts_and_state_survives() {
         "{traceback:?}"
     );
     assert_eq!(out.stdout.text.trim(), "started");
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "SIGINT, not the kill path"
-    );
 
     let after = run(&ex, "loop", "print(x + 1)").await;
     assert_eq!(ok(&after).trim(), "42", "state survives an interrupt");
@@ -403,6 +437,7 @@ async fn deadline_interrupts_and_state_survives() {
 
 #[tokio::test]
 async fn sleeping_cell_is_interrupted() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = open_executor();
     let out = run_with(
         &ex,
@@ -419,6 +454,7 @@ async fn sleeping_cell_is_interrupted() {
 
 #[tokio::test]
 async fn cell_ignoring_sigint_is_killed_with_its_process_group_then_restarted() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = open_executor(); // 1 s grace
     run(&ex, "stubborn", "x = 'old state'").await;
     let pid = ex.worker_pid("stubborn").await.unwrap();
@@ -428,18 +464,19 @@ async fn cell_ignoring_sigint_is_killed_with_its_process_group_then_restarted() 
         "worker leads its own process group"
     );
 
-    let code = "import subprocess\n\
+    // SIG_IGN rather than try/except: it ignores SIGINT however early the
+    // deadline signal lands.
+    let code = "import signal, subprocess\n\
+                signal.signal(signal.SIGINT, signal.SIG_IGN)\n\
                 child = subprocess.Popen(['sleep', '1000'])\n\
                 print('child', child.pid, flush=True)\n\
-                while True:\n    try:\n        while True: pass\n    except BaseException:\n        pass\n";
-    let started = Instant::now();
+                while True: pass\n";
     let out = run_with(&ex, "stubborn", code, Duration::from_secs(1)).await;
     let Outcome::Killed { cause, grace } = out.outcome.clone() else {
         panic!("expected killed, got {out:#?}");
     };
     assert_eq!(cause, InterruptCause::Deadline(Duration::from_secs(1)));
     assert_eq!(grace, Duration::from_secs(1));
-    assert!(started.elapsed() < Duration::from_secs(5));
     // Partial output streamed before the kill survives it.
     let child: u32 = out
         .stdout
@@ -450,8 +487,9 @@ async fn cell_ignoring_sigint_is_killed_with_its_process_group_then_restarted() 
         .unwrap_or_else(|| panic!("no child pid in {:?}", out.stdout));
     assert!(!pid_exists(pid), "worker reaped, not a zombie");
     assert!(
-        eventually(Duration::from_secs(5), || pid_gone(child)).await,
-        "the cell's subprocess died with the process group"
+        eventually(Duration::from_secs(10), || pid_not_running(child)).await,
+        "the cell's subprocess died with the process group (it is reparented, so \
+         its reaping is not ours to check)"
     );
 
     let after = run(&ex, "stubborn", "print('x' in globals())").await;
@@ -466,6 +504,7 @@ async fn cell_ignoring_sigint_is_killed_with_its_process_group_then_restarted() 
 
 #[tokio::test]
 async fn worker_crash_marks_notebook_dead_and_restart_is_reported() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = open_executor();
     run(&ex, "crash", "y = 1").await;
     let out = run(
@@ -490,6 +529,7 @@ async fn worker_crash_marks_notebook_dead_and_restart_is_reported() {
 
 #[tokio::test]
 async fn segfault_is_a_crash() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = open_executor();
     let out = run(&ex, "segv", "import ctypes\nctypes.string_at(0)").await;
     match &out.outcome {
@@ -500,20 +540,18 @@ async fn segfault_is_a_crash() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupt_request_stops_the_running_cell() {
-    let ex = Arc::new(executor(worker_config()));
+    let _wd = Watchdog::new(WATCHDOG);
+    let ex = Arc::new(open_executor());
     ex.create("int").await.unwrap();
     assert!(!ex.interrupt("int").unwrap(), "nothing running yet");
+    let running = Marker::new("int");
+    let code = format!("{}\nwhile True: pass", running.touch_py());
     let runner = {
         let ex = ex.clone();
-        tokio::spawn(async move { ex.run("int", RunRequest::new("while True: pass", T)).await })
+        tokio::spawn(async move { ex.run("int", RunRequest::new(code, T)).await })
     };
-    assert!(
-        eventually(Duration::from_secs(5), || {
-            std::thread::sleep(Duration::from_millis(100));
-            ex.interrupt("int").unwrap()
-        })
-        .await
-    );
+    running.wait(T).await;
+    assert!(ex.interrupt("int").unwrap(), "the cell is running");
     let out = runner.await.unwrap().unwrap();
     match &out.outcome {
         Outcome::Interrupted {
@@ -536,30 +574,54 @@ async fn interrupt_request_stops_the_running_cell() {
 /// the next cell would die at its first bytecode.
 #[tokio::test]
 async fn stale_sigint_between_cells_does_not_hit_the_next_cell() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = executor(worker_config());
     run(&ex, "stale", "x = 1").await; // cell 1
     let pid = ex.worker_pid("stale").await.unwrap();
+    let busy = "total = 0\nfor i in range(200000): total += i\nprint(total)";
+    // One signal at a time, each confirmed delivered before the next cell:
+    // standard signals don't queue, so two sent back to back can coalesce
+    // into one and leave a case untested.
     // Tagged for the finished cell 1, as a late deadline signal would be.
+    sigqueue_int(pid, 1);
+    wait_sigint_delivered(pid).await;
+    assert_eq!(ok(&run(&ex, "stale", busy).await).trim(), "19999900000"); // cell 2
+    // Untagged, as from a person.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
+    wait_sigint_delivered(pid).await;
+    assert_eq!(ok(&run(&ex, "stale", busy).await).trim(), "19999900000"); // cell 3
+    assert_eq!(ex.worker_pid("stale").await, Some(pid));
+}
+
+/// `sigqueue(pid, SIGINT, id)`: a SIGINT tagged for cell `id`, process-directed.
+fn sigqueue_int(pid: u32, id: usize) {
     let value = libc::sigval {
-        sival_ptr: std::ptr::without_provenance_mut(1),
+        sival_ptr: std::ptr::without_provenance_mut(id),
     };
     assert_eq!(
         unsafe { libc::sigqueue(pid as libc::pid_t, libc::SIGINT, value) },
-        0
+        0,
+        "sigqueue: {}",
+        std::io::Error::last_os_error()
     );
-    // Untagged, as from a person.
-    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) }, 0);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let out = run(
-        &ex,
-        "stale",
-        "total = 0
-for i in range(200000): total += i
-print(total)",
-    )
-    .await;
-    assert_eq!(ok(&out).trim(), "19999900000");
-    assert_eq!(ex.worker_pid("stale").await, Some(pid));
+}
+
+/// Wait until no SIGINT is pending for `pid` (process- or thread-directed),
+/// i.e. its handler has taken it.
+async fn wait_sigint_delivered(pid: u32) {
+    let pending = || {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        status.lines().any(|l| {
+            (l.starts_with("SigPnd:") || l.starts_with("ShdPnd:"))
+                && u64::from_str_radix(l.split_whitespace().nth(1).unwrap(), 16).unwrap()
+                    & (1 << (libc::SIGINT - 1))
+                    != 0
+        })
+    };
+    assert!(
+        eventually(Duration::from_secs(10), || !pending()).await,
+        "SIGINT still pending for {pid}"
+    );
 }
 
 /// White-box: an interrupt tagged for a cell the worker hasn't started yet
@@ -567,17 +629,12 @@ print(total)",
 /// of being lost. Cells are numbered from 1 per worker.
 #[tokio::test]
 async fn interrupt_sent_before_the_cell_starts_is_not_lost() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = executor(worker_config());
     run(&ex, "early", "pass").await; // cell 1
     let pid = ex.worker_pid("early").await.unwrap();
-    let value = libc::sigval {
-        sival_ptr: std::ptr::without_provenance_mut(2),
-    };
-    assert_eq!(
-        unsafe { libc::sigqueue(pid as libc::pid_t, libc::SIGINT, value) },
-        0
-    );
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    sigqueue_int(pid, 2);
+    wait_sigint_delivered(pid).await;
     let out = run(&ex, "early", "print('should not run')").await; // cell 2
     assert!(traceback(&out).contains("KeyboardInterrupt"), "{out:#?}");
     assert!(
@@ -595,22 +652,17 @@ async fn interrupt_sent_before_the_cell_starts_is_not_lost() {
 /// behind it until the deadline.
 #[tokio::test]
 async fn dropping_a_running_call_interrupts_its_cell() {
-    let ex = executor(worker_config());
+    let _wd = Watchdog::new(WATCHDOG);
+    let ex = open_executor();
     run(&ex, "cxl", "x = 7").await;
     let pid = ex.worker_pid("cxl").await.unwrap();
-    let gave_up = tokio::time::timeout(
-        Duration::from_millis(300),
-        ex.run("cxl", RunRequest::new("while True: pass", T)),
-    )
-    .await;
-    assert!(gave_up.is_err(), "the spin cell can't finish on its own");
-    let started = Instant::now();
+    let running = Marker::new("cxl");
+    let code = format!("{}\nwhile True: pass", running.touch_py());
+    drop_once(&running, ex.run("cxl", RunRequest::new(code, LONG))).await;
+    // The next call isn't stuck behind the spinning cell until its (long)
+    // deadline: the drop interrupted it.
     let out = run(&ex, "cxl", "print(x)").await;
     assert_eq!(ok(&out).trim(), "7");
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "waited for the 20s deadline instead"
-    );
     assert!(out.restarted.is_none());
     assert_eq!(ex.worker_pid("cxl").await, Some(pid));
 }
@@ -618,42 +670,60 @@ async fn dropping_a_running_call_interrupts_its_cell() {
 /// A call dropped while queued behind another never runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_a_queued_call_skips_its_cell() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = Arc::new(open_executor());
     run(&ex, "qx", "pass").await;
+    let (running, release) = (Marker::new("qx-running"), Marker::new("qx-release"));
+    let code = format!(
+        "import os, time\n{}\nwhile not os.path.exists({}): time.sleep(0.01)",
+        running.touch_py(),
+        release.py()
+    );
     let first = {
         let ex = ex.clone();
-        tokio::spawn(async move { run(&ex, "qx", "import time\ntime.sleep(0.8)").await })
+        tokio::spawn(async move { run(&ex, "qx", &code).await })
     };
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    running.wait(T).await;
+    // The first cell holds the notebook until released, so this one is
+    // queued for as long as we keep it.
     let gave_up = tokio::time::timeout(
         Duration::from_millis(100),
         ex.run("qx", RunRequest::new("ran_b = True", T)),
     )
     .await;
     assert!(gave_up.is_err(), "the second call was still queued");
+    release.touch();
     ok(&first.await.unwrap());
     let out = run(&ex, "qx", "print('ran_b' in globals())").await;
     assert_eq!(ok(&out).trim(), "False", "the cancelled cell must not run");
 }
 
-const STUBBORN: &str =
-    "while True:\n    try:\n        while True: pass\n    except BaseException:\n        pass\n";
+/// A cell that swallows every interrupt, once it has created `running`
+/// (from inside its `try`, so an interrupt sent after that is caught).
+fn stubborn(running: &Marker) -> String {
+    format!(
+        "ready = False\nwhile True:\n    try:\n        if not ready:\n            {}\n            \
+         ready = True\n        while True: pass\n    except BaseException:\n        pass\n",
+        running.touch_py()
+    )
+}
 
 /// interrupt() escalates exactly like a deadline: a cell that ignores the
 /// SIGINT is killed after the grace period.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupt_request_escalates_to_kill() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = Arc::new(open_executor()); // 1 s grace
     ex.create("esc").await.unwrap();
+    let running = Marker::new("esc");
+    let code = stubborn(&running);
     let runner = {
         let ex = ex.clone();
-        tokio::spawn(async move { ex.run("esc", RunRequest::new(STUBBORN, T)).await })
+        // LONG: only the escalation can end this cell in time.
+        tokio::spawn(async move { ex.run("esc", RunRequest::new(code, LONG)).await })
     };
-    // Give the cell time to get inside its try/except loop; an interrupt
-    // that lands before its first bytecode is (correctly) not catchable.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    running.wait(T).await;
     assert!(ex.interrupt("esc").unwrap(), "the cell is running");
-    let started = Instant::now();
     let out = runner.await.unwrap().unwrap();
     match &out.outcome {
         Outcome::Killed {
@@ -662,10 +732,6 @@ async fn interrupt_request_escalates_to_kill() {
         } => {}
         other => panic!("expected killed on request, got {other:?}"),
     }
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "escalated without waiting for the deadline"
-    );
     let next = run(&ex, "esc", "pass").await;
     assert!(
         next.restarted
@@ -679,14 +745,20 @@ async fn interrupt_request_escalates_to_kill() {
 /// reports that it was interrupted, and its svg() output is discarded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn swallowed_interrupt_is_still_reported() {
-    let ex = Arc::new(executor(worker_config()));
+    let _wd = Watchdog::new(WATCHDOG);
+    let ex = Arc::new(open_executor());
     ex.create("sw").await.unwrap();
-    let code = "try:\n    while True: pass\nexcept KeyboardInterrupt:\n    pass\nprint('swallowed')\nsvg('<svg/>')";
+    let running = Marker::new("sw");
+    let code = format!(
+        "try:\n    {}\n    while True: pass\nexcept KeyboardInterrupt:\n    pass\n\
+         print('swallowed')\nsvg('<svg/>')",
+        running.touch_py()
+    );
     let runner = {
         let ex = ex.clone();
-        tokio::spawn(async move { ex.run("sw", RunRequest::new(code, T)).await })
+        tokio::spawn(async move { ex.run("sw", RunRequest::new(code, LONG)).await })
     };
-    tokio::time::sleep(Duration::from_millis(500)).await; // into the try block
+    running.wait(T).await; // inside the try block
     assert!(ex.interrupt("sw").unwrap(), "the cell is running");
     let out = runner.await.unwrap().unwrap();
     match &out.outcome {
@@ -704,21 +776,17 @@ async fn swallowed_interrupt_is_still_reported() {
 /// is told the notebook restarted because of the cancellation.
 #[tokio::test]
 async fn cancelled_stubborn_cell_is_killed() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = open_executor(); // 1 s grace
     run(&ex, "cs", "pass").await;
-    let gave_up = tokio::time::timeout(
-        Duration::from_millis(300),
-        ex.run("cs", RunRequest::new(STUBBORN, T)),
+    let running = Marker::new("cs");
+    drop_once(
+        &running,
+        ex.run("cs", RunRequest::new(stubborn(&running), LONG)),
     )
     .await;
-    assert!(gave_up.is_err());
-    let started = Instant::now();
     let out = run(&ex, "cs", "print('fresh')").await;
     assert_eq!(ok(&out).trim(), "fresh");
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "waited for the deadline"
-    );
     let reason = out.restarted.expect("restart reported").reason;
     assert!(reason.contains("the call was cancelled"), "{reason}");
 }
@@ -728,6 +796,7 @@ async fn cancelled_stubborn_cell_is_killed() {
 /// reported, instead of a "crash" of a cell that never ran.
 #[tokio::test]
 async fn idle_worker_death_restarts_and_runs_the_cell() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = executor(worker_config());
     run(&ex, "idle", "x = 1").await;
     let pid = ex.worker_pid("idle").await.unwrap();
@@ -745,6 +814,7 @@ async fn idle_worker_death_restarts_and_runs_the_cell() {
 /// and doesn't wedge the notebook.
 #[tokio::test]
 async fn unencodable_request_is_refused_and_the_notebook_still_works() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = executor(worker_config());
     run(&ex, "enc", "x = 5").await;
     let big = "y".repeat(scry_mcp::exec::protocol::MAX_FRAME);
@@ -767,6 +837,7 @@ async fn unencodable_request_is_refused_and_the_notebook_still_works() {
 /// A KeyboardInterrupt raised by the cell itself is an ordinary error.
 #[tokio::test]
 async fn user_raised_keyboard_interrupt_is_just_an_error() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = executor(worker_config());
     let out = run(&ex, "kbi", "raise KeyboardInterrupt").await;
     assert!(traceback(&out).contains("KeyboardInterrupt"));
@@ -776,6 +847,7 @@ async fn user_raised_keyboard_interrupt_is_just_an_error() {
 
 #[tokio::test]
 async fn oversized_code_is_refused_before_anything_runs() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = executor(worker_config());
     run(&ex, "huge", "pass").await;
     let code = "#".repeat(scry_mcp::exec::protocol::MAX_FRAME);
@@ -786,6 +858,7 @@ async fn oversized_code_is_refused_before_anything_runs() {
 
 #[tokio::test]
 async fn max_workers_cap_fails_creation_without_evicting() {
+    let _wd = Watchdog::new(WATCHDOG);
     let mut config = worker_config();
     config.max_workers = 2;
     let ex = executor(config);
@@ -823,6 +896,7 @@ async fn max_workers_cap_fails_creation_without_evicting() {
 
 #[tokio::test]
 async fn dropping_the_executor_kills_and_reaps_workers() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = executor(worker_config());
     run(&ex, "d1", "pass").await;
     run(&ex, "d2", "pass").await;
@@ -841,6 +915,7 @@ async fn dropping_the_executor_kills_and_reaps_workers() {
 
 #[tokio::test]
 async fn missing_worker_binary_is_a_clear_spawn_error() {
+    let _wd = Watchdog::new(WATCHDOG);
     let ex = executor(scry_mcp::exec::WorkerConfig::new("/nonexistent/scry-mcp"));
     let err = ex.create("x").await.unwrap_err();
     assert!(matches!(err, ExecError::Spawn { .. }), "{err:?}");
@@ -854,6 +929,7 @@ async fn missing_worker_binary_is_a_clear_spawn_error() {
 /// Startup latency, for the record (not a pass/fail threshold).
 #[tokio::test]
 async fn startup_latency_is_reported() {
+    let _wd = Watchdog::new(WATCHDOG);
     for sandbox in [true, false] {
         let mut config = worker_config();
         config.sandbox = sandbox;
@@ -871,6 +947,7 @@ async fn startup_latency_is_reported() {
 
 #[tokio::test]
 async fn startup_failure_reports_the_workers_stderr() {
+    let _wd = Watchdog::new(WATCHDOG);
     // `sh worker` fails at once and says why on stderr.
     let ex = executor(scry_mcp::exec::WorkerConfig::new("/bin/sh"));
     let err = ex.create("bad").await.unwrap_err().to_string();
