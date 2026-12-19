@@ -390,3 +390,88 @@ async fn a_failed_spawn_releases_the_name_before_create_returns() {
         ex.notebooks()
     );
 }
+
+/// A worker whose setup fails after it was forked (here its pidfd, failed by
+/// a test hook) is killed with its process group, and its notebook's name
+/// stays reserved until the worker is confirmed reaped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_failing_setup_after_the_fork_keeps_its_name_until_reaped() {
+    let _serial = SPAWNER.lock().await;
+    let files = PidFiles(vec![temp_path("leader"), temp_path("child")]);
+    let (leader_file, child_file) = (&files.0[0], &files.0[1]);
+    let script = Script::new(
+        "setup-fails.sh",
+        &format!(
+            "#!/bin/sh\n\
+             echo $$ > {l}.tmp && mv {l}.tmp {l}\n\
+             sleep 1000 &\n\
+             echo $! > {c}.tmp && mv {c}.tmp {c}\n\
+             exec sleep 1000\n",
+            l = leader_file.display(),
+            c = child_file.display()
+        ),
+    );
+    // Held after the fork until the worker has started a group member.
+    let (mut config, gate, _release) = gated(&script, SpawnHold::AfterSpawn);
+    let (stall, stalled) = watch::channel(true);
+    config.hooks.stall_reap = Some(stalled);
+    // Long enough to look at the teardown while it waits.
+    config.hooks.reap_timeout = Some(Duration::from_secs(3));
+    config.hooks.fail_setup_after_spawn = true;
+    let ex = Arc::new(WorkerExecutor::new(config));
+    let create = {
+        let ex = ex.clone();
+        tokio::spawn(async move { ex.create("a").await })
+    };
+    assert!(eventually(T, || gate.reached()).await, "the spawn is held");
+    assert!(
+        eventually(T, || child_file.exists()).await,
+        "the forked worker started a process in its group"
+    );
+    let leader = read_pid(leader_file);
+    let grandchild = read_pid(child_file);
+    gate.release();
+
+    assert!(
+        eventually(T, || is_zombie(leader)).await,
+        "the worker was SIGKILLed and is not reaped"
+    );
+    // While its teardown waits to reap it, the spawn claim is still held.
+    let spawning = ex.tasks.is_spawning("a");
+    assert!(
+        !create.is_finished(),
+        "the create finished before the check; the reap timeout is too short"
+    );
+    assert!(
+        spawning,
+        "the spawn claim ended before the worker was settled"
+    );
+    let err = bounded("the create", T, create).await.unwrap().unwrap_err();
+    assert!(
+        matches!(&err, ExecError::Spawn { message, .. } if message.contains("injected")),
+        "{err:?}"
+    );
+    assert_eq!(
+        ex.notebooks(),
+        ["a"],
+        "the name stays reserved while the worker isn't confirmed reaped"
+    );
+    assert!(
+        eventually(T, || pid_not_running(grandchild)).await,
+        "the worker's process group was killed"
+    );
+    assert!(is_zombie(leader), "still SIGKILLed and not reaped");
+    assert!(!ex.tasks.is_spawning("a"), "settled as lingering: {err:?}");
+
+    stall.send_replace(false);
+    assert!(
+        eventually(T, || ex.notebooks().is_empty()).await,
+        "the name is released once the worker is reaped"
+    );
+    assert!(!pid_exists(leader), "the worker was reaped");
+    let report = bounded("shutdown", T, ex.shutdown(Duration::from_secs(5))).await;
+    assert!(
+        report.closed.is_empty() && report.abandoned.is_empty() && report.unfinished.is_empty(),
+        "{report:?}"
+    );
+}
