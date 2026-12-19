@@ -16,6 +16,8 @@ const T: Duration = Duration::from_secs(20);
 /// A deadline no test should reach: hitting it means an interrupt or
 /// cancellation didn't work (the watchdog fires first).
 const LONG: Duration = Duration::from_secs(600);
+/// Scheduling allowance on top of a bound the executor promises.
+const SLACK: Duration = Duration::from_secs(2);
 
 /// Poll `call` until `running` exists, then drop it, as a client giving up
 /// on a cell that is known to be executing. Panics if `call` finishes.
@@ -1575,11 +1577,15 @@ async fn dropping_a_busy_notebook_is_orderly_even_if_the_caller_gives_up() {
 /// shutdown() stops everything within its bound: running cells are
 /// interrupted (and killed if they ignore it), queued and new work is
 /// refused, a worker still starting is abandoned, and every worker is
-/// reaped.
+/// reaped. The grace period (10 s) is longer than the shutdown's budget
+/// (4 s), so only shutdown cutting it short keeps the bound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_stops_everything_within_its_bound() {
     let _wd = Watchdog::new(WATCHDOG);
-    let ex = Arc::new(open_executor()); // 1 s grace
+    let mut config = worker_config();
+    config.sandbox = false;
+    config.interrupt_grace = Duration::from_secs(10);
+    let ex = Arc::new(executor(config));
     run(&ex, "idle", "pass").await;
     run(&ex, "busy", "pass").await;
     let pids = [
@@ -1601,8 +1607,16 @@ async fn shutdown_stops_everything_within_its_bound() {
         tokio::spawn(async move { ex.run("busy", RunRequest::new("pass", LONG)).await })
     };
 
-    let report = bounded("shutdown", T, ex.shutdown(Duration::from_secs(10))).await;
+    let within = Duration::from_secs(4);
+    let started = Instant::now();
+    let report = bounded("shutdown", T, ex.shutdown(within)).await;
+    let took = started.elapsed();
+    assert!(
+        took < within + SLACK,
+        "shutdown took {took:?} of {within:?}"
+    );
     assert!(report.unfinished.is_empty(), "{report:?}");
+    assert!(report.abandoned.is_empty(), "{report:?}");
     assert_eq!(report.closed, ["busy", "idle"], "{report:?}");
 
     let busy = busy.await.unwrap().unwrap();
@@ -1646,8 +1660,17 @@ async fn shutdown_abandons_a_worker_that_is_still_starting() {
         tokio::spawn(async move { ex.create("slow").await })
     };
     starting.wait(T).await;
-    let report = bounded("shutdown", T, ex.shutdown(Duration::from_secs(5))).await;
+    let within = Duration::from_secs(5);
+    let started = Instant::now();
+    let report = bounded("shutdown", T, ex.shutdown(within)).await;
+    let took = started.elapsed();
+    assert!(
+        took < within + SLACK,
+        "shutdown took {took:?} of {within:?}"
+    );
     assert!(report.unfinished.is_empty(), "{report:?}");
+    assert!(report.abandoned.is_empty(), "{report:?}");
+    assert_eq!(report.closed, ["slow"], "{report:?}");
     let err = create.await.unwrap().unwrap_err();
     assert!(matches!(err, ExecError::ShuttingDown), "{err:?}");
     assert!(ex.notebooks().is_empty());
