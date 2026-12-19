@@ -194,6 +194,25 @@ fn read_pid(path: &Path) -> u32 {
         .unwrap_or_else(|_| panic!("a pid in {text:?}"))
 }
 
+/// Pid files a test's script writes; on drop (also when the test fails)
+/// kills any `sleep 1000` they name that is still running, and removes them.
+struct PidFiles(Vec<PathBuf>);
+
+impl Drop for PidFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+                && std::fs::read(format!("/proc/{pid}/cmdline"))
+                    .is_ok_and(|c| c == b"sleep\x001000\x00")
+            {
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            }
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Not running: gone, or a zombie (e.g. reparented, awaiting its reaper).
 fn pid_not_running(pid: u32) -> bool {
     !pid_exists(pid) || is_zombie(pid)
@@ -210,8 +229,8 @@ fn count(n: &AtomicUsize) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_gives_up_on_a_spawn_in_progress_and_kills_the_late_child() {
     let _serial = SPAWNER.lock().await;
-    let leader_file = temp_path("leader");
-    let child_file = temp_path("child");
+    let files = PidFiles(vec![temp_path("leader"), temp_path("child")]);
+    let (leader_file, child_file) = (&files.0[0], &files.0[1]);
     let script = Script::new(
         "late.sh",
         &format!(
@@ -235,8 +254,8 @@ async fn shutdown_gives_up_on_a_spawn_in_progress_and_kills_the_late_child() {
         eventually(T, || child_file.exists()).await,
         "the forked worker started a process in its group"
     );
-    let leader = read_pid(&leader_file);
-    let grandchild = read_pid(&child_file);
+    let leader = read_pid(leader_file);
+    let grandchild = read_pid(child_file);
 
     let within = Duration::from_secs(1);
     let started = Instant::now();
@@ -277,8 +296,6 @@ async fn shutdown_gives_up_on_a_spawn_in_progress_and_kills_the_late_child() {
         again.closed.is_empty() && again.abandoned.is_empty() && again.unfinished.is_empty(),
         "{again:?}"
     );
-    let _ = std::fs::remove_file(&leader_file);
-    let _ = std::fs::remove_file(&child_file);
 }
 
 /// Spawn jobs whose requester gave up (shutdown, or the spawn timeout)
