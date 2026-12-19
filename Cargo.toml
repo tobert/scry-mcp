@@ -45,6 +45,11 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower = "0.5"
 clap = { version = "4", features = ["derive"] }
+# Loadouts: loadout.toml, and the YAML frontmatter of SKILL.md (Agent Skills).
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+serde_yaml_ng = "0.10"
+# Inline image budget: measure PNG/JPEG outputs and downscale oversized ones.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [dev-dependencies]
 rmcp = { version = "3.16", features = ["client", "transport-child-process", "transport-streamable-http-client-unix-socket"] }
@@ -54,4 +59,6 @@ rmcp = { version = "3.16", features = ["client", "transport-child-process", "tra
 # rmcp-v3.11.0 release tag from git is a separate source and can.
 rmcp_311 = { package = "rmcp", git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "165f8fd514afb8f6d1be3e86260ee9abfce58541", default-features = false, features = ["client", "transport-streamable-http-client-unix-socket"] }
 tempfile = "3"
+# Checks that python results match the outputSchema the tool declares.
+jsonschema = { version = "0.66", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "process", "time"] }

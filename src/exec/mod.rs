@@ -12,6 +12,7 @@ pub mod protocol;
 mod spawner;
 mod worker_executor;
 
+pub use protocol::{DisplayItem, DisplayKind, MimeData};
 pub use worker_executor::{REAP_TIMEOUT, WorkerConfig, WorkerExecutor};
 
 use futures_core::future::BoxFuture;
@@ -39,6 +40,56 @@ pub const SAFE_MODULES: &[&str] = &[
 pub const SANDBOX_BLOCKED_BUILTINS: &[&str] =
     &["open", "exec", "eval", "compile", "input", "breakpoint"];
 
+/// Resource limits a worker sets on itself before it starts Python.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Rlimits {
+    /// `RLIMIT_AS`, in bytes.
+    pub address_space_bytes: Option<u64>,
+    /// `RLIMIT_CPU`, in seconds (the kernel then sends SIGXCPU, which
+    /// kills the worker).
+    pub cpu_seconds: Option<u64>,
+}
+
+/// How to set up a notebook's namespace: the parts of a loadout a worker
+/// needs (see [`crate::loadout`]). Fixed for the notebook's lifetime,
+/// including restarts after its worker dies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotebookSpec {
+    /// The loadout's name, for errors and the archive.
+    pub loadout: String,
+    /// `(module, alias)`: imported into the namespace in order before the
+    /// first cell (`import module` binds its top-level package; `as alias`
+    /// binds the module itself).
+    pub preload: Vec<(String, Option<String>)>,
+    /// With the sandbox on, the only top-level modules `import` accepts.
+    /// `None`: unrestricted imports, refused while the sandbox is on.
+    pub allow: Option<Vec<String>>,
+    /// `(label, code)` run in the namespace after preloading, before the
+    /// first cell, like a cell. The label names it in tracebacks.
+    pub prelude: Option<(String, String)>,
+    /// Set in the worker's environment (before Python starts).
+    pub env: Vec<(String, String)>,
+    pub rlimits: Rlimits,
+}
+
+impl NotebookSpec {
+    /// The classic whiteboard environment: [`SAFE_MODULES`] preloaded and
+    /// (with the sandbox on) the only modules `import` accepts. The `svg`
+    /// loadout is exactly this.
+    pub fn stdlib() -> Self {
+        let mut allow: Vec<String> = SAFE_MODULES.iter().map(|m| m.to_string()).collect();
+        allow.sort();
+        Self {
+            loadout: "svg".into(),
+            preload: SAFE_MODULES.iter().map(|m| (m.to_string(), None)).collect(),
+            allow: Some(allow),
+            prelude: None,
+            env: Vec::new(),
+            rlimits: Rlimits::default(),
+        }
+    }
+}
+
 /// One cell to execute.
 #[derive(Debug, Clone)]
 pub struct RunRequest {
@@ -48,6 +99,8 @@ pub struct RunRequest {
     /// After this long the cell is interrupted (SIGINT); if it doesn't stop
     /// within the executor's grace period the worker is killed.
     pub timeout: Duration,
+    /// Names the cell in tracebacks (`<cell nb#3>`).
+    pub label: String,
 }
 
 impl RunRequest {
@@ -56,7 +109,14 @@ impl RunRequest {
             code: code.into(),
             globals: serde_json::Map::new(),
             timeout,
+            label: "cell".into(),
         }
+    }
+
+    /// Name the cell in tracebacks: `<cell {label}>`.
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
     }
 
     pub fn with_global(mut self, name: &str, value: impl Into<serde_json::Value>) -> Self {
@@ -180,6 +240,13 @@ pub struct RunOutput {
     pub stderr: Captured,
     /// The SVG passed to `svg()`; only set when the outcome is [`Outcome::Ok`].
     pub svg: Option<String>,
+    /// What the cell displayed (`display()`, its last expression, the
+    /// loadout's post-cell hook), in order. Kept for errors and interrupts
+    /// too: it was shown before things went wrong.
+    pub outputs: Vec<DisplayItem>,
+    /// Things the worker wants the model to know (a `_repr_*_` method that
+    /// raised, outputs dropped over a limit, a failing post-cell hook).
+    pub notices: Vec<String>,
     /// Set when this run started a new interpreter for a dead notebook: all
     /// state from earlier runs is gone.
     pub restarted: Option<Restart>,
@@ -227,7 +294,8 @@ impl fmt::Display for ExecError {
                 f,
                 "cannot create notebook '{notebook}': the worker limit is reached \
                  ({max} notebooks, each with its own Python worker process: {}). \
-                 Reuse one of those names, or restart scry with a higher --max-workers.",
+                 Reuse one of those names, close one with notebook_close, or restart scry \
+                 with a higher --max-workers.",
                 existing.join(", ")
             ),
             ExecError::AlreadyExists(n) => write!(f, "notebook '{n}' already exists"),
@@ -278,9 +346,29 @@ pub trait Executor: Send + Sync {
     /// no `open`/`exec`/`eval`/...).
     fn sandboxed(&self) -> bool;
 
-    /// Start a notebook. Fails with [`ExecError::AlreadyExists`] if the name
-    /// is taken (alive or dead) and [`ExecError::LimitReached`] at the cap.
-    fn create<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, Result<(), ExecError>>;
+    /// Start a notebook set up by `spec`. Fails with
+    /// [`ExecError::AlreadyExists`] if the name is taken (alive or dead),
+    /// [`ExecError::LimitReached`] at the cap, and [`ExecError::Request`]
+    /// for unrestricted imports (`spec.allow == None`) under the sandbox.
+    fn create_with<'a>(
+        &'a self,
+        notebook: &'a str,
+        spec: std::sync::Arc<NotebookSpec>,
+    ) -> BoxFuture<'a, Result<(), ExecError>>;
+
+    /// [`Executor::create_with`] on [`NotebookSpec::stdlib`].
+    fn create<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, Result<(), ExecError>> {
+        self.create_with(notebook, std::sync::Arc::new(NotebookSpec::stdlib()))
+    }
+
+    /// The loadout a notebook holding a worker slot (starting, alive or
+    /// dead, but not closing) was created with.
+    fn notebook_loadout(&self, notebook: &str) -> Option<String>;
+
+    /// Start a worker on `spec` outside any notebook (no slot used), wait
+    /// until it is ready (preloads imported, prelude run), then stop it.
+    /// Returns how long startup took, or why it failed.
+    fn probe(&self, spec: std::sync::Arc<NotebookSpec>) -> BoxFuture<'_, Result<Duration, String>>;
 
     /// Run a cell. If the notebook's worker died earlier (or while idle), a
     /// fresh one is started first and [`RunOutput::restarted`] says so.

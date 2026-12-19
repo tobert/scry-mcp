@@ -1,0 +1,50 @@
+---
+name: svg
+description: Draw with code. Python's standard library (math, random, colorsys, itertools, ...) preloaded for generating SVG by hand and publishing it as a board with svg(). The default loadout, and the one the whiteboard tool uses.
+---
+
+# svg: hand-written SVG from Python
+
+Use this loadout to draw diagrams, generative art, charts you lay out
+yourself, icons and anything else you can describe as SVG markup. You write
+Python that builds an SVG string and call `svg(markup)`; scry checks that it
+is well-formed XML, renders it to PNG, and publishes it as the notebook's
+board (shown to you as an image and in the gallery).
+
+## Preloaded
+
+`math`, `random`, `json`, `re`, `textwrap`, `itertools`, `functools`,
+`collections`, `colorsys`, `hashlib`, `string`, `dataclasses`. With the
+sandbox on, these are also the only modules `import` accepts.
+
+## How to use it
+
+- `svg(markup)` publishes the board. Call it once per cell, at the end;
+  the last call wins. A cell that doesn't call it leaves the board as it was.
+- Set `width` and `height` on the root `<svg>` element and include
+  `xmlns="http://www.w3.org/2000/svg"`. Through the `whiteboard` tool,
+  `WIDTH` and `HEIGHT` hold the board size.
+- Escape text you put in markup: `&` must be `&amp;`, `<` must be `&lt;`.
+  `--` is not allowed inside `<!-- comments -->`. Malformed XML is
+  rejected with the parser's line and column.
+- Variables persist between calls to the same notebook, so build helpers
+  once (a palette, a `rect()` function) and reuse them.
+- `display(obj)` and a bare expression on the last line show values as
+  text, which is handy for checking coordinates before drawing.
+- Text renders with the system's fonts; generic families (`sans-serif`,
+  `monospace`) are the safe choice.
+
+## Patterns
+
+Build the markup as a list of strings and join it:
+
+```python
+parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}">']
+parts.append('<rect width="100%" height="100%" fill="#111"/>')
+for i in range(10):
+    parts.append(f'<circle cx="{40 + i * 50}" cy="100" r="20" fill="hsl({i * 36},70%,60%)"/>')
+parts.append('</svg>')
+svg("".join(parts))
+```
+
+See the examples for a labelled diagram and a seeded generative pattern.

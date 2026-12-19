@@ -2,7 +2,7 @@
   <img src="images/banner.png" alt="scry — computational scrying glass" width="800">
 </p>
 
-Computational scrying glass — an MCP server that lets Claude generate SVG visuals via Python code, render them to PNG, and serve them in a live web gallery.
+Computational scrying glass — an MCP server that gives models persistent Python notebooks, each on a *loadout* of preloaded modules (stdlib for drawing, matplotlib, the scientific stack, or your own), with rich display output, SVG boards rendered to PNG, an on-disk archive, and a live web gallery.
 
 It serves MCP over stdio (`scry-mcp stdio`) or over Streamable HTTP on a Unix
 domain socket (`scry-mcp serve`). The gallery is optional, read-only, and has
@@ -14,9 +14,15 @@ its own listener.
 
 ## Tools
 
-**`whiteboard`** — Execute Python code to generate SVG visuals on a named board. Call `svg('<svg>...</svg>')` to set content. Variables persist between calls. Every result starts with its cell id, `Cell: <board>#<n>` (also in the result's `_meta` as `scry/cell`), so clients sharing a server can tell whose cell is whose.
+**`python`** `{notebook, code, loadout?, timeout_s?, restart?}` — Run Python in a named, persistent notebook, Jupyter-style: the last expression's value is displayed, `display(obj)` shows rich output, and `svg(markup)` publishes the notebook's board. A new notebook is bound to `loadout` (default: `--default-loadout`). Returns text and images, plus `structuredContent` matching the tool's declared `outputSchema` (see [The python tool](#the-python-tool)).
+
+**`whiteboard`** `{name, code, width?, height?, alt?}` — Run Python that calls `svg('<svg>...</svg>')` to draw on a named board, rendered to PNG, with optional alt text. A board is a notebook (a new one is on the default loadout), so variables persist between calls, and `python` and `whiteboard` calls on the same name share one namespace.
+
+**`notebook_close`** `{notebook}` — Stop a notebook's worker and free its slot. Its Python state is gone; its archive and board are kept.
 
 **`whiteboard_list`** — List all boards, including those loaded from the archive, with thumbnails, versions, URLs, and metadata.
+
+Every cell result starts with its cell id, `Cell: <notebook>#<n>` (also in the result's `_meta` as `scry/cell`, with the loadout), so clients sharing a server can tell whose cell is whose.
 
 ## Requirements
 
@@ -74,9 +80,11 @@ Or manually add to your MCP config:
 
 ## Usage
 
-Once configured, ask Claude to use the whiteboard tool:
+Once configured, ask the model to use scry:
 
 > "Draw a red circle on a white background using the whiteboard tool"
+
+> "Using scry's plot loadout, chart the first 20 Fibonacci numbers on a log scale"
 
 With `--gallery tcp:127.0.0.1:3333`, the gallery is live at http://localhost:3333/gallery/. It auto-refreshes via SSE when boards update.
 
@@ -101,6 +109,9 @@ both verbs:
       --no-sandbox                   Turn off the advisory sandbox: unrestricted imports and the normal builtins
       --exec-timeout <EXEC_TIMEOUT>  Seconds a cell may run before it is interrupted [default: 30]
       --max-workers <MAX_WORKERS>    Most notebooks at once; each has its own Python worker process [default: 16]
+      --loadouts <DIR>               A directory of loadouts (repeatable; later ones win). See "Loadouts"
+      --default-loadout <NAME>       The loadout of a new notebook when a call names none, and of every new
+                                     whiteboard board [default: svg]
 ```
 
 > **Upgrading:** earlier versions served MCP on stdio with no verb. Existing
@@ -272,6 +283,10 @@ STATE/
   boards/<name>/v000001.json  board name, version, size, alt, timestamps,
                               and the notebook and cell that produced it
   notebooks/<name>/cells.jsonl  one JSON object per cell
+  notebooks/<name>/outputs/<cell>-<k>.<ext>
+                              what cell <cell> displayed, output <k>: .png
+                              .jpg .svg .md .tex .json .html .txt; an SVG's
+                              rendering is <cell>-<k>.svg.png
 ```
 
 `<name>` is the board or notebook name, percent-encoded (bytes other than
@@ -287,7 +302,12 @@ and continuing across restarts), the code, stdout and stderr as captured
 `cancelled`), the error or traceback, any SVG or archive error, the board
 version it published, whether it was the first cell in a new namespace (and
 why the previous worker died, if it did), the sandbox setting, start and
-finish times, and duration. A cancelled cell's output isn't captured.
+finish times, and duration, plus the tool (`python` or `whiteboard`), the
+notebook's loadout, and a reference for every display output (index, kind
+`display` or `result`, MIME type, file under `outputs/`, size, image
+dimensions, and up to 4 KiB of the plain-text form). A cancelled cell's
+output isn't captured. Entries written before loadouts (without those
+fields) still load.
 
 Two known gaps with cell ids: an id is `board#n`, and board names may
 contain `#`, so read the notebook and number from `_meta` (`scry/cell`) or
@@ -327,29 +347,174 @@ per-request metadata). The version is negotiated per client.
 
 ## Python Environment
 
-Each board is a notebook: a persistent Python namespace running in **its own
-worker process** (`scry-mcp worker`, an internal verb the server spawns). The
-server process itself never starts Python; it only renders SVG and serves the
-gallery. Workers are isolated from each other, so one board's imports,
-crashes, or runaway loops can't affect another, and boards run in parallel.
-Calls to the same board run one at a time, in the order they arrive, from
-every client of the server: each call creates (if needed), runs, renders and
-publishes before the next starts, so the board always shows the latest cell's
-image and its history is in execution order.
+Each notebook (every `whiteboard` board is one) is a persistent Python
+namespace running in **its own worker process** (`scry-mcp worker`, an
+internal verb the server spawns). The server process itself never starts
+Python; it renders SVG, archives, and serves the gallery. Workers are
+isolated from each other, so one notebook's imports, crashes, or runaway
+loops can't affect another, and notebooks run in parallel. Calls to the same
+notebook run one at a time, in the order they arrive, from every client of
+the server: each call creates (if needed), runs, renders and publishes
+before the next starts, so a board always shows the latest cell's image and
+its history is in execution order.
 
 Rendering runs off the async threads. resvg has no complexity budget of its
 own: the 8192 px cap bounds the canvas, not the work, so a pathological SVG
 (huge path counts, deep filter chains) can still take a long time to render
 and holds up later calls to that board meanwhile.
 
-Every namespace has these pre-imported:
+Output written to stdout or stderr, by Python, C extensions, or
+subprocesses, is returned with the result (up to 1 MiB per stream; the rest
+is counted and reported as truncated). Standard input is `/dev/null`.
+Every namespace has `display`, `svg` and `scry` (see below); `whiteboard`
+cells also get `WIDTH` and `HEIGHT` (the board size, default 800x600).
 
-`math`, `random`, `json`, `re`, `textwrap`, `itertools`, `functools`, `collections`, `colorsys`, `hashlib`, `string`, `dataclasses`
+### Loadouts
 
-`WIDTH` and `HEIGHT` are set to board dimensions (default 800x600). Output
-written to stdout or stderr, by Python, C extensions, or subprocesses, is
-returned with the result (up to 1 MiB per stream; the rest is counted and
-reported as truncated). Standard input is `/dev/null`.
+A loadout is a named module set a notebook starts with: what is imported
+before the first cell, what else may be imported under the sandbox, and an
+optional prelude. A notebook is bound to its loadout when it is created;
+naming a different loadout later is an error (never a silent switch), unless
+the call also passes `restart: true`, which starts the notebook over on the
+new loadout. The cell log records each cell's loadout.
+
+Built in:
+
+| Loadout | Preloaded | Notes |
+|---|---|---|
+| `svg` (default) | `math`, `random`, `json`, `re`, `textwrap`, `itertools`, `functools`, `collections`, `colorsys`, `hashlib`, `string`, `dataclasses` | the classic whiteboard environment |
+| `plot` | `np` (numpy), `matplotlib`, `plt` (pyplot, Agg backend) | open figures are displayed (SVG + PNG) and closed after every cell, like Jupyter's inline backend |
+| `science` | `np`, `scipy`, `sp` (sympy), `nx` (networkx), `pd` (pandas) | sympy shows LaTeX, DataFrames show tables |
+| `open` | `os`, `sys`, `math`, `json`, `re`, `pathlib`, `subprocess` | `imports = "open"`: refused unless scry runs with `--no-sandbox` |
+
+Each has a `SKILL.md` written for models and runnable `examples/`
+([loadouts/](loadouts/)); the tests run every example.
+
+**Availability.** At startup scry starts one worker per loadout, in
+parallel, runs its preload and prelude, and stops it. A loadout whose
+modules don't import (or whose prelude fails) stays listed, marked
+UNAVAILABLE with the error, in the server instructions and the `python`
+description; using it is an error that repeats the reason. The `loadout`
+parameter's schema lists only the loadouts usable here. An unknown or
+unavailable `--default-loadout` stops startup. Probing costs one worker
+start per loadout at startup (on our machine, in parallel: about 25 ms for
+`svg`, 215 ms for `plot`, 300 ms for `science`), and in exchange a model is
+never offered a loadout that can't start. A loadout that breaks after
+startup (a package uninstalled) fails at notebook creation with Python's
+error.
+
+**Sandbox.** With the sandbox on, a loadout's import allowlist is its
+`allow` list plus the top-level packages of its `preload`, and the
+restricted builtins stay restricted (in the prelude too). A loadout with
+`imports = "open"` is refused under the sandbox ("start scry with
+--no-sandbox"). With `--no-sandbox`, every loadout is unrestricted Python;
+the loadout only decides what is preloaded.
+
+#### Writing your own loadout
+
+Loadouts are directories in `$XDG_CONFIG_HOME/scry/loadouts/` (default
+`~/.config/scry/loadouts/`) and in each `--loadouts DIR`. Later sources
+replace earlier loadouts of the same name, built-ins included; scry logs
+each replacement. The format is also a valid
+[Agent Skill](https://agentskills.io/specification), so a loadout can be
+served as a skill:
+
+```
+mystack/
+  SKILL.md        YAML front matter (name, description) + docs for the model
+  loadout.toml
+  prelude.py      optional: runs in the namespace before the first cell
+  examples/*.py   optional: runnable examples
+```
+
+`SKILL.md` front matter follows the Agent Skills rules: `name` is 1-64
+characters of `a-z`, `0-9` and `-` (no leading, trailing or double `-`) and
+must equal the directory name; `description` (1-1024 characters) says what
+the loadout is for; its first sentence appears in the loadout list. Optional
+fields: `license`, `compatibility`, `metadata`, `allowed-tools`. The body is
+documentation for the model: what's preloaded, idioms, pitfalls.
+
+```toml
+# loadout.toml
+preload = ["numpy as np", "shapely", "shapely.geometry as geo"]  # import X / import X as Y
+imports = "allowlist"          # or "open" (refused under the sandbox)
+allow = ["math", "itertools"]  # more top-level modules cells may import
+prelude = "prelude.py"         # optional
+[env]                          # optional: set in the worker's environment
+SOME_VAR = "value"
+[rlimits]                      # optional
+address_space_mib = 4096       # RLIMIT_AS
+cpu_seconds = 600              # RLIMIT_CPU: total CPU for the worker's life
+```
+
+Validation is strict: an unknown key, a malformed preload, a duplicate
+binding, a missing prelude, a bad name, or a `SKILL.md` without front matter
+stops startup with an error naming the file. A loadout directory with
+neither file is an error too; stray non-directories are skipped with a
+warning.
+
+### The python tool
+
+A `python` call runs `code` in notebook `notebook` (created on first use,
+on `loadout` or the default). Like a Jupyter cell, if the last statement is
+an expression its value is displayed (and stored in `_`); end it with `;` to
+hide it. `None` is not displayed. `timeout_s` (1-3600) replaces
+`--exec-timeout` for this cell. `restart: true` stops the notebook's worker
+first and runs the cell in a fresh namespace (the archive is kept, and the
+result says the namespace is new and why).
+
+**Display protocol.** `display(*objs)` shows objects in order. Each object
+is rendered through, in order:
+
+1. a formatter registered for its type (`scry.register_formatter(type, fn)`,
+   where `fn(obj)` returns `{mime: data}`),
+2. `_repr_mimebundle_()`,
+3. the IPython repr methods: `_repr_svg_` (image/svg+xml), `_repr_png_`
+   (image/png, bytes or base64), `_repr_jpeg_` (image/jpeg),
+   `_repr_markdown_`, `_repr_latex_`, `_repr_json_`, `_repr_html_`,
+4. `repr()` as text/plain, always.
+
+So sympy, pandas, PIL images and most rich objects work as-is. A repr
+method that raises is skipped with a notice in the result. SVG outputs are
+checked as well-formed XML and rendered to PNG by the server; PNG and JPEG
+pass through untouched. Text is shown by preference Markdown, LaTeX (as
+source), JSON, then plain text. HTML is archived and listed but never
+shown or rendered. MIME types outside that list are dropped with a
+notice. `svg(markup)` publishes the notebook's board
+(named after the notebook, sized to the SVG's own width and height for
+`python`).
+
+**Loadout hooks.** A loadout's prelude can define `__scry_post_cell__()` in
+the namespace; it runs after every cell that wasn't interrupted (errors in
+it become notices). The `plot` loadout uses it to display and close open
+figures. `scry.displayed(obj)` tells whether an object was already shown in
+this cell, and `scry.notice(text)` adds a notice to the result.
+
+**Inline images.** Every image is archived at full size, but a result
+carries at most 8 images, at most 5 MiB each (kaijutsu's per-image limit)
+and 12 MiB in all (the board image first). An image over 5 MiB is
+downscaled to fit; images beyond the count or total are left out. Either
+way the output gets a note saying what happened and where the full image is
+archived (or that there is no archive). At most 100 outputs per cell are
+kept, and text over 64 KiB is cut in the result (whole in the archive).
+
+**Result.** Text content (cell id, loadout, notices, stdout, stderr, each
+output, the board, the error last) and image content, plus
+`structuredContent` matching the `outputSchema` declared on the tool:
+
+```
+{ cell: {id, notebook, n, status, loadout}, new_namespace,
+  stdout, stderr, truncated: {stdout_bytes, stderr_bytes},
+  result?,            # text of the last expression's value
+  outputs: [{index, kind, mime, text?, bytes, archive_path?, width?, height?,
+             rendered, inline, note?}],
+  board?: {name, version, width, height, svg_path?, png_path?, gallery?, inline, note?},
+  error?, notices: [...], duration_ms }
+```
+
+An output's `index` numbers what the cell displayed (1, 2, ...); one
+object can appear as several MIME types under the same index. An SVG's
+rendering is `rendered: true`.
 
 ### Sandbox
 
@@ -357,14 +522,15 @@ The sandbox is **on by default** and **advisory**: it prevents mistakes, not
 attacks. Python always runs with the server's user privileges; use a VM or
 container for real isolation.
 
-- **On** (default): `import` accepts only the modules listed above (`import math`
-  and `from collections import Counter` work; `import os` fails with an
-  `ImportError` naming the allowlist). `open`, `exec`, `eval`, `compile`, `input`
+- **On** (default): `import` accepts only the notebook's loadout allowlist
+  (for `svg`: `import math` and `from collections import Counter` work;
+  `import os` fails with an `ImportError` naming the allowlist). `open`, `exec`, `eval`, `compile`, `input`
   and `breakpoint` raise `PermissionError`. The import check applies only to the
   notebook's own code, so libraries keep importing what they need internally.
-- **Off** (`--no-sandbox`): normal Python. Any installed module (numpy,
-  matplotlib, ...) can be imported, and files, network, and subprocesses are
-  available.
+- **Off** (`--no-sandbox`): normal Python in every loadout. Any installed
+  module can be imported, and files, network, and subprocesses are
+  available. The `python` and `whiteboard` tools are then annotated
+  `destructiveHint` and `openWorldHint`.
 
 The tool description and server instructions state which mode is active, so
 models aren't told something untrue.
@@ -396,8 +562,9 @@ cells are interrupted, those that don't stop are killed, and every worker is
 reaped before scry exits (within 10 s after a session ends, 2 s after a
 signal, since MCP stdio clients send SIGKILL soon after SIGTERM).
 
-`--max-workers` (default 16) caps the number of boards. Creating one more fails
-with an error that lists the existing boards; nothing is evicted. Workers die
+`--max-workers` (default 16) caps the number of notebooks. Creating one more
+fails with an error that lists the existing notebooks; nothing is evicted.
+`notebook_close` frees a slot. Workers die
 with the server (`PR_SET_PDEATHSIG`), even if it is killed with SIGKILL.
 
 Killing a worker means SIGKILL to the worker itself and to its process group.

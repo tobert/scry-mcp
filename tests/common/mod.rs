@@ -90,6 +90,22 @@ pub fn whiteboard_call(name: &str, code: &str) -> CallToolRequestParams {
     CallToolRequestParams::new("whiteboard").with_arguments(args)
 }
 
+/// Build a `tools/call` for `python` from a JSON object of arguments.
+pub fn python_call(args: Value) -> CallToolRequestParams {
+    let Value::Object(args) = args else {
+        panic!("python arguments must be a JSON object: {args}");
+    };
+    CallToolRequestParams::new("python").with_arguments(args)
+}
+
+/// Build a `tools/call` for `notebook_close`.
+pub fn close_call(notebook: &str) -> CallToolRequestParams {
+    let Value::Object(args) = json!({ "notebook": notebook }) else {
+        unreachable!("json! object literal is an object");
+    };
+    CallToolRequestParams::new("notebook_close").with_arguments(args)
+}
+
 /// Code that produces a small, valid SVG.
 pub const VALID_SVG_CODE: &str = r#"svg('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="40" height="30" fill="red"/></svg>')"#;
 
@@ -394,7 +410,7 @@ pub struct ServeProcess {
 impl ServeProcess {
     /// `scry-mcp serve --socket <socket> <extra...>`, ready to accept.
     pub async fn start(socket: &std::path::Path, extra: &[&str]) -> Self {
-        let mut cmd = tokio::process::Command::new(BIN);
+        let mut cmd = scry_command();
         cmd.arg("serve").arg("--socket").arg(socket).args(extra);
         Self::start_cmd(cmd, socket).await
     }
@@ -482,19 +498,29 @@ impl ServeProcess {
 /// `<socket dir>/xdg-state` unless it sets one already, so tests never write
 /// to the real state directory.
 pub fn isolate_state_home(cmd: &mut tokio::process::Command, socket: &std::path::Path) {
+    let dir = socket.parent().expect("socket has a parent");
     let set = cmd
         .as_std()
         .get_envs()
         .any(|(k, _)| k == std::ffi::OsStr::new("XDG_STATE_HOME"));
     if !set {
-        cmd.env(
-            "XDG_STATE_HOME",
-            socket
-                .parent()
-                .expect("socket has a parent")
-                .join("xdg-state"),
-        );
+        cmd.env("XDG_STATE_HOME", dir.join("xdg-state"));
     }
+}
+
+/// `scry-mcp` as a command, with `XDG_CONFIG_HOME` pointed at a directory
+/// that doesn't exist, so the user's own loadouts
+/// (`~/.config/scry/loadouts`) never leak into a test. Every test that runs
+/// the binary starts here.
+pub fn scry_command() -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(BIN);
+    cmd.env("XDG_CONFIG_HOME", no_config_home());
+    cmd
+}
+
+/// A config home with nothing in it (it doesn't exist).
+pub fn no_config_home() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("scry-no-xdg-config")
 }
 
 /// `--state-dir` beside `socket`, for tests that look inside the archive.

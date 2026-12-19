@@ -109,22 +109,85 @@ fn read_msg(r: &mut impl io::Read) -> Result<Option<ToWorker>, String> {
     }
 }
 
+/// Encode a `Done` frame's JSON that fits the protocol limit: display
+/// outputs are dropped from the end (saying so) until it does, and if the
+/// SVG alone is too big, the cell fails saying why. Never sends a frame
+/// the server will reject.
+fn encode_done(id: u64, mut result: protocol::CellResult) -> Result<Vec<u8>, String> {
+    // Room for the frame header, the kind byte and the notices we add.
+    const LIMIT: usize = protocol::MAX_FRAME - 64 * 1024;
+    let encode = |result: &protocol::CellResult| {
+        serde_json::to_vec(&FromWorker::Done {
+            id,
+            result: result.clone(),
+        })
+        .map_err(|e| format!("encoding result: {e}"))
+    };
+    let mut json = encode(&result)?;
+    let mut dropped = 0;
+    while json.len() >= LIMIT && !result.outputs.is_empty() {
+        result.outputs.pop();
+        dropped += 1;
+        json = encode(&result)?;
+    }
+    if dropped > 0 {
+        result.notices.push(format!(
+            "{dropped} display output(s) were dropped: together they exceeded the \
+             {}-byte limit for one cell's results",
+            protocol::MAX_FRAME
+        ));
+        json = encode(&result)?;
+    }
+    if json.len() >= LIMIT {
+        let error = protocol::CellError {
+            traceback: format!(
+                "scry: the cell's result is {} bytes, over the {}-byte protocol limit \
+                 (is the SVG enormous?)",
+                json.len(),
+                protocol::MAX_FRAME
+            ),
+            keyboard_interrupt: false,
+        };
+        result.svg = None;
+        result.error = Some(error);
+        json = encode(&result)?;
+    }
+    Ok(json)
+}
+
 fn serve(input: UnixStream, writer: &FrameWriter) -> Result<(), String> {
     let mut input = BufReader::new(input);
-    let (notebook, sandbox) = match read_msg(&mut input)? {
-        Some(ToWorker::Init { notebook, sandbox }) => (notebook, sandbox),
+    let init = match read_msg(&mut input)? {
+        Some(init @ ToWorker::Init { .. }) => init,
         Some(other) => return Err(format!("expected init, got {other:?}")),
         None => return Ok(()), // the server went away before init
     };
-    tracing::debug!(notebook, sandbox, "worker starting Python");
+    let ToWorker::Init {
+        notebook,
+        sandbox,
+        loadout,
+        preload,
+        allow,
+        prelude,
+    } = init
+    else {
+        unreachable!("matched Init above");
+    };
+    tracing::debug!(notebook, sandbox, loadout, "worker starting Python");
 
     // On this (the main) thread, so it is Python's main thread too.
     Python::initialize();
+    let setup = python::Setup {
+        sandbox,
+        preload: &preload,
+        allow: allow.as_deref(),
+        prelude: prelude.as_ref(),
+    };
     let nb = Python::attach(|py| {
-        python::init_interpreter(py)?;
-        python::create_notebook(py, sandbox)
+        python::init_interpreter(py).map_err(|e| format!("initializing the interpreter: {e}"))?;
+        python::create_notebook(py, &setup)
     })
-    .map_err(|e| format!("initializing notebook '{notebook}': {e}"))?;
+    .map_err(|e| format!("setting up notebook '{notebook}' (loadout {loadout}): {e}"))?;
 
     writer
         .send_msg(&FromWorker::Ready {
@@ -139,33 +202,19 @@ fn serve(input: UnixStream, writer: &FrameWriter) -> Result<(), String> {
             Some(msg) => msg,
             None => return Ok(()), // the server closed the channel: shut down
         };
-        let ToWorker::Run { id, code, globals } = msg else {
+        let ToWorker::Run {
+            id,
+            code,
+            globals,
+            label,
+        } = msg
+        else {
             return Err(format!("expected run, got {msg:?}"));
         };
         // run_cell flushes Python's and C's stdio buffers before returning,
         // so all of the cell's output is in the server's pipes before Done.
-        let result = Python::attach(|py| python::run_cell(py, &nb, id, &code, &globals));
-
-        let mut json = serde_json::to_vec(&FromWorker::Done { id, result })
-            .map_err(|e| format!("encoding result: {e}"))?;
-        if json.len() >= protocol::MAX_FRAME {
-            // Never send a frame the server will reject; say why instead.
-            let error = protocol::CellError {
-                traceback: format!(
-                    "scry: the cell's result is {} bytes, over the {}-byte protocol limit \
-                     (is the SVG enormous?)",
-                    json.len(),
-                    protocol::MAX_FRAME
-                ),
-                keyboard_interrupt: false,
-            };
-            let result = protocol::CellResult {
-                svg: None,
-                error: Some(error),
-            };
-            json = serde_json::to_vec(&FromWorker::Done { id, result })
-                .map_err(|e| format!("encoding result: {e}"))?;
-        }
+        let result = Python::attach(|py| python::run_cell(py, &nb, id, &label, &code, &globals));
+        let json = encode_done(id, result)?;
         writer
             .send(KIND_MSG, &json)
             .map_err(|e| format!("sending result: {e}"))?;

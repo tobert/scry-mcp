@@ -1,22 +1,38 @@
+//! The MCP tools: `python` (a cell in a notebook), `whiteboard` (a cell
+//! that publishes an SVG board), `notebook_close`, and `whiteboard_list`.
+//!
+//! Every notebook is bound to a loadout ([`crate::loadout`]) when it is
+//! created, and runs in its own worker process ([`crate::exec`]). Both cell
+//! tools go through [`ScryServer::execute`]: one per-notebook lock from
+//! binding to the cell log, outputs and board versions written through to
+//! the archive before anyone sees them, and every response for a numbered
+//! cell built by [`report::CellReport`] and logged by
+//! [`ScryServer::conclude`].
+
+mod report;
+
+pub use report::{BoardInfo, CellInfo, OutputInfo, PythonResult, Truncated};
+
 use crate::archive::{
     Archive, BoardRef, CellEntry, CellStatus, Loaded, NewVersion, NotebookHistory, SavedVersion,
 };
 use crate::board::{
     AppState, Board, BoardEvent, BoardEventType, SharedState, Snapshot, validate_board_name,
 };
-use crate::exec::{
-    ExecError, Executor, Outcome, Restart, RunOutput, RunRequest, SAFE_MODULES,
-    SANDBOX_BLOCKED_BUILTINS,
-};
+use crate::display::{self, Budget, Output, Usage};
+use crate::exec::{ExecError, Executor, RunRequest, SANDBOX_BLOCKED_BUILTINS};
+use crate::loadout::{LoadoutSet, Status};
 use crate::render;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
 use futures_core::future::BoxFuture;
+use report::{CellReport, error_result, failure_summary, namespace_notice};
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CallToolResult, ContentBlock, Implementation, MetaObject, ServerCapabilities, ServerConfig,
+    ToolAnnotations,
 };
 use rmcp::schemars;
 use rmcp::service::RequestContext;
@@ -26,6 +42,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -50,18 +67,52 @@ pub struct WhiteboardParams {
     pub alt: Option<String>,
 }
 
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct PythonParams {
+    /// The notebook: a named, persistent Python namespace. Created on first
+    /// use; variables persist between calls with the same name.
+    pub notebook: String,
+    /// Python to run. If the last statement is an expression, its value is
+    /// displayed (end it with `;` to suppress). display(obj) shows rich
+    /// output; svg(markup) publishes the notebook's board.
+    pub code: String,
+    /// The loadout (preloaded module set) for a new notebook. Replaced in
+    /// the published schema by one that lists this server's loadouts.
+    pub loadout: Option<String>,
+    /// Seconds this cell may run before it is interrupted. Replaced in the
+    /// published schema by one with bounds and the default.
+    pub timeout_s: Option<u64>,
+    /// Start the notebook over first: a fresh namespace (its archive is
+    /// kept). With `loadout`, the new namespace uses that loadout.
+    pub restart: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct NotebookCloseParams {
+    /// The notebook to close.
+    pub notebook: String,
+}
+
+/// Longest `timeout_s` a `python` call may ask for.
+pub const MAX_TIMEOUT_S: u64 = 3600;
+
 /// Server settings that aren't part of the board store or the executor.
 #[derive(Clone)]
 pub struct ServerOptions {
-    /// Deadline for each whiteboard cell.
+    /// Deadline for each cell (`python` may ask for another).
     pub exec_timeout: Duration,
     /// Who else uses this instance; stated to models before they use it.
     pub instance: Instance,
     /// Where cells and board versions are archived, if anywhere. Load what
     /// it held with [`ScryServer::restore`].
     pub archive: Option<Arc<Archive>>,
-    /// Tests only: awaited at fixed points of every whiteboard call, so a
-    /// test can hold one call there while another proceeds.
+    /// Every loadout, probed or not.
+    pub loadouts: Arc<LoadoutSet>,
+    /// The loadout of a new notebook when a call names none (and always for
+    /// `whiteboard`). Must be in `loadouts`.
+    pub default_loadout: String,
+    /// Tests only: awaited at fixed points of every cell call, so a test
+    /// can hold one call there while another proceeds.
     #[doc(hidden)]
     pub hook: Option<Hook>,
 }
@@ -75,6 +126,8 @@ impl std::fmt::Debug for ServerOptions {
                 "archive",
                 &self.archive.as_ref().map(|a| a.root().to_path_buf()),
             )
+            .field("loadouts", &self.loadouts)
+            .field("default_loadout", &self.default_loadout)
             .field("hook", &self.hook.as_ref().map(|_| "<hook>"))
             .finish()
     }
@@ -86,12 +139,14 @@ impl Default for ServerOptions {
             exec_timeout: Duration::from_secs(30),
             instance: Instance::Stdio,
             archive: None,
+            loadouts: Arc::new(LoadoutSet::builtin()),
+            default_loadout: crate::loadout::DEFAULT_LOADOUT.to_string(),
             hook: None,
         }
     }
 }
 
-/// Where a whiteboard call awaits [`ServerOptions::hook`].
+/// Where a cell call awaits [`ServerOptions::hook`].
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookPoint {
@@ -138,12 +193,12 @@ impl Instance {
 fn archive_posture(archive: Option<&Archive>) -> String {
     match archive {
         Some(a) => format!(
-            "Archive: ON, in {}. Every cell (code, output, status) and every published board \
-             version is written to disk there and kept; nothing is deleted automatically, so \
-             anything a cell prints is retained. Archived boards are shown again after a \
-             restart. Python state is never restored: after a restart, or when a board's \
-             worker dies, its namespace starts empty, and that call's result says so and \
-             names the board's cell log so you can re-run what you need.",
+            "Archive: ON, in {}. Every cell (code, output, status), everything a cell displays, \
+             and every published board version is written to disk there and kept; nothing is \
+             deleted automatically, so anything a cell prints is retained. Archived boards are \
+             shown again after a restart. Python state is never restored: after a restart, or \
+             when a notebook's worker dies, its namespace starts empty, and that call's result \
+             says so and names its cell log so you can re-run what you need.",
             a.root().display()
         ),
         None => "Archive: OFF. Boards, cells and Python state live in memory only and are \
@@ -164,20 +219,98 @@ fn retention_posture(state: &AppState, archive: Option<&Archive>) -> String {
     s
 }
 
+/// One line on how Python is confined, computed from the executor's
+/// config and the default loadout, so the model is never told something
+/// untrue.
+fn sandbox_posture(sandboxed: bool, loadouts: &LoadoutSet, default: &str) -> String {
+    if sandboxed {
+        let allow = loadouts
+            .get(default)
+            .map(|l| {
+                // Declared order first (the `svg` loadout's reads like the
+                // classic whiteboard list), then preloaded extras.
+                let mut names: Vec<String> = l.allow.clone();
+                for p in &l.preload {
+                    if !names.iter().any(|n| n == p.top_level()) {
+                        names.push(p.top_level().to_string());
+                    }
+                }
+                names.join(", ")
+            })
+            .unwrap_or_default();
+        format!(
+            "Python sandbox: ON (advisory, not a security boundary). `import` accepts only the \
+             notebook's loadout allowlist (the default loadout {default} allows: {allow}). {} \
+             are disabled. Loadouts with unrestricted imports are refused.",
+            SANDBOX_BLOCKED_BUILTINS
+                .iter()
+                .map(|b| format!("{b}()"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    } else {
+        "Python sandbox: OFF. Code runs as unrestricted Python with the server's user \
+         privileges in every loadout: any installed module can be imported, and files, \
+         network and subprocesses are available."
+            .to_string()
+    }
+}
+
+/// The first sentence of a loadout description.
+fn first_sentence(s: &str) -> &str {
+    match s.find(". ") {
+        Some(i) => &s[..=i],
+        None => s,
+    }
+}
+
+/// `name (default): description [UNAVAILABLE: why] | ...`.
+fn loadout_list(loadouts: &LoadoutSet, sandboxed: bool, default: &str) -> String {
+    loadouts
+        .iter()
+        .map(|l| {
+            let mut s = l.name.clone();
+            if l.name == default {
+                s.push_str(" (default)");
+            }
+            s.push_str(&format!(": {}", first_sentence(&l.description)));
+            match loadouts.status(&l.name, sandboxed) {
+                Some(Status::Unavailable(why)) => s.push_str(&format!(" UNAVAILABLE: {why}.")),
+                Some(Status::Unchecked) => s.push_str(" (not checked at startup)"),
+                _ => {}
+            }
+            s
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 #[derive(Clone)]
 pub struct ScryServer {
     tool_router: ToolRouter<Self>,
     state: SharedState,
     executor: Arc<dyn Executor>,
     options: ServerOptions,
+    instructions: Arc<str>,
     /// Shared by every clone, so every client of the instance.
     board_ops: Arc<BoardOps>,
-    /// Every whiteboard call in progress (shared by every clone), so
-    /// shutdown can wait for them.
+    /// Every tool call in progress that touches a notebook (shared by every
+    /// clone), so shutdown can wait for them.
     in_flight: TaskTracker,
     /// Cell numbering and namespace freshness per notebook (shared by every
     /// clone). Read and written only under the notebook's [`BoardOps`] lock.
     notebooks: Arc<Mutex<HashMap<String, NotebookState>>>,
+}
+
+/// Why a notebook's next cell runs in a fresh namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fresh {
+    /// Nothing has run in this server process yet.
+    Start,
+    /// `notebook_close` stopped its worker.
+    Closed,
+    /// A call asked for `restart: true`.
+    Requested,
 }
 
 /// What the server tracks about a notebook between calls.
@@ -187,6 +320,7 @@ struct NotebookState {
     /// No cell has run in the current namespace yet: the next result that
     /// ran a cell says the namespace is new, if there were earlier cells.
     fresh: bool,
+    why: Fresh,
 }
 
 impl Default for NotebookState {
@@ -194,12 +328,13 @@ impl Default for NotebookState {
         Self {
             history: NotebookHistory::default(),
             fresh: true,
+            why: Fresh::Start,
         }
     }
 }
 
-/// One lock per board name, held for a whole whiteboard call. An entry lives
-/// only while someone holds or waits for its lock.
+/// One lock per notebook (board) name, held for a whole tool call. An
+/// entry lives only while someone holds or waits for its lock.
 #[derive(Default)]
 struct BoardOps {
     locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -247,54 +382,195 @@ impl Drop for BoardOpGuard {
     }
 }
 
-/// One line on how Python is confined, computed from the executor's config
-/// so the model is never told something untrue.
-fn sandbox_posture(sandboxed: bool) -> String {
-    if sandboxed {
-        format!(
-            "Python sandbox: ON (advisory, not a security boundary). `import` accepts only: {}. \
-             {} are disabled.",
-            SAFE_MODULES.join(", "),
-            SANDBOX_BLOCKED_BUILTINS
-                .iter()
-                .map(|b| format!("{b}()"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    } else {
-        "Python sandbox: OFF. Code runs as unrestricted Python with the server's user \
-         privileges: any installed module can be imported, and files, network and \
-         subprocesses are available."
-            .to_string()
+/// Which tool a cell came from: shapes the response and the board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Whiteboard,
+    Python,
+}
+
+impl Tool {
+    fn name(self) -> &'static str {
+        match self {
+            Tool::Whiteboard => "whiteboard",
+            Tool::Python => "python",
+        }
     }
+
+    /// What its messages call the notebook.
+    fn noun(self) -> &'static str {
+        match self {
+            Tool::Whiteboard => "board",
+            Tool::Python => "notebook",
+        }
+    }
+}
+
+/// One cell call, from either tool.
+struct CellCall {
+    tool: Tool,
+    notebook: String,
+    code: String,
+    loadout: Option<String>,
+    restart: bool,
+    timeout: Duration,
+    /// `whiteboard`'s board size (also `WIDTH`/`HEIGHT` in the cell).
+    size: Option<(u32, u32)>,
+    alt: String,
+}
+
+/// The board a cell published.
+struct Published {
+    rendered: Rendered,
+    version: u64,
+    size: (u32, u32),
+    saved: Option<SavedVersion>,
+    /// Its PNG, to be fitted to the inline budget.
+    image: Output,
 }
 
 #[tool_router]
 impl ScryServer {
     pub fn new(state: SharedState, executor: Arc<dyn Executor>, options: ServerOptions) -> Self {
-        let mut tool_router = Self::tool_router();
-        let description = format!(
-            "{} {} {} {} Each board runs in its own Python worker process; a cell running \
-             longer than {}s is interrupted (KeyboardInterrupt), and if it doesn't stop the \
-             worker is killed and the board's Python state is lost (the next call says so). \
-             Every result names its cell as `Cell: <board>#<n>`.",
-            WHITEBOARD_DESCRIPTION,
-            options.instance.posture(),
-            sandbox_posture(executor.sandboxed()),
-            archive_posture(options.archive.as_deref()),
-            options.exec_timeout.as_secs(),
+        assert!(
+            options.loadouts.get(&options.default_loadout).is_some(),
+            "the default loadout {:?} is not among the loadouts",
+            options.default_loadout
         );
-        tool_router
+        let sandboxed = executor.sandboxed();
+        let loadouts = &options.loadouts;
+        let default = &options.default_loadout;
+        let posture = format!(
+            "{} {} {}",
+            options.instance.posture(),
+            sandbox_posture(sandboxed, loadouts, default),
+            archive_posture(options.archive.as_deref()),
+        );
+        let timeout = options.exec_timeout.as_secs();
+        let mut tool_router = Self::tool_router();
+        // Unsandboxed Python can do anything the server's user can.
+        let effects = |title: &str| {
+            ToolAnnotations::with_title(title)
+                .read_only(false)
+                .destructive(!sandboxed)
+                .idempotent(false)
+                .open_world(!sandboxed)
+        };
+
+        let wb = &mut tool_router
             .map
             .get_mut("whiteboard")
             .expect("whiteboard tool is registered")
-            .attr
-            .description = Some(description.into());
+            .attr;
+        wb.description = Some(
+            format!(
+                "{WHITEBOARD_DESCRIPTION} Each board is a notebook (see `python`), on the \
+                 default loadout ({default}) when new. {posture} Each board runs in its own \
+                 Python worker process; a cell running longer than {timeout}s is interrupted \
+                 (KeyboardInterrupt), and if it doesn't stop the worker is killed and the \
+                 board's Python state is lost (the next call says so). Every result names its \
+                 cell as `Cell: <board>#<n>`."
+            )
+            .into(),
+        );
+        wb.title = Some("Whiteboard: Python to SVG".into());
+        wb.annotations = Some(effects("Whiteboard: Python to SVG"));
+
+        let py = &mut tool_router
+            .map
+            .get_mut("python")
+            .expect("python tool is registered")
+            .attr;
+        py.description = Some(
+            format!(
+                "{PYTHON_DESCRIPTION} Loadouts: {}. Cells are interrupted after {timeout}s \
+                 unless timeout_s says otherwise. {posture}",
+                loadout_list(loadouts, sandboxed, default)
+            )
+            .into(),
+        );
+        py.title = Some("Run Python in a notebook".into());
+        py.annotations = Some(effects("Run Python in a notebook"));
+        py.output_schema = Some(rmcp::handler::server::common::schema_for_output::<
+            PythonResult,
+        >());
+        // The loadout parameter lists what can be used here.
+        let mut input = (*py.input_schema).clone();
+        let props = input
+            .get_mut("properties")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("the python input schema has properties");
+        props.insert(
+            "loadout".into(),
+            serde_json::json!({
+                "type": "string",
+                "enum": loadouts.usable_names(sandboxed),
+                "description": format!(
+                    "The loadout (preloaded module set) for a new notebook; default: {default}. \
+                     A notebook keeps the loadout it was created with: naming a different one \
+                     later is an error unless `restart` is true."
+                ),
+            }),
+        );
+        props.insert(
+            "timeout_s".into(),
+            serde_json::json!({
+                "type": "integer",
+                "minimum": 1,
+                "maximum": MAX_TIMEOUT_S,
+                "description": format!(
+                    "Seconds this cell may run before it is interrupted (default {timeout})."
+                ),
+            }),
+        );
+        py.input_schema = Arc::new(input);
+
+        let close = &mut tool_router
+            .map
+            .get_mut("notebook_close")
+            .expect("notebook_close tool is registered")
+            .attr;
+        close.title = Some("Close a notebook".into());
+        close.annotations = Some(
+            ToolAnnotations::with_title("Close a notebook")
+                .read_only(false)
+                .destructive(true)
+                .idempotent(true)
+                .open_world(false),
+        );
+
+        let list = &mut tool_router
+            .map
+            .get_mut("whiteboard_list")
+            .expect("whiteboard_list tool is registered")
+            .attr;
+        list.title = Some("List boards".into());
+        list.annotations = Some(
+            ToolAnnotations::with_title("List boards")
+                .read_only(true)
+                .open_world(false),
+        );
+
+        let instructions = format!(
+            "Scry: a Python notebook runtime with SVG boards. Start with `python` {{notebook, \
+             code, loadout}}: a notebook is a named, persistent Python namespace (its own \
+             worker process), bound to a loadout the first time it is used; the last \
+             expression is displayed, display(obj) shows rich output (images, SVG, Markdown, \
+             LaTeX, JSON), and svg(markup) publishes the notebook's board. `whiteboard` runs a \
+             cell that publishes an SVG board with alt text (default loadout). \
+             `notebook_close` frees a notebook's worker. Loadouts: {}. Cells are interrupted \
+             after {timeout}s.\n\n{}\n{}\n{}",
+            loadout_list(loadouts, sandboxed, default),
+            options.instance.posture(),
+            sandbox_posture(sandboxed, loadouts, default),
+            retention_posture(&state, options.archive.as_deref()),
+        );
         Self {
             tool_router,
             state,
             executor,
             options,
+            instructions: instructions.into(),
             board_ops: Arc::default(),
             in_flight: TaskTracker::new(),
             notebooks: Arc::default(),
@@ -317,7 +593,7 @@ impl ScryServer {
                 name,
                 NotebookState {
                     history,
-                    fresh: true,
+                    ..NotebookState::default()
                 },
             );
         }
@@ -348,6 +624,14 @@ impl ScryServer {
             .fresh = fresh;
     }
 
+    /// The notebook's namespace is gone, because of `why`.
+    fn mark_fresh(&self, notebook: &str, why: Fresh) {
+        let mut notebooks = self.notebooks.lock().unwrap();
+        let state = notebooks.entry(notebook.to_string()).or_default();
+        state.fresh = true;
+        state.why = why;
+    }
+
     /// Append `entry` to the cell log (if this instance archives), and put
     /// the cell id in the result's `_meta`. `entry.duration_ms` is the
     /// executor's measure of the run when there was one; otherwise the
@@ -363,6 +647,7 @@ impl ScryServer {
                 "notebook": entry.notebook,
                 "cell": entry.cell,
                 "status": entry.status,
+                "loadout": entry.loadout,
             }),
         );
         result.meta = Some(meta);
@@ -378,20 +663,29 @@ impl ScryServer {
         };
         tracing::error!(cell = %id, "cell log entry NOT saved: {failure}");
         result.is_error = Some(true);
-        result.content.push(ContentBlock::text(format!(
+        let msg = format!(
             "ARCHIVE ERROR: cell {id} ran as reported above, but its cell log entry was NOT \
              saved: {failure}"
-        )));
+        );
+        if let Some(notices) = result
+            .structured_content
+            .as_mut()
+            .and_then(|sc| sc.get_mut("notices"))
+            .and_then(|n| n.as_array_mut())
+        {
+            notices.push(msg.clone().into());
+        }
+        result.content.push(ContentBlock::text(msg));
         result
     }
 
-    /// The whiteboard calls in progress, across every clone.
+    /// The tool calls in progress, across every clone.
     pub fn in_flight(&self) -> TaskTracker {
         self.in_flight.clone()
     }
 
-    /// Make sure board `name` has a record (the notebook exists by now).
-    /// Returns whether this call made it.
+    /// Make sure board `name` has a record. Returns whether this call made
+    /// it.
     async fn ensure_board(&self, name: &str, w: u32, h: u32) -> bool {
         let mut boards = self.state.boards.write().await;
         if boards.contains_key(name) {
@@ -434,7 +728,7 @@ impl ScryServer {
         let mut boards = self.state.boards.write().await;
         let board = boards
             .get_mut(name)
-            .expect("the board record is created before its cell runs, under the same lock");
+            .expect("the board record is created before publishing, under the same lock");
         if !board.svg.is_empty() {
             if board.history.len() >= MAX_HISTORY {
                 board.history.remove(0);
@@ -479,7 +773,7 @@ impl ScryServer {
             .await
             .get(name)
             .map(|b| b.created_at)
-            .expect("the board record is created before its cell runs, under the same lock");
+            .expect("the board record is created before publishing, under the same lock");
         let (name, svg, png, alt) = (
             name.to_string(),
             rendered.svg.clone(),
@@ -508,83 +802,211 @@ impl ScryServer {
         }
     }
 
-    // The description is completed in `new()` with the sandbox posture and
-    // timeout; this static text is only its first part.
-    #[tool(name = "whiteboard", description = WHITEBOARD_DESCRIPTION)]
-    async fn whiteboard(
+    /// Validate, render and archive what a cell displayed. Returns the
+    /// outputs (not yet fitted to the inline budget) and, if saving them
+    /// failed, why.
+    async fn prepare_outputs(
         &self,
-        Parameters(params): Parameters<WhiteboardParams>,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        notebook: &str,
+        cell: u64,
+        items: Vec<crate::exec::DisplayItem>,
+    ) -> (Vec<Output>, Option<String>) {
+        if items.is_empty() {
+            return (Vec::new(), None);
+        }
+        let prepared = tokio::task::spawn_blocking(move || display::prepare(cell, items)).await;
+        let mut outputs = match prepared {
+            Ok(o) => o,
+            Err(e) => {
+                return (
+                    Vec::new(),
+                    Some(format!("preparing the cell's display outputs crashed: {e}")),
+                );
+            }
+        };
+        let Some(archive) = self.options.archive.clone() else {
+            return (outputs, None);
+        };
+        let files: Vec<(String, Vec<u8>)> = outputs
+            .iter()
+            .map(|o| (o.file.clone(), o.data.clone()))
+            .collect();
+        let name = notebook.to_string();
+        let saved = tokio::task::spawn_blocking(move || {
+            let refs: Vec<(String, &[u8])> = files
+                .iter()
+                .map(|(n, b)| (n.clone(), b.as_slice()))
+                .collect();
+            archive.save_outputs(&name, &refs)
+        })
+        .await;
+        let failure = match saved {
+            Ok(Ok(paths)) => {
+                for (o, p) in outputs.iter_mut().zip(paths) {
+                    o.archive_path = Some(p);
+                }
+                return (outputs, None);
+            }
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(e) => format!("the archive writer crashed: {e}"),
+        };
+        tracing::error!(notebook, cell, "display outputs NOT saved: {failure}");
+        (
+            outputs,
+            Some(format!(
+                "ARCHIVE ERROR: the cell's display outputs were NOT saved to the archive: \
+                 {failure}. They are shown here only."
+            )),
+        )
+    }
+
+    /// Fit the board image (first) and the display images into one
+    /// result's inline budget.
+    async fn fit_inline(
+        &self,
+        board: Option<Output>,
+        outputs: Vec<Output>,
+    ) -> (Option<Output>, Vec<Output>) {
+        let fitted = tokio::task::spawn_blocking(move || {
+            let mut used = Usage::default();
+            let budget = Budget::default();
+            let mut board = board;
+            if let Some(b) = board.as_mut() {
+                display::fit_image(b, budget, &mut used);
+            }
+            let mut outputs = outputs;
+            display::apply_budget(&mut outputs, budget, &mut used);
+            (board, outputs)
+        })
+        .await;
+        match fitted {
+            Ok(f) => f,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => panic!("fitting images to the inline budget was cancelled: {e}"),
+        }
+    }
+
+    /// Run one cell for `whiteboard` or `python`. See the module docs.
+    async fn execute(&self, call: CellCall, ct: &CancellationToken) -> CallToolResult {
         let _in_flight = self.in_flight.token();
-        let name = params.name;
-        let code = params.code;
-        let w = params.width.unwrap_or(800);
-        let h = params.height.unwrap_or(600);
-        let alt = params.alt.unwrap_or_default();
+        let tool = call.tool;
+        let noun = tool.noun();
+        let name = call.notebook.clone();
 
-        // Validate inputs
-        if let Err(msg) = validate_board_name(&name) {
-            return Ok(error_result(msg));
-        }
-        if w == 0 || h == 0 {
-            return Ok(error_result("Width and height must be greater than zero"));
-        }
-        if w > 8192 || h > 8192 {
-            return Ok(error_result("Width and height must be at most 8192"));
-        }
-        const MAX_CODE_LEN: usize = 1_000_000; // 1 MB
-        if code.len() > MAX_CODE_LEN {
-            return Ok(error_result(format!(
-                "Code too large ({} bytes, max {MAX_CODE_LEN})",
-                code.len()
-            )));
-        }
-        const MAX_ALT_LEN: usize = 2000;
-        if alt.len() > MAX_ALT_LEN {
-            return Ok(error_result(format!(
-                "Alt text too long ({} bytes, max {MAX_ALT_LEN})",
-                alt.len()
-            )));
-        }
-
-        // One whiteboard call per board at a time, across every client of
-        // this server: create, run, render, publish and file output happen
-        // under this lock, so boards change in the order cells ran and no
-        // result is lost to a half-set-up board. Waiters queue FIFO.
-        let ct = &context.ct;
+        // One call per notebook at a time, across every client of this
+        // server: bind, create, run, render, publish and log happen under
+        // this lock, so boards change in the order cells ran and no result
+        // is lost to a half-set-up notebook. Waiters queue FIFO.
         let _board_op = tokio::select! {
             biased;
-            _ = ct.cancelled() => return Ok(cancelled_before_running(&name)),
+            _ = ct.cancelled() => return cancelled_before_running(noun, &name),
             guard = self.board_ops.lock(&name) => guard,
         };
 
-        // Every board is a notebook with its own worker. Creating one that
-        // exists is the common case, not an error. Creation runs on its own
-        // (the executor detaches it), so a cancelled call stops waiting for
-        // it but the notebook still finishes starting and is used next time.
-        let created = tokio::select! {
-            biased;
-            _ = ct.cancelled() => return Ok(error_result(format!(
-                "Cancelled by the client while board '{name}' was starting its Python \
-                 worker. The cell did not run. The worker keeps starting and the next call \
-                 to the board uses it."
-            ))),
-            r = self.executor.create(&name) => r,
+        // The loadout: the notebook's own, if it has a worker; else the one
+        // asked for, or the default. Checked before a restart stops anything.
+        let bound = self.executor.notebook_loadout(&name);
+        let loadout = match (&bound, &call.loadout, call.restart) {
+            (Some(b), Some(asked), false) if b != asked => {
+                return error_result(format!(
+                    "{noun} '{name}' is bound to loadout '{b}' (chosen when it was created), \
+                     and this call asked for '{asked}'. Nothing ran. Use another notebook \
+                     name, or pass restart: true to start '{name}' over on '{asked}' (its \
+                     Python state is lost; its archive is kept)."
+                ));
+            }
+            (_, Some(asked), _) => asked.clone(),
+            (Some(b), None, _) => b.clone(),
+            (None, None, _) => self.options.default_loadout.clone(),
         };
-        match created {
-            // A new namespace: the next cell that runs is its first.
-            Ok(()) => self.set_fresh(&name, true),
-            Err(ExecError::AlreadyExists(_)) => {}
-            Err(e) => return Ok(error_result(e.to_string())),
+        let needs_create = bound.is_none() || call.restart;
+        if needs_create {
+            if self.options.loadouts.get(&loadout).is_none() {
+                return error_result(format!(
+                    "unknown loadout '{loadout}'. Loadouts here: {}. Nothing ran.",
+                    self.options.loadouts.names().join(", ")
+                ));
+            }
+            if let Some(Status::Unavailable(why)) = self
+                .options
+                .loadouts
+                .status(&loadout, self.executor.sandboxed())
+            {
+                return error_result(format!(
+                    "loadout '{loadout}' is unavailable: {why}. Nothing ran."
+                ));
+            }
         }
-        let new_record = self.ensure_board(&name, w, h).await;
+        let mut lead = Vec::new();
+        if call.restart {
+            if bound.is_some()
+                && let Err(e) = self.executor.drop_notebook(&name).await
+            {
+                return error_result(format!("could not restart {noun} '{name}': {e}"));
+            }
+            self.mark_fresh(&name, Fresh::Requested);
+            lead.push(match &bound {
+                Some(old) if *old != loadout => format!(
+                    "Restarted as requested: a fresh namespace on loadout '{loadout}' (it was \
+                     on '{old}')."
+                ),
+                Some(_) => {
+                    format!("Restarted as requested: a fresh namespace on loadout '{loadout}'.")
+                }
+                None => format!(
+                    "Restart requested, but '{name}' had no live worker; this is a fresh \
+                     namespace on loadout '{loadout}'."
+                ),
+            });
+        }
+        if needs_create {
+            let l = self
+                .options
+                .loadouts
+                .get(&loadout)
+                .expect("checked above")
+                .clone();
+            // Creation runs on its own (the executor detaches it), so a
+            // cancelled call stops waiting for it but the notebook still
+            // finishes starting and is used next time.
+            let created = tokio::select! {
+                biased;
+                _ = ct.cancelled() => return error_result(format!(
+                    "Cancelled by the client while {noun} '{name}' was starting its Python \
+                     worker. The cell did not run. The worker keeps starting and the next call \
+                     to the {noun} uses it."
+                )),
+                r = self.executor.create_with(&name, Arc::new(l.spec())) => r,
+            };
+            match created {
+                // A new namespace: the next cell that runs is its first.
+                Ok(()) => self.set_fresh(&name, true),
+                Err(e) => return error_result(e.to_string()),
+            }
+            if tool == Tool::Python && !call.restart {
+                let binds: Vec<&str> = l.preload.iter().map(|p| p.binds()).collect();
+                lead.push(format!(
+                    "Loadout: {loadout} (new notebook; preloaded: {})",
+                    if binds.is_empty() {
+                        "nothing".to_string()
+                    } else {
+                        binds.join(", ")
+                    }
+                ));
+            }
+        } else if tool == Tool::Python {
+            lead.push(format!("Loadout: {loadout}"));
+        }
+        let new_record = match call.size {
+            Some((w, h)) => self.ensure_board(&name, w, h).await,
+            None => false,
+        };
         if let Some(hook) = &self.options.hook {
-            hook(HookPoint::Created, &name, &code).await;
+            hook(HookPoint::Created, &name, &call.code).await;
         }
         // An already-cancelled call never reaches the worker.
         if ct.is_cancelled() {
-            return Ok(cancelled_before_running(&name));
+            return cancelled_before_running(noun, &name);
         }
 
         // From here the cell has a number, and every way out goes through
@@ -595,7 +1017,7 @@ impl ScryServer {
             cell,
             id: cell_id.clone(),
             notebook: name.clone(),
-            code: code.clone(),
+            code: call.code.clone(),
             status: CellStatus::NotRun,
             error: None,
             svg_error: None,
@@ -608,30 +1030,33 @@ impl ScryServer {
             new_namespace: before.fresh,
             restart_reason: None,
             sandbox: self.executor.sandboxed(),
+            loadout: Some(loadout.clone()),
+            tool: Some(tool.name().into()),
+            outputs: Vec::new(),
             started_at: Utc::now(),
             finished_at: Utc::now(),
             duration_ms: 0,
         };
 
-        let hook_code = self.options.hook.as_ref().map(|_| code.clone());
-        let request = RunRequest::new(code, self.options.exec_timeout)
-            .with_global("WIDTH", w)
-            .with_global("HEIGHT", h);
+        let hook_code = self.options.hook.as_ref().map(|_| call.code.clone());
+        let mut request = RunRequest::new(call.code, call.timeout).with_label(&cell_id);
+        if let Some((w, h)) = call.size {
+            request = request.with_global("WIDTH", w).with_global("HEIGHT", h);
+        }
         // A client cancellation drops the run, which interrupts this cell
         // (or skips it, if it hasn't been delivered yet).
         let run = tokio::select! {
             biased;
             _ = ct.cancelled() => {
-                tracing::info!(board = %name, "whiteboard call cancelled by the client");
+                tracing::info!(notebook = %name, "{} call cancelled by the client", tool.name());
                 let msg = "Cancelled by the client. If the cell had not started it will not run; \
                            if it was running it was sent SIGINT and will be killed if it ignores \
                            that.";
                 entry.status = CellStatus::Cancelled;
                 entry.error = Some(format!("{msg} Its output was not captured."));
                 entry.duration_ms = wall_ms(entry.started_at);
-                return Ok(self
-                    .conclude(entry, error_result(format!("Cell: {cell_id}\n\n{msg}")))
-                    .await);
+                let r = unrun(tool, &entry, &format!("Cell: {cell_id}\n\n{msg}"));
+                return self.conclude(entry, r).await;
             }
             r = self.executor.run(&name, request) => r,
         };
@@ -644,9 +1069,8 @@ impl ScryServer {
                 };
                 entry.error = Some(e.to_string());
                 entry.duration_ms = wall_ms(entry.started_at);
-                return Ok(self
-                    .conclude(entry, error_result(format!("Cell: {cell_id}\n\n{e}")))
-                    .await);
+                let r = unrun(tool, &entry, &format!("Cell: {cell_id}\n\n{e}"));
+                return self.conclude(entry, r).await;
             }
         };
         entry.status = CellStatus::of(&result.outcome);
@@ -656,125 +1080,415 @@ impl ScryServer {
         entry.new_namespace = before.fresh || result.restarted.is_some();
         // A cell ran in this namespace; if it died, the next one is new.
         self.set_fresh(&name, result.outcome.notebook_died());
-        // From here on every response goes through `CellReport`, which puts
-        // the cell id and any new-namespace notice first and keeps the
-        // cell's output.
         let notice = namespace_notice(
+            noun,
             &name,
             result.restarted.as_ref(),
-            before,
+            before.fresh.then_some(before.why),
+            before.history.cells,
             self.options.archive.as_deref(),
         );
+
+        // What the cell displayed: validated, rendered, archived.
+        let (outputs, outputs_archive_error) = self
+            .prepare_outputs(&name, cell, result.outputs.clone())
+            .await;
+        let mut notices = result.notices.clone();
+        if let Some(e) = &outputs_archive_error {
+            entry.archive_error = Some(e.clone());
+            notices.push(e.clone());
+        }
+
+        // The board, if the cell succeeded and called svg().
+        let mut board_failure = None;
+        let mut published = None;
+        if let (true, Some(svg)) = (result.outcome.is_ok(), result.svg.clone()) {
+            let target = BoardTarget {
+                name: &name,
+                alt: &call.alt,
+                size: call.size,
+                new_record,
+                cell,
+                hook_code: hook_code.as_deref(),
+            };
+            match self.publish_board(target, svg).await {
+                Ok(p) => {
+                    entry.board_version = Some(BoardRef {
+                        board: name.clone(),
+                        version: p.version,
+                    });
+                    published = Some(p);
+                }
+                Err(BoardFailure::Svg(msg)) => {
+                    entry.svg_error = Some(msg.clone());
+                    board_failure = Some(msg);
+                }
+                Err(BoardFailure::Archive(msg)) => {
+                    entry.archive_error = Some(msg.clone());
+                    board_failure = Some(msg);
+                }
+            }
+        }
+
+        let (board_image, outputs) = self
+            .fit_inline(published.as_ref().map(|p| p.image.clone()), outputs)
+            .await;
+        entry.outputs = outputs.iter().map(report::output_ref).collect();
         let report = CellReport {
             cell: &cell_id,
             notice,
             result: &result,
+            outputs: &outputs,
+            notices,
         };
-
-        if !result.outcome.is_ok() {
-            let summary = failure_summary(&name, &result);
+        let failure = if !result.outcome.is_ok() {
+            let summary = failure_summary(noun, &name, &result);
             entry.error = Some(summary.clone());
-            return Ok(self.conclude(entry, report.failure(summary)).await);
-        }
-        let Some(svg) = result.svg.clone() else {
-            if let Some(board) = self.state.boards.write().await.get_mut(&name) {
-                board.updated_at = Utc::now();
-            }
-            let ok = report.success(
-                vec![],
-                vec!["Code executed successfully but svg() was not called.".into()],
-                vec![],
-            );
-            return Ok(self.conclude(entry, ok).await);
+            Some(summary)
+        } else {
+            board_failure
         };
+        let mut response = match tool {
+            Tool::Whiteboard => self.whiteboard_response(
+                &name,
+                &report,
+                published.as_ref(),
+                board_image,
+                &call.alt,
+                failure,
+            ),
+            Tool::Python => {
+                let board_info = published
+                    .as_ref()
+                    .map(|p| self.board_info(&name, p, board_image.as_ref()));
+                let board_block = board_image
+                    .as_ref()
+                    .filter(|b| b.inline)
+                    .map(|b| ContentBlock::image(BASE64.encode(b.inline_bytes()), "image/png"));
+                let trailer = board_info.iter().map(board_text).collect();
+                let mut r = report.python(lead, trailer, board_block, failure.as_deref());
+                r.structured_content = Some(
+                    serde_json::to_value(PythonResult {
+                        cell: CellInfo {
+                            id: cell_id.clone(),
+                            notebook: name.clone(),
+                            n: cell,
+                            status: entry.status,
+                            loadout: loadout.clone(),
+                        },
+                        new_namespace: entry.new_namespace,
+                        stdout: result.stdout.text.clone(),
+                        stderr: result.stderr.text.clone(),
+                        truncated: Truncated {
+                            stdout_bytes: result.stdout.truncated_bytes,
+                            stderr_bytes: result.stderr.truncated_bytes,
+                        },
+                        result: report::result_text(&outputs),
+                        outputs: outputs.iter().map(OutputInfo::of).collect(),
+                        board: board_info,
+                        error: failure.clone(),
+                        notices: report.notices.clone(),
+                        duration_ms: entry.duration_ms,
+                    })
+                    .expect("python results serialize"),
+                );
+                r
+            }
+        };
+        if outputs_archive_error.is_some() {
+            response.is_error = Some(true);
+        }
+        self.conclude(entry, response).await
+    }
 
+    /// Render, archive and publish the cell's SVG as a board.
+    async fn publish_board(
+        &self,
+        target: BoardTarget<'_>,
+        svg: String,
+    ) -> Result<Published, BoardFailure> {
+        let name = target.name;
         // Validation, <desc>, rasterizing and PNG metadata are CPU-bound:
         // off the async threads. (resvg has no complexity budget of its own;
         // the 8192px cap bounds the pixmap, not the work. See README.)
         let rendered = {
-            let alt = alt.clone();
+            let alt = target.alt.to_string();
             tokio::task::spawn_blocking(move || render_board(svg, &alt)).await
         };
         let rendered = match rendered {
             Ok(Ok(r)) => r,
-            Ok(Err(msg)) => {
-                entry.svg_error = Some(msg.clone());
-                return Ok(self.conclude(entry, report.failure(msg)).await);
-            }
-            Err(e) => {
-                let msg = format!("SVG rendering crashed: {e}");
-                entry.svg_error = Some(msg.clone());
-                return Ok(self.conclude(entry, report.failure(msg)).await);
-            }
+            Ok(Err(msg)) => return Err(BoardFailure::Svg(msg)),
+            Err(e) => return Err(BoardFailure::Svg(format!("SVG rendering crashed: {e}"))),
         };
-
-        if let (Some(hook), Some(code)) = (&self.options.hook, &hook_code) {
-            hook(HookPoint::BeforePublish, &name, code).await;
+        let (pw, ph) = image::ImageReader::with_format(
+            std::io::Cursor::new(&rendered.png[..]),
+            image::ImageFormat::Png,
+        )
+        .into_dimensions()
+        .expect("our own renderer writes valid PNG");
+        // `whiteboard` names the board size; `python` boards take the
+        // SVG's own.
+        let (size, new_record) = match target.size {
+            Some(s) => (s, target.new_record),
+            None => ((pw, ph), self.ensure_board(name, pw, ph).await),
+        };
+        if let (Some(hook), Some(code)) = (&self.options.hook, target.hook_code) {
+            hook(HookPoint::BeforePublish, name, code).await;
         }
         // Write-through: the version is durable before anyone sees it, and
         // a board never shows what the archive doesn't have.
         let at = Utc::now();
         let saved = match self
-            .archive_version(&name, &rendered, &alt, (w, h), cell, at)
+            .archive_version(name, &rendered, target.alt, size, target.cell, at)
             .await
         {
             Ok(saved) => saved,
             Err(e) => {
                 tracing::error!(board = %name, "board version NOT saved: {e}");
-                let msg = format!(
+                return Err(BoardFailure::Archive(format!(
                     "ARCHIVE ERROR: the cell ran and its SVG rendered, but saving it as a new \
                      version of board '{name}' failed: {e}. The new image was NOT saved and the \
                      board was NOT updated; it still shows its previous image."
-                );
-                entry.archive_error = Some(msg.clone());
-                return Ok(self.conclude(entry, report.failure(msg)).await);
+                )));
             }
         };
         let version = self
-            .publish(&name, &rendered, &alt, (w, h), saved.as_ref(), at)
+            .publish(name, &rendered, target.alt, size, saved.as_ref(), at)
             .await;
-        entry.board_version = Some(BoardRef {
-            board: name.clone(),
-            version,
-        });
         let event_type = if new_record {
             BoardEventType::Created
         } else {
             BoardEventType::Updated
         };
         let _ = self.state.event_tx.send(BoardEvent {
-            board_name: name.clone(),
+            board_name: name.to_string(),
             event_type,
         });
+        let image = Output::board_png(
+            rendered.png.to_vec(),
+            (pw, ph),
+            saved.as_ref().map(|s| s.png.clone()),
+        );
+        Ok(Published {
+            rendered,
+            version,
+            size,
+            saved,
+            image,
+        })
+    }
 
-        let mut header = format!("Board: {name}\nVersion: {version}\nSize: {w}x{h}");
-        if let Some(url) = self.state.board_url(&name) {
+    fn board_info(&self, name: &str, p: &Published, image: Option<&Output>) -> BoardInfo {
+        BoardInfo {
+            name: name.to_string(),
+            version: p.version,
+            width: p.size.0,
+            height: p.size.1,
+            svg_path: p.saved.as_ref().map(|s| s.svg.display().to_string()),
+            png_path: p.saved.as_ref().map(|s| s.png.display().to_string()),
+            gallery: self.state.board_url(name),
+            inline: image.is_some_and(|i| i.inline),
+            note: image.and_then(|i| i.note.clone()),
+        }
+    }
+
+    /// `whiteboard`'s response: the board image, then the display images,
+    /// then the text (header, output, displays, SVG snippet, alt last).
+    fn whiteboard_response(
+        &self,
+        name: &str,
+        report: &CellReport<'_>,
+        published: Option<&Published>,
+        board_image: Option<Output>,
+        alt: &str,
+        failure: Option<String>,
+    ) -> CallToolResult {
+        if let Some(summary) = failure {
+            return report.failure(summary);
+        }
+        let Some(p) = published else {
+            return report.success(
+                vec![],
+                vec!["Code executed successfully but svg() was not called.".into()],
+                vec![],
+            );
+        };
+        let (w, h) = p.size;
+        let mut header = format!("Board: {name}\nVersion: {}\nSize: {w}x{h}", p.version);
+        if let Some(url) = self.state.board_url(name) {
             header.push_str(&format!("\nGallery: {url}"));
         }
-        if let Some(saved) = &saved {
+        if let Some(saved) = &p.saved {
             header.push_str(&format!(
                 "\nPNG: {}\nSVG: {}",
                 saved.png.display(),
                 saved.svg.display()
             ));
         }
+        let mut blocks = Vec::new();
+        if let Some(img) = &board_image {
+            if img.inline {
+                blocks.push(ContentBlock::image(
+                    BASE64.encode(img.inline_bytes()),
+                    "image/png",
+                ));
+            }
+            if let Some(note) = &img.note {
+                header.push_str(&format!("\nImage: {note}"));
+            }
+        }
         let mut trailer = vec![format!(
             "--- SVG (snippet) ---\n{}",
-            snippet(&rendered.svg, 200)
+            snippet(&p.rendered.svg, 200)
         )];
         // Alt last so it's easy to copy/paste from the tool output.
         if !alt.is_empty() {
             trailer.push(format!("--- Alt ---\n{alt}"));
         }
-        let ok = report.success(
-            vec![ContentBlock::image(
-                BASE64.encode(&rendered.png),
-                "image/png",
-            )],
-            vec![header],
-            trailer,
-        );
-        Ok(self.conclude(entry, ok).await)
+        report.success(blocks, vec![header], trailer)
+    }
+
+    // The description is completed in `new()` with the instance posture and
+    // timeout; this static text is only its first part.
+    #[tool(name = "whiteboard", description = WHITEBOARD_DESCRIPTION)]
+    async fn whiteboard(
+        &self,
+        Parameters(params): Parameters<WhiteboardParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        let w = params.width.unwrap_or(800);
+        let h = params.height.unwrap_or(600);
+        let alt = params.alt.unwrap_or_default();
+        if let Err(msg) = validate_board_name(&params.name) {
+            return Ok(error_result(msg));
+        }
+        if w == 0 || h == 0 {
+            return Ok(error_result("Width and height must be greater than zero"));
+        }
+        if w > 8192 || h > 8192 {
+            return Ok(error_result("Width and height must be at most 8192"));
+        }
+        if let Err(msg) = check_code(&params.code) {
+            return Ok(error_result(msg));
+        }
+        const MAX_ALT_LEN: usize = 2000;
+        if alt.len() > MAX_ALT_LEN {
+            return Ok(error_result(format!(
+                "Alt text too long ({} bytes, max {MAX_ALT_LEN})",
+                alt.len()
+            )));
+        }
+        let call = CellCall {
+            tool: Tool::Whiteboard,
+            notebook: params.name,
+            code: params.code,
+            loadout: None,
+            restart: false,
+            timeout: self.options.exec_timeout,
+            size: Some((w, h)),
+            alt,
+        };
+        Ok(self.execute(call, &context.ct).await)
+    }
+
+    // Completed in `new()`: loadouts, schemas, annotations, posture.
+    #[tool(name = "python", description = PYTHON_DESCRIPTION)]
+    async fn python(
+        &self,
+        Parameters(params): Parameters<PythonParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        if let Err(msg) = validate_board_name(&params.notebook) {
+            return Ok(error_result(msg.replacen("Board name", "Notebook name", 1)));
+        }
+        if let Err(msg) = check_code(&params.code) {
+            return Ok(error_result(msg));
+        }
+        let timeout = match params.timeout_s {
+            None => self.options.exec_timeout,
+            Some(s) if (1..=MAX_TIMEOUT_S).contains(&s) => Duration::from_secs(s),
+            Some(s) => {
+                return Ok(error_result(format!(
+                    "timeout_s must be between 1 and {MAX_TIMEOUT_S} seconds (got {s})"
+                )));
+            }
+        };
+        let call = CellCall {
+            tool: Tool::Python,
+            notebook: params.notebook,
+            code: params.code,
+            loadout: params.loadout,
+            restart: params.restart.unwrap_or(false),
+            timeout,
+            size: None,
+            alt: String::new(),
+        };
+        Ok(self.execute(call, &context.ct).await)
+    }
+
+    #[tool(
+        name = "notebook_close",
+        description = "Close a notebook: stop its Python worker and free its worker slot. Its \
+                       namespace (variables, imports) is gone; its archived cells, outputs and \
+                       board are kept, and the next `python` or `whiteboard` call with the same \
+                       name starts a fresh namespace (and may pick another loadout). Waits for \
+                       a running cell on the notebook to finish first. Closing a notebook that \
+                       has no worker is an error."
+    )]
+    async fn notebook_close(
+        &self,
+        Parameters(params): Parameters<NotebookCloseParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        let _in_flight = self.in_flight.token();
+        let name = params.notebook;
+        let _op = tokio::select! {
+            biased;
+            _ = context.ct.cancelled() => return Ok(error_result(format!(
+                "Cancelled by the client before notebook '{name}' was closed. Nothing changed."
+            ))),
+            guard = self.board_ops.lock(&name) => guard,
+        };
+        let Some(loadout) = self.executor.notebook_loadout(&name) else {
+            let earlier = self
+                .notebooks
+                .lock()
+                .unwrap()
+                .get(&name)
+                .map_or(0, |s| s.history.cells);
+            let mut msg = format!("no live notebook named '{name}': nothing to close.");
+            if earlier > 0 {
+                msg.push_str(&format!(
+                    " It has {earlier} earlier cell(s), but no worker in this server process."
+                ));
+            }
+            return Ok(error_result(msg));
+        };
+        if let Err(e) = self.executor.drop_notebook(&name).await {
+            return Ok(error_result(format!(
+                "could not close notebook '{name}': {e}"
+            )));
+        }
+        self.mark_fresh(&name, Fresh::Closed);
+        let kept = match self.archive() {
+            Some(a) => format!(
+                "Its archive is kept: cell log {}, outputs in {}.",
+                a.cell_log_path(&name).display(),
+                a.outputs_dir_path(&name).display()
+            ),
+            None => "This instance has no archive.".to_string(),
+        };
+        let board = if self.state.boards.read().await.contains_key(&name) {
+            " Its board stays in the board list and gallery."
+        } else {
+            ""
+        };
+        tracing::info!(notebook = %name, "notebook closed");
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "Closed notebook '{name}' (loadout {loadout}): its worker was stopped and its slot \
+             freed; its Python state is gone. {kept}{board} The next call to '{name}' starts \
+             a fresh namespace."
+        ))]))
     }
 
     #[tool(
@@ -851,7 +1565,8 @@ impl ServerHandler for ScryServer {
         let server_info = Implementation::new("scry-mcp", env!("CARGO_PKG_VERSION"))
             .with_title("Scry — Computational Scrying Glass")
             .with_description(
-                "MCP server for generating SVG visuals via Python code with live web gallery",
+                "MCP server running Python notebooks on loadouts of preloaded modules, with SVG \
+                 boards, an archive and a read-only web gallery",
             );
         // No protocol version pin: rmcp negotiates across
         // `supported_protocol_versions()` (all KNOWN_VERSIONS), answering
@@ -859,70 +1574,93 @@ impl ServerHandler for ScryServer {
         // 2026-07-28. See tests/mcp_in_process.rs.
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(server_info)
-            .with_instructions(format!(
-                "Scry: computational scrying glass. Use 'whiteboard' to execute Python code \
-                 that generates SVG visuals. Call svg('<svg>...</svg>') in your code to render. \
-                 Variables persist per board; each board has its own Python worker process. \
-                 Cells are interrupted after {}s.\n\n{}\n{}\n{}",
-                self.options.exec_timeout.as_secs(),
-                self.options.instance.posture(),
-                sandbox_posture(self.executor.sandboxed()),
-                retention_posture(&self.state, self.options.archive.as_deref()),
-            ))
+            .with_instructions(self.instructions.to_string())
     }
 }
 
 const WHITEBOARD_DESCRIPTION: &str = "Execute Python code to generate SVG visuals on a named board. Call svg('<svg>...</svg>') in your code to set the board's SVG content, which gets rendered to PNG automatically. Variables persist between calls to the same board. Optional `alt` parameter provides accessible text — embedded as <desc> in the SVG and as iTXt metadata in the PNG, and surfaced last in tool output for easy copy/paste. Returns the rendered PNG image and, when a gallery runs, where to view the board.";
 
-/// `--- stdout ---` / `--- stderr ---` sections for whatever the cell wrote.
-fn output_sections(result: &RunOutput) -> Vec<String> {
-    let mut parts = Vec::new();
-    if !result.stdout.is_empty() {
-        parts.push(format!("--- stdout ---\n{}", result.stdout.render()));
-    }
-    if !result.stderr.is_empty() {
-        parts.push(format!("--- stderr ---\n{}", result.stderr.render()));
-    }
-    parts
+const PYTHON_DESCRIPTION: &str = "Run Python in a named, persistent notebook, Jupyter-style. Variables, imports and functions persist between calls to the same notebook. If the last statement is an expression its value is shown (end it with `;` to hide it); display(obj) shows rich output through the _repr_*_ protocol (PNG, JPEG, SVG, Markdown, LaTeX, JSON; HTML is archived, not shown); svg('<svg>...</svg>') publishes the notebook's board (rendered to PNG, shown in the gallery). A notebook is bound to a loadout (a preloaded module set) when first used: pass `loadout` then. Naming a different loadout later is an error; restart: true starts the notebook over (fresh namespace, archive kept), on a new loadout if you name one. Results start with `Cell: <notebook>#<n>` and carry structuredContent (stdout, stderr, result, outputs, board, error). Close notebooks you are done with (notebook_close) to free their worker.";
+
+/// Where and how [`ScryServer::publish_board`] publishes.
+struct BoardTarget<'a> {
+    name: &'a str,
+    alt: &'a str,
+    /// `whiteboard`'s declared size; `None` takes the SVG's.
+    size: Option<(u32, u32)>,
+    /// This call created the board record.
+    new_record: bool,
+    cell: u64,
+    hook_code: Option<&'a str>,
 }
 
-/// Plain statement that this cell ran in a new, empty namespace, when the
-/// model might expect otherwise: the worker died and was restarted, or the
-/// notebook had cells before (in an earlier scry process) and this is its
-/// first in this one. Points at the archived cells, if there are any.
-fn namespace_notice(
-    name: &str,
-    restarted: Option<&Restart>,
-    before: NotebookState,
-    archive: Option<&Archive>,
-) -> Option<String> {
-    let earlier = before.history.cells;
-    let archived = match archive {
-        Some(a) if earlier > 0 => format!(
-            " Its {earlier} earlier cell(s), with their code and output, are archived in {} \
-             (one JSON object per line; `code` is each cell's source); re-run what you need.",
-            a.cell_log_path(name).display()
-        ),
-        Some(_) => String::new(),
-        None => " This instance has no archive, so earlier cells are not kept.".into(),
-    };
-    if let Some(restart) = restarted {
-        return Some(format!(
-            "NOTE: board '{name}' was restarted with a fresh Python interpreter because {}. \
-             All Python state from earlier calls (variables, functions, imports) was lost; \
-             this call ran in the new interpreter. The board's last rendered image is \
-             kept.{archived}",
-            restart.reason
+/// Why a board wasn't published.
+enum BoardFailure {
+    /// The SVG was rejected (malformed, unrenderable).
+    Svg(String),
+    /// The archive couldn't save it.
+    Archive(String),
+}
+
+/// The response for a numbered cell that produced no output: an error
+/// with `text`, plus `structuredContent` for `python`.
+fn unrun(tool: Tool, entry: &CellEntry, text: &str) -> CallToolResult {
+    let mut r = error_result(text);
+    if tool == Tool::Python {
+        r.structured_content = Some(
+            serde_json::to_value(PythonResult {
+                cell: CellInfo {
+                    id: entry.id.clone(),
+                    notebook: entry.notebook.clone(),
+                    n: entry.cell,
+                    status: entry.status,
+                    loadout: entry.loadout.clone().unwrap_or_default(),
+                },
+                new_namespace: entry.new_namespace,
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: Truncated::default(),
+                result: None,
+                outputs: Vec::new(),
+                board: None,
+                error: entry.error.clone(),
+                notices: Vec::new(),
+                duration_ms: entry.duration_ms,
+            })
+            .expect("python results serialize"),
+        );
+    }
+    r
+}
+
+/// Code size limit shared by both cell tools.
+fn check_code(code: &str) -> Result<(), String> {
+    const MAX_CODE_LEN: usize = 1_000_000; // 1 MB
+    if code.len() > MAX_CODE_LEN {
+        return Err(format!(
+            "Code too large ({} bytes, max {MAX_CODE_LEN})",
+            code.len()
         ));
     }
-    if before.fresh && earlier > 0 {
-        return Some(format!(
-            "NOTE: board '{name}' has a new, empty Python namespace: scry was restarted since \
-             its last cell, and Python state is never restored. This call ran in the new \
-             interpreter. The board's last rendered image is kept.{archived}"
-        ));
+    Ok(())
+}
+
+/// The `--- board ---` section of a `python` result.
+fn board_text(b: &BoardInfo) -> String {
+    let mut s = format!(
+        "--- board ---\nBoard: {}\nVersion: {}\nSize: {}x{}",
+        b.name, b.version, b.width, b.height
+    );
+    if let Some(url) = &b.gallery {
+        s.push_str(&format!("\nGallery: {url}"));
     }
-    None
+    if let (Some(png), Some(svg)) = (&b.png_path, &b.svg_path) {
+        s.push_str(&format!("\nPNG: {png}\nSVG: {svg}"));
+    }
+    if let Some(note) = &b.note {
+        s.push_str(&format!("\nImage: {note}"));
+    }
+    s
 }
 
 /// Milliseconds since `started`, for cells the executor didn't time.
@@ -930,14 +1668,9 @@ fn wall_ms(started: chrono::DateTime<Utc>) -> u64 {
     (Utc::now() - started).num_milliseconds().max(0) as u64
 }
 
-/// A tool error with one text block.
-fn error_result(text: impl Into<String>) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(text.into())])
-}
-
-fn cancelled_before_running(name: &str) -> CallToolResult {
+fn cancelled_before_running(noun: &str, name: &str) -> CallToolResult {
     error_result(format!(
-        "Cancelled by the client before the cell ran on board '{name}'. Nothing ran."
+        "Cancelled by the client before the cell ran on {noun} '{name}'. Nothing ran."
     ))
 }
 
@@ -946,11 +1679,7 @@ fn snippet(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &s[..end])
+    format!("{}...", display::truncate_text(s, max))
 }
 
 /// A rendered board: the final SVG (with `<desc>`) and its PNG.
@@ -983,101 +1712,10 @@ fn render_board(svg: String, alt: &str) -> Result<Rendered, String> {
     })
 }
 
-/// Every response after a cell ran is built here, so none of them can drop
-/// the cell id (always first), the new-namespace notice (right after it) or
-/// what the cell printed.
-struct CellReport<'a> {
-    cell: &'a str,
-    notice: Option<String>,
-    result: &'a RunOutput,
-}
-
-impl CellReport<'_> {
-    fn text(&self, lead: Vec<String>, trailer: Vec<String>) -> String {
-        let mut parts = vec![format!("Cell: {}", self.cell)];
-        parts.extend(self.notice.clone());
-        parts.extend(lead);
-        parts.extend(output_sections(self.result));
-        parts.extend(trailer);
-        parts.join("\n\n")
-    }
-
-    /// `blocks` (e.g. the image), then one text block: notice, `lead`, the
-    /// cell's output, `trailer`.
-    fn success(
-        &self,
-        mut blocks: Vec<ContentBlock>,
-        lead: Vec<String>,
-        trailer: Vec<String>,
-    ) -> CallToolResult {
-        blocks.push(ContentBlock::text(self.text(lead, trailer)));
-        CallToolResult::success(blocks)
-    }
-
-    /// The id, the notice, the cell's output, then what went wrong, so the
-    /// explanation is never buried.
-    fn failure(&self, summary: String) -> CallToolResult {
-        error_result(self.text(vec![], vec![summary]))
-    }
-}
-
-/// What happened to a cell that didn't succeed.
-fn failure_summary(name: &str, result: &RunOutput) -> String {
-    match &result.outcome {
-        Outcome::Ok => unreachable!("failure_summary is only called for failures"),
-        Outcome::Error { traceback } => format!("--- error ---\n{traceback}"),
-        Outcome::Interrupted { cause, traceback } => {
-            let ending = match traceback {
-                Some(_) => "The cell stopped with the error below.",
-                None => "The cell caught the interrupt and returned normally.",
-            };
-            let mut s = format!(
-                "Execution interrupted: an interrupt was requested because {} (SIGINT, \
-                 raising KeyboardInterrupt in the cell). {ending} Any svg() output was \
-                 discarded. Board '{name}' is still alive and keeps its Python state, \
-                 including anything the cell changed before and after the interrupt.",
-                cause.describe()
-            );
-            if let Some(tb) = traceback {
-                s.push_str(&format!("\n--- error ---\n{tb}"));
-            }
-            s
-        }
-        Outcome::Killed {
-            cause,
-            grace,
-            delivered: true,
-        } => format!(
-            "Execution killed: {}; the cell was sent SIGINT and did not stop within {}s, \
-             so its worker process group was killed (SIGKILL). Board '{name}' lost all of \
-             its Python state; the next call starts a fresh interpreter.",
-            cause.describe(),
-            grace.as_secs_f64()
-        ),
-        Outcome::Killed {
-            cause,
-            grace,
-            delivered: false,
-        } => format!(
-            "Execution killed: {} while the cell was still being sent to its worker, which \
-             had stopped reading; it was sent SIGINT and still took no more of the cell \
-             within {}s, so its worker process group was killed (SIGKILL). The cell never \
-             started. Board '{name}' lost all of its Python state; the next call starts a \
-             fresh interpreter.",
-            cause.describe(),
-            grace.as_secs_f64()
-        ),
-        Outcome::Crashed { status } => format!(
-            "The Python worker for board '{name}' exited unexpectedly ({status}). All of \
-             the board's Python state is lost; the next call starts a fresh interpreter."
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::{Captured, InterruptCause};
+    use crate::exec::{Captured, InterruptCause, Outcome, RunOutput};
 
     fn output(outcome: Outcome) -> RunOutput {
         RunOutput {
@@ -1085,6 +1723,8 @@ mod tests {
             stdout: Captured::default(),
             stderr: Captured::default(),
             svg: None,
+            outputs: Vec::new(),
+            notices: Vec::new(),
             restarted: None,
             elapsed: Duration::ZERO,
         }
@@ -1093,6 +1733,7 @@ mod tests {
     #[test]
     fn undelivered_kill_does_not_blame_the_cell() {
         let text = failure_summary(
+            "board",
             "b",
             &output(Outcome::Killed {
                 cause: InterruptCause::Deadline(Duration::from_secs(3)),
@@ -1102,6 +1743,7 @@ mod tests {
         );
         assert!(text.contains("still being sent to its worker"), "{text}");
         assert!(text.contains("never started"), "{text}");
+        assert!(text.contains("Board 'b' lost"), "{text}");
         assert!(!text.contains("ignored"), "{text}");
         assert!(!text.contains("did not stop"), "{text}");
     }
@@ -1109,6 +1751,7 @@ mod tests {
     #[test]
     fn delivered_kill_says_the_cell_did_not_stop() {
         let text = failure_summary(
+            "notebook",
             "b",
             &output(Outcome::Killed {
                 cause: InterruptCause::Request,
@@ -1118,12 +1761,16 @@ mod tests {
         );
         assert!(text.contains("an interrupt was requested"), "{text}");
         assert!(text.contains("did not stop within 2s"), "{text}");
-        assert!(text.contains("lost all of its Python state"), "{text}");
+        assert!(
+            text.contains("Notebook 'b' lost all of its Python state"),
+            "{text}"
+        );
     }
 
     #[test]
     fn interrupted_with_a_traceback_includes_it() {
         let text = failure_summary(
+            "board",
             "b",
             &output(Outcome::Interrupted {
                 cause: InterruptCause::Cancelled,
@@ -1146,13 +1793,10 @@ mod tests {
         result.stdout.text = "printed".into();
         let report = CellReport {
             cell: "b#4",
-            notice: namespace_notice(
-                "b",
-                result.restarted.as_ref(),
-                NotebookState::default(),
-                None,
-            ),
+            notice: namespace_notice("board", "b", result.restarted.as_ref(), None, 0, None),
             result: &result,
+            outputs: &[],
+            notices: vec![],
         };
         let r = report.failure("SVG render failed: boom".into());
         let v = serde_json::to_value(&r).unwrap();
@@ -1165,6 +1809,20 @@ mod tests {
         assert!(text.contains("--- stdout ---\nprinted"), "{text}");
         assert!(text.ends_with("SVG render failed: boom"), "{text}");
         assert_eq!(v["isError"], true);
+    }
+
+    #[test]
+    fn fresh_notices_say_why() {
+        for (why, says) in [
+            (Fresh::Start, "scry was restarted"),
+            (Fresh::Closed, "notebook_close"),
+            (Fresh::Requested, "restart: true"),
+        ] {
+            let text = namespace_notice("notebook", "n", None, Some(why), 3, None).unwrap();
+            assert!(text.contains(says), "{text}");
+        }
+        assert!(namespace_notice("notebook", "n", None, Some(Fresh::Start), 0, None).is_none());
+        assert!(namespace_notice("notebook", "n", None, None, 3, None).is_none());
     }
 
     #[tokio::test]

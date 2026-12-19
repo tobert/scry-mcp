@@ -20,7 +20,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::process::Command;
 
 type Client = RunningService<RoleClient, rmcp::model::ClientConfig>;
 
@@ -163,6 +162,9 @@ fn entry(notebook: &str, cell: u64) -> CellEntry {
         new_namespace: cell == 1,
         restart_reason: None,
         sandbox: true,
+        loadout: Some("svg".into()),
+        tool: Some("whiteboard".into()),
+        outputs: Vec::new(),
         started_at: now,
         finished_at: now,
         duration_ms: 0,
@@ -925,7 +927,7 @@ async fn serve_archives_under_xdg_state_home_keyed_by_socket_path() {
     let mut expected = Vec::new();
     for d in [&a_dir, &b_dir] {
         let socket = d.join("mcp.sock");
-        let mut cmd = Command::new(BIN);
+        let mut cmd = scry_command();
         cmd.arg("serve")
             .arg("--socket")
             .arg(&socket)
@@ -972,7 +974,7 @@ async fn stdio_has_no_archive_unless_asked() {
     std::fs::create_dir(&state_home).unwrap();
     for with_dir in [false, true] {
         let state = tmp.path().join("stdio-state");
-        let mut cmd = Command::new(BIN);
+        let mut cmd = scry_command();
         cmd.arg("stdio")
             .env("XDG_STATE_HOME", &state_home)
             .env("RUST_LOG", "warn");
@@ -1022,7 +1024,7 @@ async fn a_second_process_on_the_same_state_dir_is_refused_until_the_first_exits
     let state_arg = state.to_str().unwrap();
     let mut first = ServeProcess::start(&s1, &["--state-dir", state_arg]).await;
 
-    let mut cmd = Command::new(BIN);
+    let mut cmd = scry_command();
     cmd.arg("serve")
         .arg("--socket")
         .arg(&s2)
@@ -1039,7 +1041,7 @@ async fn a_second_process_on_the_same_state_dir_is_refused_until_the_first_exits
     // stdio is refused the same way.
     let out = tokio::time::timeout(
         SERVE_DEADLINE,
-        Command::new(BIN)
+        scry_command()
             .arg("stdio")
             .arg("--state-dir")
             .arg(&state)
@@ -1171,4 +1173,74 @@ async fn kill_9_mid_run_leaves_a_consistent_archive() {
         })
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+/// Cell logs written before loadouts (phase 2b: no `loadout`, `tool` or
+/// `outputs`) still load, and new entries carry them.
+#[test]
+fn cell_logs_from_before_loadouts_still_load() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    drop(Archive::open(&dir).unwrap());
+    let nb = dir.join("notebooks").join(encode_name("old"));
+    std::fs::create_dir_all(&nb).unwrap();
+    let mut old = serde_json::to_value(entry("old", 1)).unwrap();
+    for key in ["loadout", "tool", "outputs"] {
+        old.as_object_mut().unwrap().remove(key);
+    }
+    std::fs::write(nb.join("cells.jsonl"), format!("{old}\n")).unwrap();
+    let (archive, loaded) = reopen(&dir);
+    let h = loaded.notebooks["old"];
+    assert_eq!((h.cells, h.last_cell), (1, 1));
+    archive.append_cell(&entry("old", 2)).unwrap();
+    let log = read_log(&dir, "old");
+    assert!(log[0].get("loadout").is_none());
+    assert_eq!(log[1]["loadout"], "svg");
+    assert_eq!(log[1]["tool"], "whiteboard");
+    assert!(
+        log[1].get("outputs").is_none(),
+        "empty outputs aren't written"
+    );
+}
+
+/// Display outputs are written atomically under `outputs/`, and a name that
+/// would escape it is refused.
+#[test]
+fn display_outputs_are_saved_under_the_notebook() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    let (archive, _) = Archive::open(&dir).unwrap();
+    let paths = archive
+        .save_outputs(
+            "n/b",
+            &[
+                ("3-1.png".into(), b"png".as_slice()),
+                ("3-2.txt".into(), b"hi".as_slice()),
+            ],
+        )
+        .unwrap();
+    let out = dir
+        .join("notebooks")
+        .join(encode_name("n/b"))
+        .join("outputs");
+    assert_eq!(paths, [out.join("3-1.png"), out.join("3-2.txt")]);
+    assert_eq!(std::fs::read(&paths[1]).unwrap(), b"hi");
+    assert_eq!(archive.outputs_dir_path("n/b"), out);
+    for bad in ["../x.png", ".hidden", "a/b.png", ""] {
+        let err = archive
+            .save_outputs("n/b", &[(bad.into(), b"x".as_slice())])
+            .expect_err(bad);
+        assert!(
+            format!("{err:#}").contains("refusing to save an output named"),
+            "{bad}: {err:#}"
+        );
+    }
+    // A partial write left by a crash is cleaned up on the next start.
+    std::fs::write(out.join(".tmp.3-9.png.123"), b"partial").unwrap();
+    drop(archive);
+    let _ = reopen(&dir);
+    assert!(!out.join(".tmp.3-9.png.123").exists());
+    assert!(out.join("3-1.png").exists());
 }

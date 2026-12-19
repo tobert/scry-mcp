@@ -1,9 +1,39 @@
 # Scry MCP
 
-scry-mcp is an MCP built in rust with two tools: `whiteboard()` and `whiteboard_list()`. A
-whiteboard call includes python code for generating SVG, run in a per-board worker process. An
-optional `alt` parameter is embedded as `<desc>` in the SVG and as an iTXt Description chunk in
-the PNG.
+scry-mcp is an MCP built in rust: a Python notebook runtime with SVG boards. Tools (tools/list
+order): `notebook_close`, `python`, `whiteboard`, `whiteboard_list`. `python {notebook, code,
+loadout?, timeout_s?, restart?}` runs a cell Jupyter-style (last expression displayed, rich
+`display()`, `svg()` publishes the notebook's board) and returns `structuredContent` matching
+its declared `outputSchema` (`server::PythonResult`). `whiteboard` keeps its exact parameters
+and behavior (models know it) but is a cell on notebook `name` through the same path
+(`ScryServer::execute`); an optional `alt` parameter is embedded as `<desc>` in the SVG and
+as an iTXt Description chunk in the PNG.
+
+Loadouts (`src/loadout.rs`, built-ins in `loadouts/`, compiled in with `include_str!`) are
+directories that are also valid Agent Skills: `SKILL.md` (front matter `name`,
+`description`; docs for a model) + `loadout.toml` (preload, imports allowlist|open, allow,
+prelude, env, rlimits) + optional `prelude.py` and `examples/*.py`. Every built-in example is
+run by `tests/runtime.rs`; a new built-in needs examples and an entry in `BUILTINS`
+(a unit test compares it to the tree). User loadouts come from
+`$XDG_CONFIG_HOME/scry/loadouts` and `--loadouts DIR`, override by name (logged), and are
+validated strictly: a malformed one stops startup naming the file. `cli::probe_loadouts`
+starts one worker per loadout at startup (parallel) and records `Available` or
+`Unavailable(reason)`; unavailable loadouts stay listed with the reason, never hidden.
+Under the sandbox the allowlist is `allow` plus preload top-level names, and
+`imports = "open"` is refused (both in `LoadoutSet::status` and in
+`WorkerExecutor::check_spec`, so no caller can skip it). A notebook is bound to its loadout
+at creation (`Executor::notebook_loadout`); naming another is an error unless
+`restart: true`. Tests that spawn the binary use `common::scry_command()`, which points
+`XDG_CONFIG_HOME` at an empty path so the user's loadouts never leak in.
+
+Display (`src/worker/support.py` in the worker, `src/display.rs` in the server): the worker
+turns objects into MIME bundles (registered formatters, `_repr_mimebundle_`, IPython
+`_repr_*_`, `repr`) and sends them in the Done frame (bytes as base64); loadout preludes hook
+`__scry_post_cell__` (the `plot` loadout displays and closes figures there; Rust knows
+nothing about matplotlib). The server validates and renders SVG outputs, archives every
+output under `notebooks/<enc>/outputs/<cell>-<k>.<ext>`, and fits images to kaijutsu's
+inline budget (5 MiB per image, 12 MiB and 8 images per result; downscale or omit, always
+with a note naming the archived original).
 
 Run it with a verb: `scry-mcp stdio` serves MCP on stdin/stdout; `scry-mcp serve` serves
 MCP over Streamable HTTP at `/mcp` on a Unix socket (`--socket`, default
@@ -51,8 +81,8 @@ Both listeners run on `src/http_serve.rs`, our own accept loop (not `axum::serve
 connection task lives in a `JoinSet`, so `stop()` really closes keep-alive and SSE connections
 and `Drop` aborts them. Both verbs stop through one `cli::Runtime::shutdown` (gallery, then
 `Executor::shutdown`, then in-flight tool calls) on success, error and signals; keep `?` out
-of the span between `Runtime::start` and it. Whiteboard calls hold a per-board lock
-(`server::BoardOps`) from create to publish (and the cell log append), every post-execution
+of the span between `Runtime::start` and it. Cell calls (both tools) hold a per-notebook lock
+(`server::BoardOps`) from binding and create to publish (and the cell log append), every post-execution
 response goes through `CellReport`, and every response for a numbered cell goes through
 `ScryServer::conclude`, which logs it.
 
@@ -78,7 +108,7 @@ until kaijutsu's deployed builds move on. `tests/common` has `ServeProcess` and 
 HTTP/1.1 client (`http_unix`/`http_tcp`) for header-level tests.
 
 Python never runs in the server process; pyo3's `auto-initialize` is off, so an accidental
-`Python::attach` there panics. Each notebook (today, each whiteboard board) has its own worker
+`Python::attach` there panics. Each notebook has its own worker
 process: the hidden `scry-mcp worker` verb (`src/worker/`). The server talks to it through the
 `Executor` trait (`src/exec/mod.rs`), implemented by `WorkerExecutor`
 (`src/exec/worker_executor.rs`). Protocol frames (`src/exec/protocol.rs`) travel on a
@@ -105,6 +135,8 @@ but is not a security measure. Use virtual machines or containers for real isola
 replaces the notebook namespace's `__import__` with an allowlist check that delegates to the
 real importer, and stubs out open/exec/eval/compile/input/breakpoint. Nothing process-wide is
 touched, so libraries import normally. The tool description and server instructions state the
-posture, computed from config. Cells get `--exec-timeout` seconds (default 30) before SIGINT.
-`--max-workers` (default 16) caps notebooks.
+posture, computed from config, and `python`/`whiteboard` are annotated destructive and
+open-world exactly when the sandbox is off. Cells get `--exec-timeout` seconds (default 30;
+`python` may pass `timeout_s` up to 3600) before SIGINT. `--max-workers` (default 16) caps
+notebooks; `notebook_close` frees a slot.
 

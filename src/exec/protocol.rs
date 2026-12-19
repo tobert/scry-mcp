@@ -33,14 +33,29 @@ pub const KIND_LOG: u8 = 1;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToWorker {
-    /// First message on a fresh worker. The worker answers [`FromWorker::Ready`]
-    /// (or [`FromWorker::Fatal`] and exits).
-    Init { notebook: String, sandbox: bool },
+    /// First message on a fresh worker. The worker sets up the namespace
+    /// (sandbox, preloads, prelude) and answers [`FromWorker::Ready`] (or
+    /// [`FromWorker::Fatal`] and exits).
+    Init {
+        notebook: String,
+        sandbox: bool,
+        /// The loadout's name, for messages.
+        loadout: String,
+        /// `(module, alias)`, imported in order.
+        preload: Vec<(String, Option<String>)>,
+        /// The import allowlist under the sandbox (`None`: unrestricted,
+        /// only ever sent with `sandbox: false`).
+        allow: Option<Vec<String>>,
+        /// `(label, code)` run once after preloading.
+        prelude: Option<(String, String)>,
+    },
     /// Execute `code` in the notebook namespace after setting `globals`.
     Run {
         id: u64,
         code: String,
         globals: serde_json::Map<String, serde_json::Value>,
+        /// Names the cell in tracebacks: `<cell {label}>`.
+        label: String,
     },
 }
 
@@ -69,6 +84,97 @@ pub struct CellResult {
     /// The SVG passed to `svg()`, if the cell called it and succeeded.
     pub svg: Option<String>,
     pub error: Option<CellError>,
+    /// What the cell displayed, in order.
+    #[serde(default)]
+    pub outputs: Vec<DisplayItem>,
+    /// Messages for the model about this cell's outputs.
+    #[serde(default)]
+    pub notices: Vec<String>,
+}
+
+/// Why something was displayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayKind {
+    /// `display(obj)`, or the loadout's post-cell hook.
+    Display,
+    /// The value of the cell's last expression.
+    Result,
+}
+
+/// One displayed object, in every representation it offered (most
+/// specific first; `text/plain` last).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayItem {
+    pub kind: DisplayKind,
+    pub data: Vec<MimeData>,
+}
+
+impl DisplayItem {
+    pub fn get(&self, mime: &str) -> Option<&MimeData> {
+        self.data.iter().find(|d| d.mime == mime)
+    }
+}
+
+/// One representation: text for text types, bytes for images.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MimeData {
+    pub mime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "base64_bytes"
+    )]
+    pub bytes: Option<Vec<u8>>,
+}
+
+impl MimeData {
+    pub fn text(mime: &str, text: impl Into<String>) -> Self {
+        Self {
+            mime: mime.into(),
+            text: Some(text.into()),
+            bytes: None,
+        }
+    }
+
+    pub fn bytes(mime: &str, bytes: Vec<u8>) -> Self {
+        Self {
+            mime: mime.into(),
+            text: None,
+            bytes: Some(bytes),
+        }
+    }
+
+    /// The payload's size in bytes.
+    pub fn len(&self) -> usize {
+        self.text.as_ref().map_or(0, String::len) + self.bytes.as_ref().map_or(0, Vec::len)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Image bytes travel as base64 strings inside the JSON frames.
+mod base64_bytes {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(b) => s.serialize_str(&STANDARD.encode(b)),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+        let s: Option<String> = Option::deserialize(d)?;
+        s.map(|s| STANDARD.decode(s).map_err(serde::de::Error::custom))
+            .transpose()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +274,10 @@ mod tests {
             encode_msg(&ToWorker::Init {
                 notebook: "n".into(),
                 sandbox: true,
+                loadout: "svg".into(),
+                preload: vec![("numpy".into(), Some("np".into()))],
+                allow: Some(vec!["numpy".into()]),
+                prelude: None,
             })
             .unwrap(),
         );
@@ -194,6 +304,22 @@ mod tests {
             assert_eq!(read_frame(&mut r).await.unwrap().unwrap().0, KIND_MSG);
             assert_eq!(read_frame(&mut r).await.unwrap(), None);
         });
+    }
+
+    #[test]
+    fn display_bytes_travel_as_base64() {
+        let item = DisplayItem {
+            kind: DisplayKind::Result,
+            data: vec![
+                MimeData::bytes("image/png", vec![0, 159, 255]),
+                MimeData::text("text/plain", "x"),
+            ],
+        };
+        let json = serde_json::to_value(&item).unwrap();
+        assert_eq!(json["data"][0]["bytes"], "AJ//");
+        assert!(json["data"][0].get("text").is_none());
+        let back: DisplayItem = serde_json::from_value(json).unwrap();
+        assert_eq!(back, item);
     }
 
     #[test]

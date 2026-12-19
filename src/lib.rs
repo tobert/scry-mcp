@@ -16,10 +16,12 @@ compile_error!(
 pub mod archive;
 pub mod board;
 pub mod cli;
+pub mod display;
 pub mod error;
 pub mod exec;
 pub mod gallery;
 pub mod http_serve;
+pub mod loadout;
 pub mod mcp_http;
 pub mod render;
 pub mod server;

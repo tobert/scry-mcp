@@ -1,0 +1,7 @@
+preload = ["numpy as np", "scipy", "sympy as sp", "networkx as nx", "pandas as pd"]
+imports = "allowlist"
+allow = [
+    "numpy", "scipy", "sympy", "networkx", "pandas", "math", "cmath", "random",
+    "statistics", "fractions", "decimal", "json", "re", "itertools", "functools",
+    "collections", "datetime", "io", "string", "textwrap", "dataclasses", "operator",
+]

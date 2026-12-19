@@ -14,7 +14,6 @@ use scry_mcp::gallery::{APP_JS, BoundGallery, GallerySpec, PAGE_CSP, RunningGall
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
-use tokio::process::Command;
 
 const SCRIPTED_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><script>alert(document.cookie)</script><rect width="4" height="4"/></svg>"#;
 
@@ -317,7 +316,7 @@ fn gallery_line(text: &str) -> String {
 #[tokio::test]
 async fn stdio_with_tcp_gallery_reports_a_working_url() {
     let _wd = Watchdog::new(WATCHDOG);
-    let mut cmd = Command::new(BIN);
+    let mut cmd = scry_command();
     cmd.args(["stdio", "--gallery", "tcp:127.0.0.1:0"])
         .env("RUST_LOG", "warn");
     let (transport, _stderr) = TokioChildProcess::builder(cmd)
@@ -602,7 +601,7 @@ async fn stdio_unix_gallery_is_cleaned_up_on_signals() {
     for sig in [libc::SIGTERM, libc::SIGINT] {
         let dir = private_dir();
         let gsock = dir.path().join("gallery.sock");
-        let mut cmd = Command::new(BIN);
+        let mut cmd = scry_command();
         cmd.arg("stdio")
             .arg("--gallery")
             .arg(format!("unix:{}", gsock.display()))
@@ -643,7 +642,7 @@ async fn stdio_unix_gallery_is_cleaned_up_when_the_session_fails() {
     let dir = private_dir();
     let gsock = dir.path().join("gallery.sock");
     let (stdin_r, stdin_w) = std::io::pipe().unwrap();
-    let mut child = Command::new(BIN)
+    let mut child = scry_command()
         .arg("stdio")
         .arg("--gallery")
         .arg(format!("unix:{}", gsock.display()))

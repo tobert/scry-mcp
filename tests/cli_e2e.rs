@@ -10,7 +10,6 @@ use rmcp::model::ProtocolVersion;
 use rmcp::transport::TokioChildProcess;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::process::Command;
 
 /// Bound every child interaction so a regression (e.g. bare `scry-mcp`
 /// starting an MCP server and waiting on stdin) fails instead of hanging.
@@ -19,7 +18,7 @@ const DEADLINE: Duration = Duration::from_secs(30);
 #[tokio::test]
 async fn stdio_verb_serves_mcp() {
     let _wd = Watchdog::new(WATCHDOG);
-    let mut cmd = Command::new(BIN);
+    let mut cmd = scry_command();
     cmd.arg("stdio").env("RUST_LOG", "warn");
     let (transport, _stderr) = TokioChildProcess::builder(cmd)
         .stderr(Stdio::inherit())
@@ -41,7 +40,10 @@ async fn stdio_verb_serves_mcp() {
             .into_iter()
             .map(|t| t.name.into_owned())
             .collect();
-        assert_eq!(names, ["whiteboard", "whiteboard_list"]);
+        assert_eq!(
+            names,
+            ["notebook_close", "python", "whiteboard", "whiteboard_list"]
+        );
 
         let result = to_json(
             &client
@@ -74,7 +76,7 @@ async fn bare_invocation_prints_help_and_fails() {
     // the deadline fails the test instead of EOF quietly ending the session.
     // `wait_with_output` would close stdin first, so hold our end open
     // explicitly until the child has exited.
-    let mut child = Command::new(BIN)
+    let mut child = scry_command()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -162,7 +164,7 @@ impl<T> Drop for AbortOnDrop<T> {
 #[tokio::test]
 async fn workers_die_when_the_server_is_killed() {
     let _wd = Watchdog::new(WATCHDOG);
-    let mut cmd = Command::new(BIN);
+    let mut cmd = scry_command();
     // Unsandboxed so the busy cell can say it is running by creating a file.
     cmd.args(["stdio", "--exec-timeout", "600", "--no-sandbox"])
         .env("RUST_LOG", "warn");
@@ -244,7 +246,7 @@ async fn workers_die_when_the_server_is_killed() {
 #[tokio::test]
 async fn worker_verb_refuses_to_run_without_the_server() {
     let _wd = Watchdog::new(WATCHDOG);
-    let output = Command::new(BIN)
+    let output = scry_command()
         .arg("worker")
         .stdin(Stdio::null())
         .kill_on_drop(true)
@@ -267,7 +269,7 @@ async fn worker_verb_refuses_to_run_without_the_server() {
 #[tokio::test]
 async fn stdio_session_end_stops_busy_workers() {
     let _wd = Watchdog::new(WATCHDOG);
-    let mut cmd = Command::new(BIN);
+    let mut cmd = scry_command();
     cmd.args(["stdio", "--exec-timeout", "600", "--no-sandbox"])
         .env("RUST_LOG", "scry_mcp=info");
     let (transport, stderr) = TokioChildProcess::builder(cmd)
@@ -324,4 +326,98 @@ async fn stdio_session_end_stops_busy_workers() {
     assert!(log.contains("shutting down"), "{log}");
     assert!(log.contains("worker killed by signal 9"), "{log}");
     assert!(!log.contains("still busy"), "{log}");
+}
+
+/// Run `scry-mcp <args>` expecting it to refuse to start; its stderr.
+async fn startup_error(args: &[&str], config_home: Option<&std::path::Path>) -> String {
+    let mut cmd = scry_command();
+    cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
+    if let Some(c) = config_home {
+        cmd.env("XDG_CONFIG_HOME", c);
+    }
+    let output = tokio::time::timeout(DEADLINE, cmd.output())
+        .await
+        .expect("scry-mcp must exit promptly")
+        .expect("run scry-mcp");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!output.status.success(), "{args:?} must fail: {stderr}");
+    stderr
+}
+
+/// A malformed, unknown or unusable loadout stops startup, naming what's
+/// wrong (crash > a silently missing loadout).
+#[tokio::test]
+async fn bad_loadouts_stop_startup_with_the_reason() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let bad = dir.path().join("bad");
+    std::fs::create_dir_all(bad.join("oops")).unwrap();
+    std::fs::write(
+        bad.join("oops/SKILL.md"),
+        "---\nname: oops\ndescription: x\n---\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bad.join("oops/loadout.toml"),
+        "preload = [\"json\"]\nimprts = \"open\"\n",
+    )
+    .unwrap();
+    let bad_dir = bad.to_str().unwrap();
+    let err = startup_error(&["stdio", "--loadouts", bad_dir], None).await;
+    let toml = bad.join("oops/loadout.toml");
+    assert!(
+        err.contains(toml.to_str().unwrap()),
+        "names the file: {err}"
+    );
+    assert!(err.contains("imprts"), "{err}");
+
+    // The same mistake in $XDG_CONFIG_HOME/scry/loadouts.
+    let config = dir.path().join("config");
+    std::fs::create_dir_all(config.join("scry")).unwrap();
+    std::os::unix::fs::symlink(&bad, config.join("scry/loadouts")).unwrap();
+    let err = startup_error(&["stdio"], Some(&config)).await;
+    assert!(err.contains("imprts"), "{err}");
+
+    let missing = dir.path().join("missing");
+    let err = startup_error(&["stdio", "--loadouts", missing.to_str().unwrap()], None).await;
+    assert!(err.contains(missing.to_str().unwrap()), "{err}");
+
+    let err = startup_error(&["stdio", "--default-loadout", "nope"], None).await;
+    assert!(
+        err.contains("--default-loadout nope: no such loadout") && err.contains("svg"),
+        "{err}"
+    );
+
+    // Under the sandbox, `open` can't be the default; and a default whose
+    // preload can't import is refused with the import error.
+    let err = startup_error(&["stdio", "--default-loadout", "open"], None).await;
+    assert!(err.contains("--no-sandbox"), "{err}");
+    let broken = dir.path().join("broken");
+    std::fs::create_dir_all(broken.join("gone")).unwrap();
+    std::fs::write(
+        broken.join("gone/SKILL.md"),
+        "---\nname: gone\ndescription: Missing module.\n---\n",
+    )
+    .unwrap();
+    std::fs::write(
+        broken.join("gone/loadout.toml"),
+        "preload = [\"scry_no_such_module_xyz\"]\n",
+    )
+    .unwrap();
+    let err = startup_error(
+        &[
+            "stdio",
+            "--loadouts",
+            broken.to_str().unwrap(),
+            "--default-loadout",
+            "gone",
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        err.contains("default loadout gone is unavailable")
+            && err.contains("scry_no_such_module_xyz"),
+        "{err}"
+    );
 }

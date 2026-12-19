@@ -18,6 +18,10 @@
 //!     v000001.json             metadata; written last, so it commits the version
 //!   notebooks/<enc(notebook)>/
 //!     cells.jsonl              one JSON object per cell, appended
+//!     outputs/<cell>-<k>.<ext> what cell <cell> displayed, item <k>, one
+//!                              file per representation (png, jpg, svg,
+//!                              md, tex, json, html, txt); `.svg.png` is
+//!                              scry's rendering of an SVG output
 //! ```
 //!
 //! Durability: files are written to a temporary name, fsynced, and renamed
@@ -37,7 +41,7 @@
 //! Nothing is ever deleted. To prune, stop scry and delete files yourself.
 
 use crate::board::{Board, Snapshot};
-use crate::exec::{Captured, Outcome};
+use crate::exec::{Captured, DisplayKind, Outcome};
 use crate::socket::{self, CreateMissing};
 use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
@@ -63,6 +67,8 @@ pub const BOARDS_DIR: &str = "boards";
 pub const NOTEBOOKS_DIR: &str = "notebooks";
 /// A notebook's cell log, in `notebooks/<enc>/`.
 pub const CELL_LOG: &str = "cells.jsonl";
+/// A notebook's display outputs, in `notebooks/<enc>/`.
+pub const OUTPUTS_DIR: &str = "outputs";
 /// Temporary files start with this; encoded names never do.
 const TMP_PREFIX: &str = ".tmp.";
 /// Earlier versions kept in memory per board (the gallery's history). The
@@ -197,7 +203,7 @@ pub struct SavedVersion {
 }
 
 /// How a cell ended, as logged. The first six are the executor's outcomes.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CellStatus {
     Ok,
@@ -248,6 +254,32 @@ pub struct BoardRef {
     pub version: u64,
 }
 
+/// A display output a cell produced, as logged: where its file is.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OutputRef {
+    /// Which displayed object (1-based, in display order).
+    pub index: usize,
+    pub kind: DisplayKind,
+    pub mime: String,
+    /// Relative to the notebook's directory (`outputs/3-1.png`); `None` if
+    /// this instance has no archive or the file couldn't be saved.
+    pub file: Option<String>,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// scry's PNG rendering of the item's SVG, not something the cell made.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rendered: bool,
+    /// `text/plain` up to [`LOGGED_TEXT`] bytes, for reading the log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// Longest `text/plain` copied into a cell entry (the file has all of it).
+pub const LOGGED_TEXT: usize = 4096;
+
 /// One line of a cell log.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CellEntry {
@@ -278,6 +310,16 @@ pub struct CellEntry {
     /// Why the previous worker died, if this cell's run restarted it.
     pub restart_reason: Option<String>,
     pub sandbox: bool,
+    /// The notebook's loadout. (Absent in logs from before loadouts: those
+    /// cells ran on the stdlib set the `svg` loadout has now.)
+    #[serde(default)]
+    pub loadout: Option<String>,
+    /// The tool that ran the cell (`python`, `whiteboard`).
+    #[serde(default)]
+    pub tool: Option<String>,
+    /// What the cell displayed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<OutputRef>,
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
     pub duration_ms: u64,
@@ -547,6 +589,44 @@ impl Archive {
             .join(CELL_LOG)
     }
 
+    /// Where notebook `name`'s display outputs are (or will be).
+    pub fn outputs_dir_path(&self, notebook: &str) -> PathBuf {
+        self.root
+            .join(NOTEBOOKS_DIR)
+            .join(encode_name(notebook))
+            .join(OUTPUTS_DIR)
+    }
+
+    /// Durably save display output files for `notebook`, named by the
+    /// caller (`<cell>-<k>.<ext>`; never reused, since cell numbers only
+    /// grow). Returns their paths. All of them are durable before this
+    /// returns, so a cell entry written afterwards never points at a file
+    /// that isn't there.
+    pub fn save_outputs(
+        &self,
+        notebook: &str,
+        files: &[(String, &[u8])],
+    ) -> anyhow::Result<Vec<PathBuf>> {
+        let enc = encode_name(notebook);
+        let notebooks_path = self.root.join(NOTEBOOKS_DIR);
+        let nb_path = notebooks_path.join(&enc);
+        let out_path = nb_path.join(OUTPUTS_DIR);
+        let notebooks = ensure_dir_at(&self.dir, NOTEBOOKS_DIR, &notebooks_path)?;
+        let nb = ensure_dir_at(&notebooks, &enc, &nb_path)?;
+        let dir = ensure_dir_at(&nb, OUTPUTS_DIR, &out_path)?;
+        let mut paths = Vec::with_capacity(files.len());
+        for (name, bytes) in files {
+            if name.is_empty() || name.contains('/') || name.starts_with('.') {
+                bail!("refusing to save an output named {name:?}");
+            }
+            let path = out_path.join(name);
+            write_atomic(&dir, name, bytes, &path)?;
+            paths.push(path);
+        }
+        fsync_dir(&dir, &out_path)?;
+        Ok(paths)
+    }
+
     /// Where board `name`'s versions are (or will be).
     pub fn board_dir_path(&self, board: &str) -> PathBuf {
         self.root.join(BOARDS_DIR).join(encode_name(board))
@@ -714,6 +794,20 @@ impl Archive {
             for name in list_dir(&dir, &nb_path)? {
                 if name.starts_with(TMP_PREFIX) {
                     remove_partial(&dir, &name, &nb_path)?;
+                }
+            }
+            let out_path = nb_path.join(OUTPUTS_DIR);
+            match open_dir_at(&dir, OUTPUTS_DIR) {
+                Ok(out) => {
+                    for name in list_dir(&out, &out_path)? {
+                        if name.starts_with(TMP_PREFIX) {
+                            remove_partial(&out, &name, &out_path)?;
+                        }
+                    }
+                }
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("cannot open {}", out_path.display()));
                 }
             }
             if let Some((name, history)) = scan_cell_log(&dir, &enc, &nb_path)? {
