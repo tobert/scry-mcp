@@ -312,6 +312,12 @@ impl Runtime {
             gallery.stop().await;
         }
         let report = self.executor.shutdown(within).await;
+        if !report.abandoned.is_empty() {
+            tracing::error!(
+                "workers SIGKILLed but not confirmed reaped (stuck in the kernel?): {}",
+                report.abandoned.join(", ")
+            );
+        }
         if report.unfinished.is_empty() {
             tracing::info!("stopped {} Python worker(s)", report.closed.len());
         } else {

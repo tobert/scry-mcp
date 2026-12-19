@@ -8,6 +8,8 @@
 //!
 //! The server process never initializes Python itself.
 
+#[cfg(test)]
+mod hooks;
 pub mod protocol;
 mod spawner;
 mod worker_executor;
@@ -325,14 +327,20 @@ impl fmt::Display for ExecError {
 
 impl std::error::Error for ExecError {}
 
-/// What [`Executor::shutdown`] did.
+/// What [`Executor::shutdown`] did. Each notebook is in exactly one list.
 #[derive(Debug, Clone, Default)]
 pub struct ShutdownReport {
     /// Notebooks whose workers are confirmed stopped and reaped (or were
-    /// already dead).
+    /// already dead and reaped).
     pub closed: Vec<String>,
-    /// Notebooks still busy when the time ran out. Their workers die with
-    /// the process (`PR_SET_PDEATHSIG`).
+    /// Notebooks with a worker that was SIGKILLed but is not confirmed
+    /// reaped: it didn't exit within [`REAP_TIMEOUT`] (stuck in the
+    /// kernel; a background task keeps waiting for it), or waiting for it
+    /// failed. Their names stay reserved until it is reaped.
+    pub abandoned: Vec<String>,
+    /// Notebooks still busy when the time ran out, or whose worker was
+    /// still being forked. Their workers die with the process
+    /// (`PR_SET_PDEATHSIG`).
     pub unfinished: Vec<String>,
 }
 
@@ -394,14 +402,24 @@ pub trait Executor: Send + Sync {
     /// name again fails the same way until teardown is done. An in-flight
     /// cell is allowed to finish first. Teardown runs on its own: dropping
     /// this future stops the waiting, not the drop.
+    ///
+    /// The name and slot are released only once every worker the notebook
+    /// had is confirmed reaped. If one is stuck in the kernel past
+    /// [`REAP_TIMEOUT`] after SIGKILL, this returns anyway (logging an
+    /// error), and the name stays reserved ([`ExecError::Closing`]) until a
+    /// background task reaps it.
     fn drop_notebook<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, Result<bool, ExecError>>;
 
     /// Stop everything, within `within`: refuse new calls
     /// ([`ExecError::ShuttingDown`]), skip queued ones, abandon workers that
-    /// are still starting, interrupt running cells (SIGINT, then SIGKILL
+    /// are still starting or still being forked (a fork that outlasts
+    /// `within` is reported unfinished; its child is killed and reaped when
+    /// the fork returns), interrupt running cells (SIGINT, then SIGKILL
     /// after the grace period, as for a deadline:
     /// [`InterruptCause::Shutdown`]; the grace period is cut short to end
-    /// by `within / 2`), then kill and reap every worker. Call it while the
-    /// runtime is still running. Idempotent.
+    /// by `within / 2`), then kill and reap every worker. Only confirmed
+    /// reaps are reported closed; see [`ShutdownReport`]. Call it while the
+    /// runtime is still running. Idempotent: a notebook left abandoned
+    /// stays abandoned in later reports until its worker is reaped.
     fn shutdown(&self, within: Duration) -> BoxFuture<'_, ShutdownReport>;
 }

@@ -14,6 +14,7 @@ compile_error!(
 );
 
 pub mod archive;
+pub mod authority;
 pub mod board;
 pub mod cli;
 pub mod display;

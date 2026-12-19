@@ -17,7 +17,8 @@
 //! Limits: an optional cap on open connections (past it, the loop stops
 //! accepting until one closes; the kernel backlog holds the rest) and a
 //! header read timeout, which in hyper also bounds how long an idle
-//! keep-alive connection waits for its next request.
+//! keep-alive connection waits for its next request (both are tested in
+//! `tests/gallery_http.rs`).
 
 use crate::socket::PeerCred;
 use axum::Router;
@@ -291,4 +292,86 @@ async fn run(
         }
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::get;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Signals when dropped: the handler's future was torn down.
+    struct DropFlag(Option<tokio::sync::oneshot::Sender<()>>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    /// A request whose handler never finishes doesn't hold `stop` past its
+    /// grace period: the connection is aborted (and counted), the handler
+    /// future is dropped, and the client sees the connection close.
+    #[tokio::test]
+    async fn stop_aborts_a_request_that_never_finishes() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+        let hooks = Arc::new(std::sync::Mutex::new(Some((started_tx, dropped_tx))));
+        let router = Router::new().route(
+            "/",
+            get(move || {
+                let hooks = hooks.clone();
+                async move {
+                    let (started, dropped) = hooks.lock().unwrap().take().expect("one request");
+                    let _flag = DropFlag(Some(dropped));
+                    let _ = started.send(());
+                    std::future::pending::<()>().await;
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = HttpServer::spawn(
+            Listener::Tcp(listener),
+            router,
+            Limits {
+                max_connections: None,
+                header_read_timeout: Duration::from_secs(10),
+            },
+            CancellationToken::new(),
+            "test",
+        );
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("the handler started")
+            .unwrap();
+
+        let report = tokio::time::timeout(
+            Duration::from_secs(5),
+            server.stop(Duration::from_millis(200)),
+        )
+        .await
+        .expect("stop() returned despite the unfinished request");
+        assert_eq!(report.aborted, 1, "{report:?}");
+        tokio::time::timeout(Duration::from_secs(1), dropped_rx)
+            .await
+            .expect("the handler future was dropped by the time stop() returned")
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(1), client.read(&mut buf))
+            .await
+            .expect("the client saw the connection end")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "no response for an aborted request");
+        assert!(
+            tokio::net::TcpStream::connect(addr).await.is_err(),
+            "the listener is closed"
+        );
+    }
 }
