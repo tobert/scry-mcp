@@ -1118,8 +1118,23 @@ async fn run_on(
 
 fn death_reason(outcome: &Outcome) -> Option<String> {
     match outcome {
-        Outcome::Killed { cause, grace } => Some(format!(
-            "its worker was killed (SIGKILL) after {} and the cell ignored SIGINT for {}s",
+        Outcome::Killed {
+            cause,
+            grace,
+            delivered: true,
+        } => Some(format!(
+            "its worker was killed (SIGKILL) after {} and the cell did not stop within {}s \
+             of SIGINT",
+            cause.describe(),
+            grace.as_secs_f64()
+        )),
+        Outcome::Killed {
+            cause,
+            grace,
+            delivered: false,
+        } => Some(format!(
+            "its worker was killed (SIGKILL) after {}: it had stopped reading, and took no \
+             more of the cell within {}s of SIGINT",
             cause.describe(),
             grace.as_secs_f64()
         )),
@@ -1286,6 +1301,7 @@ async fn drive_cell(
                 let outcome = Outcome::Killed {
                     cause: interrupted.expect("the grace period follows an interrupt"),
                     grace,
+                    delivered: sent == frame.len(),
                 };
                 return Ok(Some((outcome, stdout.finish(), stderr.finish(), None)));
             }

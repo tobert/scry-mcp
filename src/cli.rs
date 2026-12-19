@@ -106,6 +106,7 @@ impl ExecArgs {
         ServerOptions {
             exec_timeout: Duration::from_secs(self.exec_timeout),
             instance,
+            hook: None,
         }
     }
 }

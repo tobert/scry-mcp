@@ -9,6 +9,7 @@ use crate::render;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
+use futures_core::future::BoxFuture;
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
@@ -16,6 +17,7 @@ use rmcp::schemars;
 use rmcp::service::RequestContext;
 use rmcp::{RoleServer, ServerHandler};
 use rmcp::{tool, tool_handler, tool_router};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,12 +45,26 @@ pub struct WhiteboardParams {
 }
 
 /// Server settings that aren't part of the board store or the executor.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServerOptions {
     /// Deadline for each whiteboard cell.
     pub exec_timeout: Duration,
     /// Who else uses this instance; stated to models before they use it.
     pub instance: Instance,
+    /// Tests only: awaited at fixed points of every whiteboard call, so a
+    /// test can hold one call there while another proceeds.
+    #[doc(hidden)]
+    pub hook: Option<Hook>,
+}
+
+impl std::fmt::Debug for ServerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerOptions")
+            .field("exec_timeout", &self.exec_timeout)
+            .field("instance", &self.instance)
+            .field("hook", &self.hook.as_ref().map(|_| "<hook>"))
+            .finish()
+    }
 }
 
 impl Default for ServerOptions {
@@ -56,9 +72,24 @@ impl Default for ServerOptions {
         Self {
             exec_timeout: Duration::from_secs(30),
             instance: Instance::Stdio,
+            hook: None,
         }
     }
 }
+
+/// Where a whiteboard call awaits [`ServerOptions::hook`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookPoint {
+    /// The notebook exists (created by this call or an earlier one).
+    Created,
+    /// The SVG is rendered; the board is about to be updated.
+    BeforePublish,
+}
+
+/// A test hook: `(point, board, code)`.
+#[doc(hidden)]
+pub type Hook = Arc<dyn Fn(HookPoint, &str, &str) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// How many clients share this server's boards and Python state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +146,57 @@ pub struct ScryServer {
     state: SharedState,
     executor: Arc<dyn Executor>,
     options: ServerOptions,
+    /// Shared by every clone, so every client of the instance.
+    board_ops: Arc<BoardOps>,
+}
+
+/// One lock per board name, held for a whole whiteboard call. An entry lives
+/// only while someone holds or waits for its lock.
+#[derive(Default)]
+struct BoardOps {
+    locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+struct BoardOpGuard {
+    ops: Arc<BoardOps>,
+    name: String,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl BoardOps {
+    /// Wait (FIFO) for board `name`'s lock.
+    async fn lock(self: &Arc<Self>, name: &str) -> BoardOpGuard {
+        let lock = self
+            .locks
+            .lock()
+            .unwrap()
+            .entry(name.to_string())
+            .or_default()
+            .clone();
+        // Constructed before awaiting, so a waiter dropped mid-wait still
+        // cleans up the entry.
+        let mut op = BoardOpGuard {
+            ops: self.clone(),
+            name: name.to_string(),
+            lock: lock.clone(),
+            guard: None,
+        };
+        op.guard = Some(lock.lock_owned().await);
+        op
+    }
+}
+
+impl Drop for BoardOpGuard {
+    fn drop(&mut self) {
+        self.guard.take();
+        let mut locks = self.ops.locks.lock().unwrap();
+        // Ours plus the map's: nobody else holds or waits for it. Clones are
+        // only taken under this same mutex, so the count can't grow here.
+        if Arc::strong_count(&self.lock) == 2 {
+            locks.remove(&self.name);
+        }
+    }
 }
 
 /// One line on how Python is confined, computed from the executor's config
@@ -163,7 +245,93 @@ impl ScryServer {
             state,
             executor,
             options,
+            board_ops: Arc::default(),
         }
+    }
+
+    /// Make sure board `name` has a record (the notebook exists by now).
+    /// Returns whether this call made it.
+    async fn ensure_board(&self, name: &str, w: u32, h: u32) -> bool {
+        let mut boards = self.state.boards.write().await;
+        if boards.contains_key(name) {
+            return false;
+        }
+        let now = Utc::now();
+        boards.insert(
+            name.to_string(),
+            Board {
+                name: name.to_string(),
+                width: w,
+                height: h,
+                svg: String::new(),
+                png: Vec::new(),
+                alt: String::new(),
+                created_at: now,
+                updated_at: now,
+                history: Vec::new(),
+            },
+        );
+        true
+    }
+
+    /// Make `rendered` the board's current image, pushing the old one to
+    /// history. Called under the board's operation lock, after
+    /// [`Self::ensure_board`], so the record exists.
+    async fn publish(&self, name: &str, rendered: &Rendered, alt: &str, w: u32, h: u32) {
+        const MAX_HISTORY: usize = 50;
+        let mut boards = self.state.boards.write().await;
+        let board = boards
+            .get_mut(name)
+            .expect("the board record is created before its cell runs, under the same lock");
+        if !board.svg.is_empty() {
+            if board.history.len() >= MAX_HISTORY {
+                board.history.remove(0);
+            }
+            let old = Snapshot {
+                svg: std::mem::take(&mut board.svg),
+                png: std::mem::take(&mut board.png),
+                alt: std::mem::take(&mut board.alt),
+                timestamp: board.updated_at,
+            };
+            board.history.push(old);
+        }
+        board.svg = rendered.svg.clone();
+        board.png = rendered.png.clone();
+        board.alt = alt.to_string();
+        board.width = w;
+        board.height = h;
+        board.updated_at = Utc::now();
+    }
+
+    /// Write `<board>.png` and `<board>.svg` to the output dir, if there is
+    /// one (best effort: failures are logged and the paths left out).
+    async fn write_output_files(
+        &self,
+        name: &str,
+        rendered: &Rendered,
+    ) -> (Option<PathBuf>, Option<PathBuf>) {
+        let Some(dir) = self.state.output_dir.clone() else {
+            return (None, None);
+        };
+        let safe_name = sanitize_filename(name);
+        let png_file = dir.join(format!("{safe_name}.png"));
+        let svg_file = dir.join(format!("{safe_name}.svg"));
+        let (png, svg) = (rendered.png.clone(), rendered.svg.clone());
+        let written = tokio::task::spawn_blocking(move || {
+            let write = |path: PathBuf, bytes: &[u8]| match std::fs::write(&path, bytes) {
+                Ok(()) => Some(path),
+                Err(e) => {
+                    tracing::warn!("Failed to write {}: {e}", path.display());
+                    None
+                }
+            };
+            (write(png_file, &png), write(svg_file, svg.as_bytes()))
+        })
+        .await;
+        written.unwrap_or_else(|e| {
+            tracing::warn!("writing output files for board {name} crashed: {e}");
+            (None, None)
+        })
     }
 
     // The description is completed in `new()` with the sandbox posture and
@@ -182,197 +350,129 @@ impl ScryServer {
 
         // Validate inputs
         if let Err(msg) = validate_board_name(&name) {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
+            return Ok(error_result(msg));
         }
         if w == 0 || h == 0 {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "Width and height must be greater than zero",
-            )]));
+            return Ok(error_result("Width and height must be greater than zero"));
         }
         if w > 8192 || h > 8192 {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "Width and height must be at most 8192",
-            )]));
+            return Ok(error_result("Width and height must be at most 8192"));
         }
         const MAX_CODE_LEN: usize = 1_000_000; // 1 MB
         if code.len() > MAX_CODE_LEN {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+            return Ok(error_result(format!(
                 "Code too large ({} bytes, max {MAX_CODE_LEN})",
                 code.len()
-            ))]));
+            )));
         }
         const MAX_ALT_LEN: usize = 2000;
         if alt.len() > MAX_ALT_LEN {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+            return Ok(error_result(format!(
                 "Alt text too long ({} bytes, max {MAX_ALT_LEN})",
                 alt.len()
-            ))]));
+            )));
         }
+
+        // One whiteboard call per board at a time, across every client of
+        // this server: create, run, render, publish and file output happen
+        // under this lock, so boards change in the order cells ran and no
+        // result is lost to a half-set-up board. Waiters queue FIFO.
+        let ct = &context.ct;
+        let _board_op = tokio::select! {
+            biased;
+            _ = ct.cancelled() => return Ok(cancelled_before_running(&name)),
+            guard = self.board_ops.lock(&name) => guard,
+        };
 
         // Every board is a notebook with its own worker. Creating one that
-        // exists is the common case, not an error.
-        let is_new_board = match self.executor.create(&name).await {
-            Ok(()) => true,
-            Err(ExecError::AlreadyExists(_)) => false,
-            Err(e) => {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(
-                    e.to_string(),
-                )]));
-            }
+        // exists is the common case, not an error. Creation runs on its own
+        // (the executor detaches it), so a cancelled call stops waiting for
+        // it but the notebook still finishes starting and is used next time.
+        let created = tokio::select! {
+            biased;
+            _ = ct.cancelled() => return Ok(error_result(format!(
+                "Cancelled by the client while board '{name}' was starting its Python \
+                 worker. The cell did not run. The worker keeps starting and the next call \
+                 to the board uses it."
+            ))),
+            r = self.executor.create(&name) => r,
         };
-        if is_new_board {
-            let now = Utc::now();
-            self.state
-                .boards
-                .write()
-                .await
-                .entry(name.clone())
-                .or_insert_with(|| Board {
-                    name: name.clone(),
-                    width: w,
-                    height: h,
-                    svg: String::new(),
-                    png: Vec::new(),
-                    alt: String::new(),
-                    created_at: now,
-                    updated_at: now,
-                    history: Vec::new(),
-                });
+        match created {
+            Ok(()) | Err(ExecError::AlreadyExists(_)) => {}
+            Err(e) => return Ok(error_result(e.to_string())),
+        }
+        let new_record = self.ensure_board(&name, w, h).await;
+        if let Some(hook) = &self.options.hook {
+            hook(HookPoint::Created, &name, &code).await;
+        }
+        // An already-cancelled call never reaches the worker.
+        if ct.is_cancelled() {
+            return Ok(cancelled_before_running(&name));
         }
 
+        let hook_code = self.options.hook.as_ref().map(|_| code.clone());
         let request = RunRequest::new(code, self.options.exec_timeout)
             .with_global("WIDTH", w)
             .with_global("HEIGHT", h);
         // A client cancellation drops the run, which interrupts this cell
-        // (or skips it, if still queued behind another call to the board).
+        // (or skips it, if it hasn't been delivered yet).
         let run = tokio::select! {
-            r = self.executor.run(&name, request) => r,
-            _ = context.ct.cancelled() => {
+            biased;
+            _ = ct.cancelled() => {
                 tracing::info!(board = %name, "whiteboard call cancelled by the client");
-                return Ok(CallToolResult::error(vec![ContentBlock::text(
-                    "Cancelled by the client. If the cell was queued it will not run; if it \
-                     was running it was sent SIGINT and will be killed if it ignores that.",
-                )]));
+                return Ok(error_result(
+                    "Cancelled by the client. If the cell had not started it will not run; \
+                     if it was running it was sent SIGINT and will be killed if it ignores \
+                     that.",
+                ));
             }
+            r = self.executor.run(&name, request) => r,
         };
         let result = match run {
             Ok(r) => r,
-            Err(e) => {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(
-                    e.to_string(),
-                )]));
-            }
+            Err(e) => return Ok(error_result(e.to_string())),
         };
-        // Said first in every response after a restart, success or not.
-        let restart_note = restart_notice(&name, &result);
-        let with_note = |mut parts: Vec<String>| {
-            if let Some(note) = &restart_note {
-                parts.insert(0, note.clone());
-            }
-            parts.join("\n\n")
+        // From here on every response goes through `respond`, which puts
+        // the restart notice first and keeps the cell's output.
+        let report = CellReport {
+            board: &name,
+            result: &result,
         };
 
         if !result.outcome.is_ok() {
-            let text = with_note(vec![failure_report(&name, &result)]);
-            return Ok(CallToolResult::error(vec![ContentBlock::text(text)]));
+            return Ok(report.failure(failure_summary(&name, &result)));
         }
-
-        // If no SVG was produced, return stdout-only result
-        let svg_content = match result.svg.clone() {
-            Some(svg) => svg,
-            None => {
-                let mut parts = vec![String::from(
-                    "Code executed successfully but svg() was not called.",
-                )];
-                parts.extend(output_sections(&result));
-                if let Some(board) = self.state.boards.write().await.get_mut(&name) {
-                    board.updated_at = Utc::now();
-                }
-                return Ok(CallToolResult::success(vec![ContentBlock::text(
-                    with_note(parts),
-                )]));
+        let Some(svg) = result.svg.clone() else {
+            if let Some(board) = self.state.boards.write().await.get_mut(&name) {
+                board.updated_at = Utc::now();
             }
+            return Ok(report.success(
+                vec![],
+                vec!["Code executed successfully but svg() was not called.".into()],
+                vec![],
+            ));
         };
 
-        // Validate the SVG is well-formed XML before doing anything else with
-        // it. This catches model mistakes (unescaped &, `--` in comments,
-        // unclosed tags) with a clearer error than the renderer would give.
-        if let Err(e) = render::validate_xml(&svg_content) {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                e.to_string(),
-            )]));
-        }
-
-        // Inject <desc> into the SVG so the alt text travels with the asset.
-        let final_svg = if alt.is_empty() {
-            svg_content
-        } else {
-            match render::inject_svg_desc(&svg_content, &alt) {
-                Ok(s) => s,
-                Err(e) => {
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(
-                        e.to_string(),
-                    )]));
-                }
-            }
+        // Validation, <desc>, rasterizing and PNG metadata are CPU-bound:
+        // off the async threads. (resvg has no complexity budget of its own;
+        // the 8192px cap bounds the pixmap, not the work. See README.)
+        let rendered = {
+            let alt = alt.clone();
+            tokio::task::spawn_blocking(move || render_board(svg, &alt)).await
         };
-
-        // Render SVG to PNG
-        let png_bytes = match render::svg_to_png(&final_svg) {
-            Ok(png) => png,
+        let rendered = match rendered {
+            Ok(Ok(r)) => r,
+            Ok(Err(msg)) => return Ok(report.failure(msg)),
             Err(e) => {
-                // Render errors are also tool-level so the model can fix its SVG
-                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                    "SVG render failed: {e}"
-                ))]));
+                return Ok(report.failure(format!("SVG rendering crashed: {e}")));
             }
         };
 
-        // Inject PNG iTXt Description chunk so the alt text rides along in
-        // image metadata too (visible in `exiftool`, screen readers, etc.).
-        let png_bytes = if alt.is_empty() {
-            png_bytes
-        } else {
-            render::inject_png_itxt(&png_bytes, "Description", &alt)
-        };
-
-        let png_base64 = BASE64.encode(&png_bytes);
-
-        // Clone bytes for file output before the board lock takes ownership
-        let png_for_file = if self.state.output_dir.is_some() {
-            Some(png_bytes.clone())
-        } else {
-            None
-        };
-
-        // Store results in board (board always exists — created in get-or-create above)
-        let now = Utc::now();
-        {
-            let mut boards = self.state.boards.write().await;
-            if let Some(board) = boards.get_mut(&name) {
-                if !board.svg.is_empty() {
-                    const MAX_HISTORY: usize = 50;
-                    if board.history.len() >= MAX_HISTORY {
-                        board.history.remove(0);
-                    }
-                    board.history.push(Snapshot {
-                        svg: board.svg.clone(),
-                        png: board.png.clone(),
-                        alt: board.alt.clone(),
-                        timestamp: board.updated_at,
-                    });
-                }
-                board.svg = final_svg.clone();
-                board.png = png_bytes;
-                board.alt = alt.clone();
-                board.width = w;
-                board.height = h;
-                board.updated_at = now;
-            }
+        if let (Some(hook), Some(code)) = (&self.options.hook, &hook_code) {
+            hook(HookPoint::BeforePublish, &name, code).await;
         }
-
-        // Broadcast event
-        let event_type = if is_new_board {
+        self.publish(&name, &rendered, &alt, w, h).await;
+        let event_type = if new_record {
             BoardEventType::Created
         } else {
             BoardEventType::Updated
@@ -381,34 +481,7 @@ impl ScryServer {
             board_name: name.clone(),
             event_type,
         });
-
-        // Write files to output_dir if configured (best-effort)
-        let mut png_path = None;
-        let mut svg_path = None;
-        if let Some(ref dir) = self.state.output_dir {
-            let safe_name = sanitize_filename(&name);
-            let png_file = dir.join(format!("{safe_name}.png"));
-            let svg_file = dir.join(format!("{safe_name}.svg"));
-            match std::fs::write(&png_file, png_for_file.as_ref().unwrap()) {
-                Ok(()) => png_path = Some(png_file),
-                Err(e) => tracing::warn!("Failed to write {}: {e}", png_file.display()),
-            }
-            match std::fs::write(&svg_file, &final_svg) {
-                Ok(()) => svg_path = Some(svg_file),
-                Err(e) => tracing::warn!("Failed to write {}: {e}", svg_file.display()),
-            }
-        }
-
-        // Build response
-        let svg_snippet = if final_svg.len() > 200 {
-            let mut end = 200;
-            while end > 0 && !final_svg.is_char_boundary(end) {
-                end -= 1;
-            }
-            format!("{}...", &final_svg[..end])
-        } else {
-            final_svg
-        };
+        let (png_path, svg_path) = self.write_output_files(&name, &rendered).await;
 
         let mut header = format!("Board: {name}\nSize: {w}x{h}");
         if let Some(url) = self.state.board_url(&name) {
@@ -420,19 +493,22 @@ impl ScryServer {
         if let Some(ref p) = svg_path {
             header.push_str(&format!("\nSVG: {}", p.display()));
         }
-
-        let mut text_parts = vec![header];
-        text_parts.extend(output_sections(&result));
-        text_parts.push(format!("--- SVG (snippet) ---\n{svg_snippet}"));
+        let mut trailer = vec![format!(
+            "--- SVG (snippet) ---\n{}",
+            snippet(&rendered.svg, 200)
+        )];
         // Alt last so it's easy to copy/paste from the tool output.
         if !alt.is_empty() {
-            text_parts.push(format!("--- Alt ---\n{alt}"));
+            trailer.push(format!("--- Alt ---\n{alt}"));
         }
-
-        Ok(CallToolResult::success(vec![
-            ContentBlock::image(png_base64, "image/png"),
-            ContentBlock::text(with_note(text_parts)),
-        ]))
+        Ok(report.success(
+            vec![ContentBlock::image(
+                BASE64.encode(&rendered.png),
+                "image/png",
+            )],
+            vec![header],
+            trailer,
+        ))
     }
 
     #[tool(
@@ -551,23 +627,108 @@ fn restart_notice(name: &str, result: &RunOutput) -> Option<String> {
     ))
 }
 
-/// The error text for a cell that didn't succeed. Output comes first, then
-/// what happened, so the explanation is never buried.
-fn failure_report(name: &str, result: &RunOutput) -> String {
-    let mut parts = output_sections(result);
-    let summary = match &result.outcome {
-        Outcome::Ok => unreachable!("failure_report is only called for failures"),
-        Outcome::Error { traceback } => {
-            if parts.is_empty() {
-                return format!("Python error: {traceback}");
-            }
-            format!("--- error ---\n{traceback}")
-        }
+/// A tool error with one text block.
+fn error_result(text: impl Into<String>) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(text.into())])
+}
+
+fn cancelled_before_running(name: &str) -> CallToolResult {
+    error_result(format!(
+        "Cancelled by the client before the cell ran on board '{name}'. Nothing ran."
+    ))
+}
+
+/// The first `max` bytes of `s` (on a char boundary), with `...` if cut.
+fn snippet(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
+}
+
+/// A rendered board: the final SVG (with `<desc>`) and its PNG.
+struct Rendered {
+    svg: String,
+    png: Vec<u8>,
+}
+
+/// Validate, add alt text, and rasterize. Blocking; errors are the text for
+/// the model.
+fn render_board(svg: String, alt: &str) -> Result<Rendered, String> {
+    // Well-formed XML first: catches model mistakes (unescaped &, `--` in
+    // comments, unclosed tags) with a clearer error than the renderer's.
+    render::validate_xml(&svg).map_err(|e| e.to_string())?;
+    // <desc> in the SVG and iTXt in the PNG, so alt text travels with both.
+    let svg = if alt.is_empty() {
+        svg
+    } else {
+        render::inject_svg_desc(&svg, alt).map_err(|e| e.to_string())?
+    };
+    let png = render::svg_to_png(&svg).map_err(|e| format!("SVG render failed: {e}"))?;
+    let png = if alt.is_empty() {
+        png
+    } else {
+        render::inject_png_itxt(&png, "Description", alt)
+    };
+    Ok(Rendered { svg, png })
+}
+
+/// Every response after a cell ran is built here, so none of them can drop
+/// the restart notice (always first) or what the cell printed.
+struct CellReport<'a> {
+    board: &'a str,
+    result: &'a RunOutput,
+}
+
+impl CellReport<'_> {
+    fn text(&self, lead: Vec<String>, trailer: Vec<String>) -> String {
+        let mut parts: Vec<String> = restart_notice(self.board, self.result)
+            .into_iter()
+            .collect();
+        parts.extend(lead);
+        parts.extend(output_sections(self.result));
+        parts.extend(trailer);
+        parts.join("\n\n")
+    }
+
+    /// `blocks` (e.g. the image), then one text block: notice, `lead`, the
+    /// cell's output, `trailer`.
+    fn success(
+        &self,
+        mut blocks: Vec<ContentBlock>,
+        lead: Vec<String>,
+        trailer: Vec<String>,
+    ) -> CallToolResult {
+        blocks.push(ContentBlock::text(self.text(lead, trailer)));
+        CallToolResult::success(blocks)
+    }
+
+    /// The notice, the cell's output, then what went wrong, so the
+    /// explanation is never buried.
+    fn failure(&self, summary: String) -> CallToolResult {
+        error_result(self.text(vec![], vec![summary]))
+    }
+}
+
+/// What happened to a cell that didn't succeed.
+fn failure_summary(name: &str, result: &RunOutput) -> String {
+    match &result.outcome {
+        Outcome::Ok => unreachable!("failure_summary is only called for failures"),
+        Outcome::Error { traceback } => format!("--- error ---\n{traceback}"),
         Outcome::Interrupted { cause, traceback } => {
+            let ending = match traceback {
+                Some(_) => "The cell stopped with the error below.",
+                None => "The cell caught the interrupt and returned normally.",
+            };
             let mut s = format!(
-                "Execution interrupted: {} and the cell was stopped with SIGINT \
-                 (KeyboardInterrupt). Board '{name}' is still alive and keeps its Python \
-                 state, including anything the cell changed before it stopped.",
+                "Execution interrupted: an interrupt was requested because {} (SIGINT, \
+                 raising KeyboardInterrupt in the cell). {ending} Any svg() output was \
+                 discarded. Board '{name}' is still alive and keeps its Python state, \
+                 including anything the cell changed before and after the interrupt.",
                 cause.describe()
             );
             if let Some(tb) = traceback {
@@ -575,10 +736,27 @@ fn failure_report(name: &str, result: &RunOutput) -> String {
             }
             s
         }
-        Outcome::Killed { cause, grace } => format!(
-            "Execution killed: {} and the cell did not stop within {}s of SIGINT, so its \
-             worker process group was killed (SIGKILL). Board '{name}' lost all of its \
-             Python state; the next call starts a fresh interpreter.",
+        Outcome::Killed {
+            cause,
+            grace,
+            delivered: true,
+        } => format!(
+            "Execution killed: {}; the cell was sent SIGINT and did not stop within {}s, \
+             so its worker process group was killed (SIGKILL). Board '{name}' lost all of \
+             its Python state; the next call starts a fresh interpreter.",
+            cause.describe(),
+            grace.as_secs_f64()
+        ),
+        Outcome::Killed {
+            cause,
+            grace,
+            delivered: false,
+        } => format!(
+            "Execution killed: {} while the cell was still being sent to its worker, which \
+             had stopped reading; it was sent SIGINT and still took no more of the cell \
+             within {}s, so its worker process group was killed (SIGKILL). The cell never \
+             started. Board '{name}' lost all of its Python state; the next call starts a \
+             fresh interpreter.",
             cause.describe(),
             grace.as_secs_f64()
         ),
@@ -586,7 +764,119 @@ fn failure_report(name: &str, result: &RunOutput) -> String {
             "The Python worker for board '{name}' exited unexpectedly ({status}). All of \
              the board's Python state is lost; the next call starts a fresh interpreter."
         ),
-    };
-    parts.push(summary);
-    parts.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::{Captured, InterruptCause};
+
+    fn output(outcome: Outcome) -> RunOutput {
+        RunOutput {
+            outcome,
+            stdout: Captured::default(),
+            stderr: Captured::default(),
+            svg: None,
+            restarted: None,
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn undelivered_kill_does_not_blame_the_cell() {
+        let text = failure_summary(
+            "b",
+            &output(Outcome::Killed {
+                cause: InterruptCause::Deadline(Duration::from_secs(3)),
+                grace: Duration::from_secs(1),
+                delivered: false,
+            }),
+        );
+        assert!(text.contains("still being sent to its worker"), "{text}");
+        assert!(text.contains("never started"), "{text}");
+        assert!(!text.contains("ignored"), "{text}");
+        assert!(!text.contains("did not stop"), "{text}");
+    }
+
+    #[test]
+    fn delivered_kill_says_the_cell_did_not_stop() {
+        let text = failure_summary(
+            "b",
+            &output(Outcome::Killed {
+                cause: InterruptCause::Request,
+                grace: Duration::from_secs(2),
+                delivered: true,
+            }),
+        );
+        assert!(text.contains("an interrupt was requested"), "{text}");
+        assert!(text.contains("did not stop within 2s"), "{text}");
+        assert!(text.contains("lost all of its Python state"), "{text}");
+    }
+
+    #[test]
+    fn interrupted_with_a_traceback_includes_it() {
+        let text = failure_summary(
+            "b",
+            &output(Outcome::Interrupted {
+                cause: InterruptCause::Cancelled,
+                traceback: Some("Traceback ...\nValueError: raised instead".into()),
+            }),
+        );
+        assert!(text.contains("an interrupt was requested because the call was cancelled"));
+        assert!(text.contains("stopped with the error below"), "{text}");
+        assert!(text.contains("ValueError: raised instead"), "{text}");
+        assert!(text.contains("svg() output was discarded"), "{text}");
+        assert!(!text.contains("returned normally"), "{text}");
+    }
+
+    #[test]
+    fn report_puts_the_restart_notice_first_and_keeps_output() {
+        let mut result = output(Outcome::Ok);
+        result.restarted = Some(crate::exec::Restart {
+            reason: "it crashed".into(),
+        });
+        result.stdout.text = "printed".into();
+        let report = CellReport {
+            board: "b",
+            result: &result,
+        };
+        let r = report.failure("SVG render failed: boom".into());
+        let v = serde_json::to_value(&r).unwrap();
+        let text = v["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("NOTE: board 'b' was restarted"), "{text}");
+        assert!(text.contains("--- stdout ---\nprinted"), "{text}");
+        assert!(text.ends_with("SVG render failed: boom"), "{text}");
+        assert_eq!(v["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn board_op_entries_are_removed_when_nobody_holds_them() {
+        let ops = Arc::new(BoardOps::default());
+        let a = ops.lock("x").await;
+        let waiter = {
+            let ops = ops.clone();
+            tokio::spawn(async move { drop(ops.lock("x").await) })
+        };
+        tokio::task::yield_now().await;
+        drop(a);
+        waiter.await.unwrap();
+        assert!(ops.locks.lock().unwrap().is_empty());
+        // A waiter dropped while waiting cleans up too.
+        let a = ops.lock("y").await;
+        let mut waiting = Box::pin(ops.lock("y"));
+        assert!(futures_poll_once(&mut waiting).await.is_none());
+        drop(waiting);
+        drop(a);
+        assert!(ops.locks.lock().unwrap().is_empty());
+    }
+
+    async fn futures_poll_once<F: std::future::Future + Unpin>(f: &mut F) -> Option<F::Output> {
+        use std::task::Poll;
+        std::future::poll_fn(|cx| match std::pin::Pin::new(&mut *f).poll(cx) {
+            Poll::Ready(v) => Poll::Ready(Some(v)),
+            Poll::Pending => Poll::Ready(None),
+        })
+        .await
+    }
 }
