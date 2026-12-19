@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::task::TaskTracker;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct WhiteboardParams {
@@ -148,6 +149,9 @@ pub struct ScryServer {
     options: ServerOptions,
     /// Shared by every clone, so every client of the instance.
     board_ops: Arc<BoardOps>,
+    /// Every whiteboard call in progress (shared by every clone), so
+    /// shutdown can wait for them.
+    in_flight: TaskTracker,
 }
 
 /// One lock per board name, held for a whole whiteboard call. An entry lives
@@ -246,7 +250,13 @@ impl ScryServer {
             executor,
             options,
             board_ops: Arc::default(),
+            in_flight: TaskTracker::new(),
         }
+    }
+
+    /// The whiteboard calls in progress, across every clone.
+    pub fn in_flight(&self) -> TaskTracker {
+        self.in_flight.clone()
     }
 
     /// Make sure board `name` has a record (the notebook exists by now).
@@ -263,8 +273,8 @@ impl ScryServer {
                 name: name.to_string(),
                 width: w,
                 height: h,
-                svg: String::new(),
-                png: Vec::new(),
+                svg: Arc::from(""),
+                png: Arc::from(&[][..]),
                 alt: String::new(),
                 created_at: now,
                 updated_at: now,
@@ -288,15 +298,15 @@ impl ScryServer {
                 board.history.remove(0);
             }
             let old = Snapshot {
-                svg: std::mem::take(&mut board.svg),
-                png: std::mem::take(&mut board.png),
+                svg: std::mem::replace(&mut board.svg, Arc::from("")),
+                png: std::mem::replace(&mut board.png, Arc::from(&[][..])),
                 alt: std::mem::take(&mut board.alt),
                 timestamp: board.updated_at,
             };
             board.history.push(old);
         }
-        board.svg = rendered.svg.clone();
-        board.png = rendered.png.clone();
+        board.svg = Arc::from(rendered.svg.as_str());
+        board.png = Arc::from(rendered.png.as_slice());
         board.alt = alt.to_string();
         board.width = w;
         board.height = h;
@@ -342,6 +352,7 @@ impl ScryServer {
         Parameters(params): Parameters<WhiteboardParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        let _in_flight = self.in_flight.token();
         let name = params.name;
         let code = params.code;
         let w = params.width.unwrap_or(800);
@@ -526,7 +537,7 @@ impl ScryServer {
             updated: String,
             history_len: usize,
             alt: String,
-            png: Vec<u8>,
+            png: Arc<[u8]>,
         }
 
         let board_data: Vec<BoardSummary> = {

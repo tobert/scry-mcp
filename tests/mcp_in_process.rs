@@ -684,7 +684,9 @@ fn svg_with(label: &str) -> String {
 
 async fn board_svg(state: &SharedState, name: &str) -> Option<(String, usize)> {
     let boards = state.boards.read().await;
-    boards.get(name).map(|b| (b.svg.clone(), b.history.len()))
+    boards
+        .get(name)
+        .map(|b| (b.svg.to_string(), b.history.len()))
 }
 
 /// Call A has run its cell and is about to publish; call B on the same board

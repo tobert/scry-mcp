@@ -26,11 +26,23 @@ it is still our inode. The instructions and whiteboard description state the ins
 posture (`server::Instance`: shared + socket path, or private stdio), the sandbox state,
 and the retention.
 
+Both listeners run on `src/http_serve.rs`, our own accept loop (not `axum::serve`): every
+connection task lives in a `JoinSet`, so `stop()` really closes keep-alive and SSE connections
+and `Drop` aborts them. Both verbs stop through one `cli::Runtime::shutdown` (gallery, then
+`Executor::shutdown`, then in-flight tool calls) on success, error and signals; keep `?` out
+of the span between `Runtime::start` and it. Whiteboard calls hold a per-board lock
+(`server::BoardOps`) from create to publish, and every post-execution response goes through
+`CellReport`.
+
 The gallery (`--gallery tcp:HOST:PORT|unix:PATH`, `src/gallery.rs`) has its own listener and
-router. Its state is `board::BoardsView`, a read-only view of the board store with no path
+router, with `GalleryLimits` (connections, SSE streams, header timeout). Its state is `board::BoardsView`, a read-only view of the board store with no path
 to the executor. It allows GET/HEAD only, checks `Host` against loopback names plus the bind
 host, and sends a CSP on every response. Pages load `/gallery/app.js` and `/gallery/style.css`,
-so keep inline script and inline event handlers out of them. Raw SVG gets `SVG_CSP` (sandbox). The server negotiates both the 2025-11-25 `initialize`
+so keep inline script and inline event handlers out of them. Raw SVG gets `SVG_CSP` (sandbox).
+Handlers copy what they need out of the board store (`svg`/`png` are `Arc`s) and build pages
+after releasing its lock.
+
+The server negotiates both the 2025-11-25 `initialize`
 handshake and the 2026-07-28 stateless `server/discover` lifecycle; don't pin a protocol
 version in `get_info()`.
 

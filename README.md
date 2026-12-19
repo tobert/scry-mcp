@@ -112,8 +112,11 @@ a Unix domain socket, by default `$XDG_RUNTIME_DIR/scry/mcp.sock`. If
 `XDG_RUNTIME_DIR` is unset, pass `--socket`; scry won't fall back to a shared
 directory like /tmp. It runs stateless (no `Mcp-Session-Id`) with plain JSON
 responses, and answers both the 2026-07-28 `server/discover` lifecycle and the
-2025-11-25 `initialize` handshake. It stops on SIGINT or SIGTERM, removes its
-socket, and stops its Python workers.
+2025-11-25 `initialize` handshake. It stops on SIGINT or SIGTERM: it stops
+accepting, lets in-flight requests finish for 5 seconds, cancels what is
+still running, closes every remaining connection, stops its Python workers and
+gallery, and removes its sockets. `stdio` does the same on SIGINT/SIGTERM or
+when the session ends, with or without an error.
 
 **One process, one namespace.** Every client connected to the socket shares
 the same boards and the same Python state. One agent can read and change what
@@ -207,6 +210,12 @@ view of the board store. Hardening:
   the gallery's origin.
 - A `unix:` gallery follows the same socket rules as the MCP socket, on its own
   path.
+- It shares a process with MCP, so it is bounded: at most 64 connections (past
+  that it stops accepting until one closes), at most 32 live-reload (SSE)
+  streams (past that `/gallery/events` answers 503), and 10 seconds to send a
+  request head or, on an idle keep-alive connection, the next one. Pages are
+  built after copying what they need out of the board store, so a slow reader
+  never holds up a whiteboard call.
 
 The gallery shows every board to anyone who can reach it. Bind TCP galleries to
 loopback (scry logs a warning otherwise).
@@ -225,7 +234,15 @@ worker process** (`scry-mcp worker`, an internal verb the server spawns). The
 server process itself never starts Python; it only renders SVG and serves the
 gallery. Workers are isolated from each other, so one board's imports,
 crashes, or runaway loops can't affect another, and boards run in parallel.
-Calls to the same board run one at a time.
+Calls to the same board run one at a time, in the order they arrive, from
+every client of the server: each call creates (if needed), runs, renders and
+publishes before the next starts, so the board always shows the latest cell's
+image and its history is in execution order.
+
+Rendering runs off the async threads. resvg has no complexity budget of its
+own: the 8192 px cap bounds the canvas, not the work, so a pathological SVG
+(huge path counts, deep filter chains) can still take a long time to render
+and holds up later calls to that board meanwhile.
 
 Every namespace has these pre-imported:
 
@@ -265,6 +282,12 @@ the board was restarted. The same applies if a worker crashes, even while idle
 between calls. The board's last rendered image is kept either way. When a client
 cancels a call, that call's cell gets the same treatment: it is skipped if it was
 still queued, and otherwise interrupted, then killed if it ignores the interrupt.
+A call cancelled while its board's worker is still starting doesn't run; the
+worker finishes starting and the next call uses it.
+
+An interrupted cell's result says an interrupt was requested and whether the
+cell stopped (with its traceback) or caught the interrupt and returned. Either
+way its `svg()` output is discarded and the board keeps its Python state.
 
 The default of 30 s keeps the deadline plus the grace period under the common
 60 s client request timeout. That way the model gets scry's explanation rather

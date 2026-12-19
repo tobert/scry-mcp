@@ -8,7 +8,8 @@
 //! that sandboxes it away from the gallery's origin.
 
 use crate::board::{BoardsView, GalleryLocation, html_escape, url_encode};
-use crate::socket::{self, PeerCred, SocketGuard};
+use crate::http_serve::{self, HttpServer};
+use crate::socket::{self, SocketGuard};
 use anyhow::Context;
 use axum::Router;
 use axum::extract::{Path, Request, State};
@@ -22,12 +23,17 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_core::Stream;
 use std::convert::Infallible;
 use std::fmt;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
-use tokio::task::JoinHandle;
+use std::task::{self, Poll};
+use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 /// CSP for gallery pages: scripts and styles only from the gallery itself
 /// (no inline script), images from the gallery or `data:` URLs.
@@ -168,10 +174,59 @@ fn host_of_authority(authority: &str) -> Option<&str> {
     }
 }
 
+/// How much the gallery serves at once. It shares a process with MCP, so a
+/// read-only gallery must not be able to exhaust it.
+#[derive(Debug, Clone)]
+pub struct GalleryLimits {
+    /// Connections open at once; past this the gallery stops accepting
+    /// until one closes.
+    pub max_connections: usize,
+    /// Live-reload (SSE) streams at once; past this `/gallery/events`
+    /// answers 503. Each stream holds its slot until it closes.
+    pub max_sse_streams: usize,
+    /// Time allowed for a request head, and for an idle keep-alive
+    /// connection to send its next one.
+    pub header_read_timeout: Duration,
+}
+
+impl Default for GalleryLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: 64,
+            max_sse_streams: 32,
+            header_read_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// How long [`RunningGallery::stop`] lets requests finish before closing
+/// their connections.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// What gallery handlers get: a read-only board view, the SSE slots, and
+/// the token that ends SSE streams at shutdown.
+#[derive(Clone)]
+pub struct GalleryState {
+    view: BoardsView,
+    sse_slots: Arc<Semaphore>,
+    shutdown: CancellationToken,
+}
+
+impl GalleryState {
+    pub fn new(view: BoardsView, max_sse_streams: usize, shutdown: CancellationToken) -> Self {
+        Self {
+            view,
+            sse_slots: Arc::new(Semaphore::new(max_sse_streams)),
+            shutdown,
+        }
+    }
+}
+
 /// The gallery's routes and hardening, over a read-only board view. With
 /// `check_peer`, connections from another uid get 403 (Unix sockets only:
-/// serve it with `into_make_service_with_connect_info::<PeerCred>()`).
-pub fn router(view: BoardsView, hosts: HostPolicy, check_peer: bool) -> Router {
+/// the server must supply `ConnectInfo<PeerCred>`, as
+/// [`crate::http_serve`] does).
+pub fn router(state: GalleryState, hosts: HostPolicy, check_peer: bool) -> Router {
     let mut app = Router::new()
         .route("/", get(|| async { Redirect::permanent("/gallery/") }))
         .route("/gallery/", get(gallery_index))
@@ -181,7 +236,7 @@ pub fn router(view: BoardsView, hosts: HostPolicy, check_peer: bool) -> Router {
         .route("/gallery/board/{name}/png", get(board_png))
         .route("/gallery/board/{name}/svg", get(board_svg))
         .route("/gallery/events", get(sse_handler))
-        .with_state(view)
+        .with_state(state)
         .layer(middleware::from_fn_with_state(Arc::new(hosts), host_check))
         .layer(middleware::from_fn(method_check));
     if check_peer {
@@ -310,60 +365,66 @@ impl BoundGallery {
         &self.location
     }
 
-    /// Start serving `view`.
+    /// Start serving `view` with the default [`GalleryLimits`].
     pub fn serve(self, view: BoardsView) -> RunningGallery {
+        self.serve_with(view, GalleryLimits::default())
+    }
+
+    pub fn serve_with(self, view: BoardsView, limits: GalleryLimits) -> RunningGallery {
         let location = self.location.describe();
-        match self.listener {
-            GalleryListener::Tcp(listener) => {
-                let app = router(view, self.hosts, false);
-                RunningGallery {
-                    handle: Some(tokio::spawn(async move {
-                        if let Err(e) = axum::serve(listener, app).await {
-                            tracing::error!("gallery server error: {e}");
-                        }
-                    })),
-                    guard: None,
-                    location,
-                }
-            }
-            GalleryListener::Unix(sock) => {
-                let app = router(view, self.hosts, true);
-                let listener = sock.listener;
-                RunningGallery {
-                    handle: Some(tokio::spawn(async move {
-                        let service = app.into_make_service_with_connect_info::<PeerCred>();
-                        if let Err(e) = axum::serve(listener, service).await {
-                            tracing::error!("gallery server error: {e}");
-                        }
-                    })),
-                    guard: Some(sock.guard),
-                    location,
-                }
-            }
+        let shutdown = CancellationToken::new();
+        let state = GalleryState::new(view, limits.max_sse_streams, shutdown.clone());
+        let serve_limits = http_serve::Limits {
+            max_connections: Some(limits.max_connections),
+            header_read_timeout: limits.header_read_timeout,
+        };
+        let (listener, guard, check_peer) = match self.listener {
+            GalleryListener::Tcp(l) => (http_serve::Listener::Tcp(l), None, false),
+            GalleryListener::Unix(sock) => (
+                http_serve::Listener::Unix(sock.listener),
+                Some(sock.guard),
+                true,
+            ),
+        };
+        let app = router(state, self.hosts, check_peer);
+        RunningGallery {
+            server: Some(HttpServer::spawn(
+                listener,
+                app,
+                serve_limits,
+                shutdown,
+                "gallery",
+            )),
+            guard,
+            location,
         }
     }
 }
 
-/// A serving gallery. [`RunningGallery::stop`] stops the listener, then
-/// removes its socket file, if it has one. Dropping it does the same without
-/// waiting for the listener task to finish.
+/// A serving gallery. [`RunningGallery::stop`] closes the listener and every
+/// connection (waiting for them), then removes its socket file, if it has
+/// one. Dropping it instead aborts the listener and every connection
+/// without waiting for them to unwind, and removes the socket at once.
 pub struct RunningGallery {
-    handle: Option<JoinHandle<()>>,
+    server: Option<HttpServer>,
     guard: Option<SocketGuard>,
     location: String,
 }
 
 impl RunningGallery {
-    /// Stop serving and wait until the listener is closed, then remove the
-    /// socket file (if any).
+    /// Stop serving: in-flight requests get [`STOP_GRACE`] to finish, SSE
+    /// streams end, idle connections close, then whatever is left is
+    /// aborted. Returns once all of that is done; then the socket file (if
+    /// any) is removed.
     pub async fn stop(mut self) {
-        if let Some(handle) = self.handle.take() {
-            handle.abort();
-            match handle.await {
-                Err(e) if !e.is_cancelled() => {
-                    tracing::warn!("gallery task on {} failed: {e}", self.location)
-                }
-                _ => {}
+        if let Some(server) = self.server.take() {
+            let report = server.stop(STOP_GRACE).await;
+            if report.aborted > 0 {
+                tracing::warn!(
+                    "gallery on {}: closed {} connection(s) that didn't finish in {STOP_GRACE:?}",
+                    self.location,
+                    report.aborted
+                );
             }
         }
         // Drop runs next: logs, and the guard removes the socket.
@@ -372,9 +433,8 @@ impl RunningGallery {
 
 impl Drop for RunningGallery {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            handle.abort();
-        }
+        // Aborts the listener and, with it, every connection.
+        self.server.take();
         self.guard.take();
         tracing::info!("gallery on {} stopped", self.location);
     }
@@ -404,38 +464,55 @@ fn page(title: &str, board: Option<&str>, body: &str) -> String {
     )
 }
 
-async fn gallery_index(State(view): State<BoardsView>) -> Html<String> {
-    let mut cards = view
+/// What the index shows of one board, copied out of the store.
+struct CardInfo {
+    name: String,
+    has_png: bool,
+    width: u32,
+    height: u32,
+    updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+async fn gallery_index(State(state): State<GalleryState>) -> Html<String> {
+    let mut boards = state
+        .view
         .read(|boards| {
-            let mut board_list: Vec<_> = boards.values().collect();
-            board_list.sort_by_key(|b| std::cmp::Reverse(b.updated_at));
-            let mut cards = String::new();
-            for board in board_list {
-                let name_url = url_encode(&board.name);
-                let name_html = html_escape(&board.name);
-                let img_tag = if !board.png.is_empty() {
-                    format!(
-                        r#"<img src="/gallery/board/{name_url}/png" alt="{name_html}" loading="lazy">"#
-                    )
-                } else {
-                    "<div class=\"placeholder\">No render yet</div>".to_string()
-                };
-                cards.push_str(&format!(
-                    r#"<a class="card" href="/gallery/board/{name_url}">
+            boards
+                .values()
+                .map(|b| CardInfo {
+                    name: b.name.clone(),
+                    has_png: !b.png.is_empty(),
+                    width: b.width,
+                    height: b.height,
+                    updated_at: b.updated_at,
+                })
+                .collect::<Vec<_>>()
+        })
+        .await;
+    // Everything below runs without the store's lock.
+    boards.sort_by_key(|b| std::cmp::Reverse(b.updated_at));
+    let mut cards = String::new();
+    for board in &boards {
+        let name_url = url_encode(&board.name);
+        let name_html = html_escape(&board.name);
+        let img_tag = if board.has_png {
+            format!(r#"<img src="/gallery/board/{name_url}/png" alt="{name_html}" loading="lazy">"#)
+        } else {
+            "<div class=\"placeholder\">No render yet</div>".to_string()
+        };
+        cards.push_str(&format!(
+            r#"<a class="card" href="/gallery/board/{name_url}">
                 <div class="card-img">{img_tag}</div>
                 <div class="card-info">
                     <h2>{name_html}</h2>
                     <span class="dim">{w}x{h} &middot; {updated}</span>
                 </div>
             </a>"#,
-                    w = board.width,
-                    h = board.height,
-                    updated = board.updated_at.format("%H:%M:%S"),
-                ));
-            }
-            cards
-        })
-        .await;
+            w = board.width,
+            h = board.height,
+            updated = board.updated_at.format("%H:%M:%S"),
+        ));
+    }
 
     if cards.is_empty() {
         cards = "<p class=\"empty\">No boards yet. Use the whiteboard tool to create one.</p>"
@@ -452,28 +529,55 @@ async fn gallery_index(State(view): State<BoardsView>) -> Html<String> {
     ))
 }
 
-async fn board_detail(State(view): State<BoardsView>, Path(name): Path<String>) -> Response {
+async fn board_detail(State(state): State<GalleryState>, Path(name): Path<String>) -> Response {
     let name_html = html_escape(&name);
     let name_url = url_encode(&name);
-    let body = view
+    // Copy out (Arc clones), then encode and escape without the lock.
+    let board = state
+        .view
         .read(|boards| {
-            let board = boards.get(&name)?;
-            let img_section = if !board.png.is_empty() {
-                let b64 = BASE64.encode(&board.png);
-                format!(
-                    r#"<div class="board-img">
+            boards.get(&name).map(|b| {
+                (
+                    b.png.clone(),
+                    b.svg.clone(),
+                    b.width,
+                    b.height,
+                    b.updated_at,
+                    b.history.len(),
+                )
+            })
+        })
+        .await;
+    let Some((png, svg, w, h, updated, history_len)) = board else {
+        return (
+            StatusCode::NOT_FOUND,
+            Html(page(
+                "Scry — not found",
+                None,
+                &format!(
+                    r#"<h1>Board not found: {name_html}</h1>
+<a href="/gallery/">Back to gallery</a>"#
+                ),
+            )),
+        )
+            .into_response();
+    };
+    let img_section = if !png.is_empty() {
+        let b64 = BASE64.encode(&png);
+        format!(
+            r#"<div class="board-img">
                 <img src="data:image/png;base64,{b64}" alt="{name_html}">
             </div>
             <div class="links">
                 <a href="/gallery/board/{name_url}/png">Raw PNG</a>
                 <a href="/gallery/board/{name_url}/svg">Raw SVG</a>
             </div>"#
-                )
-            } else {
-                "<p>No render yet.</p>".to_string()
-            };
-            Some(format!(
-                r#"<header>
+        )
+    } else {
+        "<p>No render yet.</p>".to_string()
+    };
+    let body = format!(
+        r#"<header>
     <a href="/gallery/" class="back">&larr; Gallery</a>
     <h1>{name_html}</h1>
     <span class="dim">{w}x{h} &middot; Updated {updated} &middot; {history_len} snapshots</span>
@@ -485,33 +589,15 @@ async fn board_detail(State(view): State<BoardsView>, Path(name): Path<String>) 
         <pre><code>{svg_escaped}</code></pre>
     </details>
 </main>"#,
-                w = board.width,
-                h = board.height,
-                updated = board.updated_at.format("%Y-%m-%d %H:%M:%S UTC"),
-                history_len = board.history.len(),
-                svg_escaped = html_escape(&board.svg),
-            ))
-        })
-        .await;
-    match body {
-        Some(body) => Html(page(&format!("Scry — {name}"), Some(&name), &body)).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Html(page(
-                "Scry — not found",
-                None,
-                &format!(
-                    r#"<h1>Board not found: {name_html}</h1>
-<a href="/gallery/">Back to gallery</a>"#
-                ),
-            )),
-        )
-            .into_response(),
-    }
+        updated = updated.format("%Y-%m-%d %H:%M:%S UTC"),
+        svg_escaped = html_escape(&svg),
+    );
+    Html(page(&format!("Scry — {name}"), Some(&name), &body)).into_response()
 }
 
-async fn board_png(State(view): State<BoardsView>, Path(name): Path<String>) -> Response {
-    let png = view
+async fn board_png(State(state): State<GalleryState>, Path(name): Path<String>) -> Response {
+    let png = state
+        .view
         .read(|boards| {
             boards
                 .get(&name)
@@ -520,13 +606,14 @@ async fn board_png(State(view): State<BoardsView>, Path(name): Path<String>) -> 
         })
         .await;
     match png {
-        Some(png) => ([(header::CONTENT_TYPE, "image/png")], png).into_response(),
+        Some(png) => ([(header::CONTENT_TYPE, "image/png")], png.to_vec()).into_response(),
         None => (StatusCode::NOT_FOUND, "Board not found or no render").into_response(),
     }
 }
 
-async fn board_svg(State(view): State<BoardsView>, Path(name): Path<String>) -> Response {
-    let svg = view
+async fn board_svg(State(state): State<GalleryState>, Path(name): Path<String>) -> Response {
+    let svg = state
+        .view
         .read(|boards| {
             boards
                 .get(&name)
@@ -545,23 +632,49 @@ async fn board_svg(State(view): State<BoardsView>, Path(name): Path<String>) -> 
                 header::CONTENT_SECURITY_POLICY,
                 HeaderValue::from_static(SVG_CSP),
             );
-            (headers, svg).into_response()
+            (headers, svg.to_string()).into_response()
         }
         None => (StatusCode::NOT_FOUND, "Board not found or no SVG").into_response(),
     }
 }
 
-async fn sse_handler(
-    State(view): State<BoardsView>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let stream = BroadcastStream::new(view.subscribe()).filter_map(|result| {
+/// A stream that ends when `shutdown` fires, holding an SSE slot until it is
+/// dropped (with the response body).
+struct SseStream<S> {
+    inner: S,
+    shutdown: Pin<Box<WaitForCancellationFutureOwned>>,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl<S: Stream + Unpin> Stream for SseStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Option<S::Item>> {
+        if self.shutdown.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+async fn sse_handler(State(state): State<GalleryState>) -> Response {
+    let Ok(slot) = state.sse_slots.clone().try_acquire_owned() else {
+        tracing::warn!("gallery: too many live-reload streams; refusing another");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "10")],
+            "Too many live-reload streams are open\n",
+        )
+            .into_response();
+    };
+    let events = BroadcastStream::new(state.view.subscribe()).filter_map(|result| {
         match result {
             Ok(event) => {
                 let data = serde_json::json!({
                     "board": event.board_name,
                     "type": format!("{:?}", event.event_type),
                 });
-                Some(Ok(Event::default().data(data.to_string())))
+                Some(Ok::<_, Infallible>(Event::default().data(data.to_string())))
             }
             // This client missed events (the channel overflowed): tell it
             // to reload, so it never silently shows a stale board.
@@ -570,7 +683,14 @@ async fn sse_handler(
             ))),
         }
     });
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    let stream = SseStream {
+        inner: Box::pin(events),
+        shutdown: Box::pin(state.shutdown.clone().cancelled_owned()),
+        _slot: slot,
+    };
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 async fn app_js() -> Response {

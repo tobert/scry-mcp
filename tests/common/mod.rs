@@ -398,7 +398,10 @@ impl ServeProcess {
         };
         let end = tokio::time::Instant::now() + SERVE_DEADLINE;
         loop {
-            if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+            // Ready means the application answers HTTP, not just that the
+            // socket accepts: bind (and the backlog) come before chmod and
+            // before the server starts serving.
+            if http_answers(socket).await {
                 return me;
             }
             if let Some(status) = me.child.try_wait().expect("try_wait") {
@@ -441,6 +444,24 @@ impl ServeProcess {
             .expect("serve did not exit after the signal")
             .expect("wait")
     }
+}
+
+/// Whether an HTTP request on `socket` gets any response within a second
+/// (async, so a full backlog can't block a runtime thread).
+pub async fn http_answers(socket: &std::path::Path) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let probe = async {
+        let mut s = tokio::net::UnixStream::connect(socket).await?;
+        s.write_all(b"GET /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut head = [0u8; 12];
+        s.read_exact(&mut head).await?;
+        Ok::<_, std::io::Error>(head.starts_with(b"HTTP/1.1 "))
+    };
+    matches!(
+        tokio::time::timeout(Duration::from_secs(1), probe).await,
+        Ok(Ok(true))
+    )
 }
 
 /// Run a `serve` invocation that is expected to fail; return (status, stderr).
@@ -590,4 +611,79 @@ fn dechunk(mut data: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&data[..size]);
         data = &data[size + 2..];
     }
+}
+
+// --- long-lived HTTP connections ---------------------------------------------
+
+/// Send one request on `stream` without `Connection: close` and read just
+/// the response head (and a Content-Length body, if any), leaving the
+/// connection open. Returns the status.
+pub async fn request_keep_open<S>(
+    stream: &mut S,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+) -> u16
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut req = format!("{method} {target} HTTP/1.1\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    let io = async {
+        stream.write_all(req.as_bytes()).await?;
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte).await? == 0 {
+                return Err(std::io::Error::other(format!(
+                    "EOF in the response head: {:?}",
+                    String::from_utf8_lossy(&head)
+                )));
+            }
+            head.push(byte[0]);
+        }
+        let text = String::from_utf8_lossy(&head).into_owned();
+        let len = text
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).await?;
+        Ok::<_, std::io::Error>(text)
+    };
+    let head = tokio::time::timeout(SERVE_DEADLINE, io)
+        .await
+        .expect("response head timed out")
+        .expect("response head");
+    head.split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("bad status line in {head:?}"))
+}
+
+/// Whether the peer closes `stream` within `within` (reading and discarding
+/// anything it still sends, e.g. SSE keep-alives).
+pub async fn closed_within<S>(stream: &mut S, within: Duration) -> bool
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let drain = async {
+        let mut buf = [0u8; 4096];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    };
+    tokio::time::timeout(within, drain).await.is_ok()
 }

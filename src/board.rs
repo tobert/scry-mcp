@@ -7,18 +7,21 @@ use tokio::sync::{RwLock, broadcast};
 #[derive(Clone, Debug)]
 #[allow(dead_code)] // fields stored for future history/undo support
 pub struct Snapshot {
-    pub svg: String,
-    pub png: Vec<u8>,
+    pub svg: Arc<str>,
+    pub png: Arc<[u8]>,
     pub alt: String,
     pub timestamp: DateTime<Utc>,
 }
 
+/// A board. `svg` and `png` are shared so readers (the gallery,
+/// `whiteboard_list`) copy them out of the store's lock in O(1) and do any
+/// heavy work after releasing it.
 pub struct Board {
     pub name: String,
     pub width: u32,
     pub height: u32,
-    pub svg: String,
-    pub png: Vec<u8>,
+    pub svg: Arc<str>,
+    pub png: Arc<[u8]>,
     pub alt: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -101,7 +104,9 @@ impl BoardsView {
     }
 
     /// Run `f` with a shared borrow of every board, under the store's read
-    /// lock. Keep `f` short; copy out what you need.
+    /// lock. Keep `f` short: copy out what you need (`svg`/`png` are `Arc`s)
+    /// and build pages after it returns, so readers never hold up a
+    /// whiteboard call publishing its board.
     pub async fn read<R>(&self, f: impl FnOnce(&HashMap<String, Board>) -> R) -> R {
         f(&*self.state.boards.read().await)
     }

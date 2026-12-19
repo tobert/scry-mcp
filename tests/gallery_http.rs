@@ -28,7 +28,7 @@ fn state_with_board(location: GalleryLocation) -> SharedState {
             width: 4,
             height: 4,
             svg: SCRIPTED_SVG.into(),
-            png: vec![0x89, b'P', b'N', b'G'],
+            png: vec![0x89, b'P', b'N', b'G'].into(),
             alt: String::new(),
             created_at: now,
             updated_at: now,
@@ -423,4 +423,245 @@ async fn serve_with_unix_gallery_reports_the_socket() {
             sock.display()
         );
     }
+}
+
+// --- lifecycle and limits -----------------------------------------------------
+
+use scry_mcp::gallery::GalleryLimits;
+use std::time::Duration;
+
+async fn gallery_with(limits: GalleryLimits) -> (RunningGallery, String, SharedState) {
+    let spec: GallerySpec = "tcp:127.0.0.1:0".parse().unwrap();
+    let bound = BoundGallery::bind(&spec).await.expect("bind gallery");
+    let location = bound.location().clone();
+    let state = state_with_board(location.clone());
+    let addr = authority(&location);
+    (
+        bound.serve_with(BoardsView::new(&state), limits),
+        addr,
+        state,
+    )
+}
+
+/// `stop()` means stopped: an idle keep-alive connection and an open SSE
+/// stream are both closed before it returns, not left running detached.
+#[tokio::test]
+async fn stop_closes_keep_alive_and_sse_connections() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let (gallery, addr, _state) = gallery_with(GalleryLimits::default()).await;
+    let host = [("Host", "localhost")];
+
+    let mut idle = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    assert_eq!(
+        request_keep_open(&mut idle, "GET", "/gallery/style.css", &host).await,
+        200
+    );
+    let mut sse = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    assert_eq!(
+        request_keep_open(&mut sse, "GET", "/gallery/events", &host).await,
+        200
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), gallery.stop())
+        .await
+        .expect("stop() finishes");
+    assert!(
+        closed_within(&mut idle, Duration::from_secs(1)).await,
+        "the keep-alive connection outlived stop()"
+    );
+    assert!(
+        closed_within(&mut sse, Duration::from_secs(1)).await,
+        "the SSE stream outlived stop()"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(&addr).await.is_err(),
+        "the listener is closed"
+    );
+}
+
+/// Each SSE stream holds a permit for its whole life; past the cap the
+/// gallery answers 503 instead of piling up subscribers. Closing one frees
+/// its permit.
+#[tokio::test]
+async fn sse_subscribers_are_capped() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let limits = GalleryLimits {
+        max_sse_streams: 2,
+        ..GalleryLimits::default()
+    };
+    let (gallery, addr, _state) = gallery_with(limits).await;
+    let host = [("Host", "localhost")];
+    let mut streams = Vec::new();
+    for _ in 0..2 {
+        let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        assert_eq!(
+            request_keep_open(&mut s, "GET", "/gallery/events", &host).await,
+            200
+        );
+        streams.push(s);
+    }
+    let over = get(&addr, "/gallery/events", "localhost").await;
+    assert_eq!(over.status, 503, "{}", over.text());
+    assert!(over.header("Retry-After").is_some());
+
+    drop(streams.pop());
+    let mut again = None;
+    for _ in 0..50 {
+        let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        if request_keep_open(&mut s, "GET", "/gallery/events", &host).await == 200 {
+            again = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(again.is_some(), "a closed stream frees its permit");
+    gallery.stop().await;
+}
+
+/// Past the connection cap the gallery stops accepting until a connection
+/// closes, instead of serving without bound.
+#[tokio::test]
+async fn connections_are_capped() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let limits = GalleryLimits {
+        max_connections: 2,
+        ..GalleryLimits::default()
+    };
+    let (gallery, addr, _state) = gallery_with(limits).await;
+    let host = [("Host", "localhost")];
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        assert_eq!(
+            request_keep_open(&mut s, "GET", "/gallery/style.css", &host).await,
+            200
+        );
+        held.push(s);
+    }
+    let third = tokio::spawn({
+        let addr = addr.clone();
+        async move { get(&addr, "/gallery/style.css", "localhost").await.status }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!third.is_finished(), "a third connection was served");
+    drop(held.pop());
+    let status = tokio::time::timeout(Duration::from_secs(10), third)
+        .await
+        .expect("served once a slot frees")
+        .unwrap();
+    assert_eq!(status, 200);
+    gallery.stop().await;
+}
+
+/// A connection that never finishes its request head is closed after the
+/// header timeout instead of holding a slot forever.
+#[tokio::test]
+async fn slow_request_heads_time_out() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let limits = GalleryLimits {
+        header_read_timeout: Duration::from_millis(300),
+        ..GalleryLimits::default()
+    };
+    let (gallery, addr, _state) = gallery_with(limits).await;
+    let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    use tokio::io::AsyncWriteExt;
+    s.write_all(b"GET /gallery/ HTTP/1.1\r\nHost: local")
+        .await
+        .unwrap();
+    assert!(
+        closed_within(&mut s, Duration::from_secs(5)).await,
+        "a half-sent request head kept its connection"
+    );
+    gallery.stop().await;
+}
+
+// --- the binary: every way out removes a unix gallery -------------------------
+
+async fn eventually_async<F, Fut>(within: Duration, mut cond: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let end = tokio::time::Instant::now() + within;
+    while tokio::time::Instant::now() < end {
+        if cond().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    false
+}
+
+/// SIGTERM or SIGINT to `stdio` with a unix gallery, mid-session and with a
+/// live-reload stream open: the process exits promptly, the stream is
+/// closed and the socket is gone.
+#[tokio::test]
+async fn stdio_unix_gallery_is_cleaned_up_on_signals() {
+    let _wd = Watchdog::new(WATCHDOG);
+    for sig in [libc::SIGTERM, libc::SIGINT] {
+        let dir = private_dir();
+        let gsock = dir.path().join("gallery.sock");
+        let mut cmd = Command::new(BIN);
+        cmd.arg("stdio")
+            .arg("--gallery")
+            .arg(format!("unix:{}", gsock.display()))
+            .env("RUST_LOG", "scry_mcp=info");
+        let (transport, _stderr) = TokioChildProcess::builder(cmd)
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn scry-mcp stdio");
+        let pid = transport.id().expect("child pid");
+        let client = client_config(ProtocolVersion::V_2025_11_25)
+            .serve(transport)
+            .await
+            .expect("initialize");
+        let mut sse = tokio::net::UnixStream::connect(&gsock).await.unwrap();
+        assert_eq!(
+            request_keep_open(&mut sse, "GET", "/gallery/events", &[("Host", "localhost")]).await,
+            200
+        );
+        unsafe { libc::kill(pid as libc::pid_t, sig) };
+        assert!(
+            eventually(Duration::from_secs(10), || pid_not_running(pid)).await,
+            "signal {sig}: stdio didn't exit"
+        );
+        assert!(closed_within(&mut sse, Duration::from_secs(1)).await);
+        assert!(
+            !gsock.exists(),
+            "signal {sig}: the gallery socket was removed"
+        );
+        drop(client);
+    }
+}
+
+/// The session failing before it starts (stdin closed at once, so no
+/// initialize) is also a way out that must remove the gallery socket.
+#[tokio::test]
+async fn stdio_unix_gallery_is_cleaned_up_when_the_session_fails() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let gsock = dir.path().join("gallery.sock");
+    let (stdin_r, stdin_w) = std::io::pipe().unwrap();
+    let mut child = Command::new(BIN)
+        .arg("stdio")
+        .arg("--gallery")
+        .arg(format!("unix:{}", gsock.display()))
+        .env("RUST_LOG", "scry_mcp=info")
+        .stdin(Stdio::from(stdin_r))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn scry-mcp stdio");
+    assert!(
+        eventually_async(SERVE_DEADLINE, || http_answers(&gsock)).await,
+        "the stdio gallery never answered"
+    );
+    drop(stdin_w);
+    let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
+        .await
+        .expect("stdio exits once stdin closes")
+        .unwrap();
+    assert!(!status.success(), "no session is an error: {status}");
+    assert!(!gsock.exists(), "the gallery socket was removed");
 }

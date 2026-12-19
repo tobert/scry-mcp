@@ -4,17 +4,17 @@
 //! help and exits non-zero rather than silently starting an MCP server on
 //! stdio.
 
-use crate::board::{AppState, BoardsView, SharedState};
+use crate::board::{AppState, BoardsView};
 use crate::exec::{Executor, WorkerConfig, WorkerExecutor};
 use crate::gallery::{BoundGallery, GallerySpec, RunningGallery};
+use crate::http_serve::{self, HttpServer};
 use crate::mcp_http;
 use crate::server::{Instance, ScryServer, ServerOptions};
-use crate::socket::{self, PeerCred};
-use anyhow::{Context, bail};
+use crate::socket;
+use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use rmcp::ServiceExt;
-use rmcp::transport::stdio;
-use std::future::IntoFuture;
+use rmcp::transport::stdio_pipes;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -135,16 +135,25 @@ pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// 3 s each).
 pub const SIGNAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// What both verbs run: the board store, the executor and the gallery.
+/// What both verbs run: the board store, the executor, the MCP handler and
+/// the gallery. Both verbs stop it through [`Runtime::shutdown`], whether
+/// they end normally, on a signal or with an error.
 struct Runtime {
-    state: SharedState,
+    server: ScryServer,
     executor: Arc<WorkerExecutor>,
     gallery: Option<RunningGallery>,
-    options: ServerOptions,
 }
+
+/// After the workers are stopped, how long tool calls still in flight get
+/// to send their (now failed) results before we stop waiting for them.
+const IN_FLIGHT_GRACE: Duration = Duration::from_secs(2);
 
 impl Runtime {
     async fn start(args: &RuntimeArgs, instance: Instance) -> anyhow::Result<Self> {
+        // Everything fallible comes before the gallery starts serving, so
+        // an error here leaves nothing running.
+        let worker_bin =
+            std::env::current_exe().context("cannot locate the scry-mcp binary to run workers")?;
         let output_dir = args.output.output_dir.clone();
         if let Some(ref dir) = output_dir {
             std::fs::create_dir_all(dir)
@@ -159,16 +168,6 @@ impl Runtime {
             None => None,
         };
         let state = AppState::new(bound.as_ref().map(|g| g.location().clone()), output_dir);
-        let gallery = bound.map(|g| {
-            tracing::info!("Gallery (read-only) on {}", g.location().describe());
-            g.serve(BoardsView::new(&state))
-        });
-        if gallery.is_none() {
-            tracing::info!("No gallery (pass --gallery to serve one)");
-        }
-
-        let worker_bin =
-            std::env::current_exe().context("cannot locate the scry-mcp binary to run workers")?;
         let executor = Arc::new(args.exec.executor(worker_bin));
         tracing::info!(
             "Python workers: sandbox {}, cell timeout {}s, max {} notebooks",
@@ -180,27 +179,37 @@ impl Runtime {
             args.exec.exec_timeout,
             executor.config().max_workers,
         );
+        let server = ScryServer::new(
+            state.clone(),
+            executor.clone(),
+            args.exec.server_options(instance),
+        );
+        let gallery = bound.map(|g| {
+            tracing::info!("Gallery (read-only) on {}", g.location().describe());
+            g.serve(BoardsView::new(&state))
+        });
+        if gallery.is_none() {
+            tracing::info!("No gallery (pass --gallery to serve one)");
+        }
         Ok(Self {
-            state,
+            server,
             executor,
             gallery,
-            options: args.exec.server_options(instance),
         })
     }
 
+    /// A handle on the one MCP server: clones share everything.
     fn server(&self) -> ScryServer {
-        ScryServer::new(
-            self.state.clone(),
-            self.executor.clone(),
-            self.options.clone(),
-        )
+        self.server.clone()
     }
 
-    /// Stop the gallery, then every worker within `within`: running cells
-    /// are interrupted, and a worker that won't stop is killed
-    /// ([`Executor::shutdown`]; PR_SET_PDEATHSIG kills any stragglers when we
-    /// exit). Call it while the tokio runtime still runs, so workers are
-    /// reaped rather than left to the kernel.
+    /// Stop the gallery (its connections closed and its socket removed),
+    /// then every worker within `within`: running cells are interrupted,
+    /// and a worker that won't stop is killed ([`Executor::shutdown`];
+    /// PR_SET_PDEATHSIG kills any stragglers when we exit). Then wait,
+    /// bounded, for tool calls still in flight. Call it while the tokio
+    /// runtime still runs, so workers are reaped rather than left to the
+    /// kernel.
     async fn shutdown(mut self, within: Duration) {
         if let Some(gallery) = self.gallery.take() {
             gallery.stop().await;
@@ -214,44 +223,88 @@ impl Runtime {
                 report.unfinished.join(", ")
             );
         }
+        let in_flight = self.server.in_flight();
+        in_flight.close();
+        if tokio::time::timeout(IN_FLIGHT_GRACE, in_flight.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                "{} tool call(s) still running {IN_FLIGHT_GRACE:?} after the workers stopped",
+                in_flight.len()
+            );
+        }
+    }
+}
+
+/// SIGTERM and SIGINT, installed before anything starts so neither is ever
+/// the default (fatal) action that would skip cleanup.
+struct Signals {
+    term: tokio::signal::unix::Signal,
+    int: tokio::signal::unix::Signal,
+}
+
+impl Signals {
+    fn install() -> anyhow::Result<Self> {
+        Ok(Self {
+            term: signal(SignalKind::terminate()).context("installing SIGTERM handler")?,
+            int: signal(SignalKind::interrupt()).context("installing SIGINT handler")?,
+        })
+    }
+
+    async fn recv(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.term.recv() => "SIGTERM",
+            _ = self.int.recv() => "SIGINT",
+        }
     }
 }
 
 /// Run the `stdio` verb: MCP on stdin/stdout, optional gallery, until the
-/// client closes the session.
+/// client closes the session or a signal arrives.
 pub async fn run_stdio(args: StdioArgs) -> anyhow::Result<()> {
-    // Installed before anything starts, so a signal is never the default
-    // (fatal) one.
-    let mut sigterm = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
-    let mut sigint = signal(SignalKind::interrupt()).context("installing SIGINT handler")?;
-
+    let mut signals = Signals::install()?;
     tracing::info!("Scry MCP starting on stdio");
     let runtime = Runtime::start(&args.runtime, Instance::Stdio).await?;
+    // No `?` from here to the shutdown: every way out goes through it.
+    let (served, within) = serve_stdio(&runtime, &mut signals).await;
+    runtime.shutdown(within).await;
+    served
+}
+
+/// Serve MCP on stdio until the session ends or a signal arrives. Returns
+/// how it ended and how long shutdown may take.
+async fn serve_stdio(runtime: &Runtime, signals: &mut Signals) -> (anyhow::Result<()>, Duration) {
+    let service = tokio::select! {
+        // stdio_pipes: when stdin/stdout are FIFOs (as MCP clients launch
+        // us) reads go through the reactor and can be cancelled, so a
+        // signal doesn't leave a blocking stdin read holding the runtime.
+        s = runtime.server().serve(stdio_pipes()) => s,
+        sig = signals.recv() => {
+            tracing::info!("{sig} before the MCP session started, shutting down");
+            return (Ok(()), SIGNAL_SHUTDOWN_TIMEOUT);
+        }
+    };
+    let service = match service {
+        Ok(service) => service,
+        Err(e) => {
+            tracing::error!("MCP serve error: {e:?}");
+            return (Err(e.into()), SHUTDOWN_TIMEOUT);
+        }
+    };
     // On stdin EOF rmcp lets in-flight calls finish (up to 5 s) before
     // `waiting()` returns, while an MCP client SIGTERMs us after 3 s: a
     // signal ends the session too, and stops the workers faster.
-    let (served, within) = match runtime.server().serve(stdio()).await {
-        Ok(service) => tokio::select! {
-            r = service.waiting() => {
-                tracing::info!("MCP session ended, shutting down");
-                (r.map(drop).map_err(anyhow::Error::from), SHUTDOWN_TIMEOUT)
-            }
-            _ = sigterm.recv() => {
-                tracing::info!("SIGTERM, shutting down");
-                (Ok(()), SIGNAL_SHUTDOWN_TIMEOUT)
-            }
-            _ = sigint.recv() => {
-                tracing::info!("SIGINT, shutting down");
-                (Ok(()), SIGNAL_SHUTDOWN_TIMEOUT)
-            }
-        },
-        Err(e) => {
-            tracing::error!("MCP serve error: {e:?}");
-            (Err(e.into()), SHUTDOWN_TIMEOUT)
+    tokio::select! {
+        r = service.waiting() => {
+            tracing::info!("MCP session ended, shutting down");
+            (r.map(drop).map_err(anyhow::Error::from), SHUTDOWN_TIMEOUT)
         }
-    };
-    runtime.shutdown(within).await;
-    served
+        sig = signals.recv() => {
+            tracing::info!("{sig}, shutting down");
+            (Ok(()), SIGNAL_SHUTDOWN_TIMEOUT)
+        }
+    }
 }
 
 /// The socket `serve` uses: `--socket`, or the default under
@@ -273,10 +326,9 @@ const CANCEL_GRACE: Duration = Duration::from_secs(2);
 pub async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     // Before the socket exists, so a signal sent as soon as it appears is
     // handled (and the socket removed) rather than killing us.
-    let mut sigterm = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
-    let mut sigint = signal(SignalKind::interrupt()).context("installing SIGINT handler")?;
-
+    let mut signals = Signals::install()?;
     let path = serve_socket_path(&args)?;
+    // From here an early return drops the guard, which removes the socket.
     let mcp = socket::bind_private(&path, "MCP socket").await?;
     let socket_path = mcp.guard.path().to_path_buf();
     let runtime = Runtime::start(
@@ -287,18 +339,19 @@ pub async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     )
     .await?;
 
+    // No `?` from here to the shutdown: every way out goes through it.
     let ct = CancellationToken::new();
     let app = mcp_http::router(runtime.server(), ct.clone());
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let mut server = tokio::spawn(
-        axum::serve(
-            mcp.listener,
-            app.into_make_service_with_connect_info::<PeerCred>(),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = stop_rx.await;
-        })
-        .into_future(),
+    let mut http = HttpServer::spawn(
+        http_serve::Listener::Unix(mcp.listener),
+        app,
+        http_serve::Limits {
+            // Only our uid can reach the socket.
+            max_connections: None,
+            header_read_timeout: Duration::from_secs(30),
+        },
+        CancellationToken::new(),
+        "MCP",
     );
     tracing::info!(
         "Scry MCP serving http://localhost{} on unix socket {} — one namespace, shared by \
@@ -307,51 +360,40 @@ pub async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
         socket_path.display()
     );
 
-    let signal_name = tokio::select! {
-        _ = sigterm.recv() => "SIGTERM",
-        _ = sigint.recv() => "SIGINT",
-        result = &mut server => {
-            runtime.shutdown(SHUTDOWN_TIMEOUT).await;
-            match result {
-                Ok(Ok(())) => bail!("the MCP listener on {} stopped unexpectedly", socket_path.display()),
-                Ok(Err(e)) => bail!("the MCP listener on {} failed: {e}", socket_path.display()),
-                Err(e) => bail!("the MCP listener task on {} died: {e}", socket_path.display()),
-            }
+    let outcome = tokio::select! {
+        sig = signals.recv() => {
+            tracing::info!("received {sig}, shutting down");
+            Ok(())
+        }
+        msg = http.died() => {
+            tracing::error!("{msg}");
+            Err(anyhow::anyhow!("the MCP listener on {}: {msg}", socket_path.display()))
         }
     };
-    tracing::info!("received {signal_name}, shutting down");
     // Stop accepting, and let in-flight requests finish for DRAIN. Only then
     // cancel the rmcp token, which cancels whatever is still running (its
-    // cells are interrupted) so the clients get an answer.
-    let _ = stop_tx.send(());
-    let finished = match tokio::time::timeout(DRAIN, &mut server).await {
-        Ok(result) => Some(result),
-        Err(_) => {
-            tracing::warn!(
-                "MCP requests still running after {}s; cancelling them",
-                DRAIN.as_secs()
-            );
-            ct.cancel();
-            match tokio::time::timeout(CANCEL_GRACE, &mut server).await {
-                Ok(result) => Some(result),
-                Err(_) => {
-                    tracing::warn!("closing the remaining MCP connections");
-                    server.abort();
-                    None
-                }
-            }
+    // cells are interrupted) so the clients get an answer. Then close what
+    // is left and wait until every connection is gone.
+    http.begin_stop();
+    if !http.wait_stopped(DRAIN).await {
+        tracing::warn!(
+            "MCP requests still running after {}s; cancelling them",
+            DRAIN.as_secs()
+        );
+        ct.cancel();
+        if !http.wait_stopped(CANCEL_GRACE).await {
+            tracing::warn!("closing the remaining MCP connections");
         }
-    };
+    }
     ct.cancel();
-    match finished {
-        Some(Ok(Ok(()))) | None => {}
-        Some(Ok(Err(e))) => tracing::warn!("MCP listener error during shutdown: {e}"),
-        Some(Err(e)) => tracing::warn!("MCP listener task failed during shutdown: {e}"),
+    let report = http.force_stop().await;
+    if report.aborted > 0 {
+        tracing::warn!("closed {} MCP connection(s) mid-request", report.aborted);
     }
     runtime.shutdown(SHUTDOWN_TIMEOUT).await;
     // Removes the socket file, if it is still ours.
     drop(mcp.guard);
-    Ok(())
+    outcome
 }
 
 #[cfg(test)]

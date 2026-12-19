@@ -751,3 +751,40 @@ async fn shutdown_leaves_a_replaced_socket_alone() {
         serve.stderr()
     );
 }
+
+/// Long-lived connections don't hold up (or outlive) shutdown: an idle
+/// keep-alive MCP connection and an open gallery SSE stream are closed, and
+/// the process exits promptly.
+#[tokio::test]
+async fn sigterm_closes_keep_alive_and_sse_connections() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    let gsock = dir.path().join("gallery.sock");
+    let gspec = format!("unix:{}", gsock.display());
+    let mut serve = ServeProcess::start(&socket, &["--gallery", &gspec]).await;
+    let host = [("Host", "localhost")];
+
+    let mut idle = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    assert_eq!(
+        request_keep_open(&mut idle, "GET", "/mcp", &host).await,
+        405
+    );
+    let mut sse = tokio::net::UnixStream::connect(&gsock).await.unwrap();
+    assert_eq!(
+        request_keep_open(&mut sse, "GET", "/gallery/events", &host).await,
+        200
+    );
+
+    let started = std::time::Instant::now();
+    let status = serve.signal_and_wait(libc::SIGTERM).await;
+    assert!(status.success(), "{status}");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "an idle connection held up shutdown for {:?}",
+        started.elapsed()
+    );
+    assert!(closed_within(&mut idle, Duration::from_secs(1)).await);
+    assert!(closed_within(&mut sse, Duration::from_secs(1)).await);
+    assert!(!socket.exists() && !gsock.exists());
+}

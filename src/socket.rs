@@ -41,7 +41,6 @@ use axum::extract::{ConnectInfo, Request};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::serve::IncomingStream;
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -481,11 +480,11 @@ pub struct Cred {
     pub pid: Option<i32>,
 }
 
-impl axum::extract::connect_info::Connected<IncomingStream<'_, UnixListener>> for PeerCred {
-    fn connect_info(stream: IncomingStream<'_, UnixListener>) -> Self {
+impl PeerCred {
+    /// `SO_PEERCRED` of an accepted connection.
+    pub fn of(stream: &tokio::net::UnixStream) -> Self {
         PeerCred(
             stream
-                .io()
                 .peer_cred()
                 .map(|c| Cred {
                     uid: c.uid(),

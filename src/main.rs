@@ -30,8 +30,14 @@ fn serve_mcp(verb: impl std::future::Future<Output = anyhow::Result<()>>) -> any
         .with_writer(std::io::stderr)
         .with_ansi(false)
         .init();
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(verb)
+        .build()?;
+    let result = runtime.block_on(verb);
+    // The verb has already stopped everything it started. What can remain
+    // is a blocking read of stdin (when it isn't a pipe, rmcp falls back to
+    // tokio's blocking stdin, whose reads can't be cancelled): don't let it
+    // keep the process alive after a signal.
+    runtime.shutdown_timeout(std::time::Duration::from_millis(500));
+    result
 }

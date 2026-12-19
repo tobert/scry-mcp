@@ -36,7 +36,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 chrono = { version = "0.4", features = ["serde"] }
 futures-core = "0.3"
 tokio-stream = { version = "0.1", features = ["sync"] }
-tokio-util = "0.7"
+tokio-util = { version = "0.7", features = ["rt"] }
+# Our own accept loop (src/http_serve.rs): connection caps, header timeouts,
+# and connections that actually stop when the server does.
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = "0.5"
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]
