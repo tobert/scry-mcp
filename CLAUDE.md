@@ -61,6 +61,14 @@ is unlinked only if it is still our inode. The instructions and whiteboard descr
 posture (`server::Instance`: shared + socket path, or private stdio), the sandbox state, and
 the archive (on and where, or off).
 
+Under systemd (`contrib/systemd/scry-mcp.service`, a `Type=notify` user unit with
+`KillMode=mixed`) `serve` notifies through `src/sd_notify.rs`: `main` takes `NOTIFY_SOCKET` out
+of the environment before any thread or worker exists (workers must never inherit it), an
+unusable value is a startup error, `READY=1` goes out after `Runtime::start` and once the accept
+loop is spawned, `STOPPING=1` when shutdown begins, and a failed send is logged, not fatal. Tests in
+`tests/systemd.rs` use a fake notify socket; `common::scry_command()` removes an inherited
+`NOTIFY_SOCKET` so test servers never notify a real manager.
+
 The archive (`src/archive.rs`, `--state-dir`; `serve` defaults to
 `$XDG_STATE_HOME/scry/<socket-stem>-<hash8>`, `stdio` to none) writes every published board
 version and every cell through to disk and loads it at startup. Amy: "the gallery can view,

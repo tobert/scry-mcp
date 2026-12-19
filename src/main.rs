@@ -1,5 +1,6 @@
 use clap::Parser;
 use scry_mcp::cli::{Cli, Command, run_serve, run_stdio};
+use scry_mcp::sd_notify::{self, Notifier};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> anyhow::Result<()> {
@@ -11,8 +12,21 @@ fn main() -> anyhow::Result<()> {
         // and its file descriptors; it sets up its own diagnostics and never
         // starts a tokio runtime.
         Command::Worker => scry_mcp::worker::main(),
-        Command::Stdio(args) => serve_mcp(run_stdio(args)),
-        Command::Serve(args) => serve_mcp(run_serve(args)),
+        Command::Stdio(args) => {
+            // Only `serve` notifies; stdio just keeps it from its workers.
+            // SAFETY: no thread has been started yet.
+            drop(unsafe { sd_notify::take_from_env() });
+            serve_mcp(run_stdio(args))
+        }
+        Command::Serve(args) => {
+            // Taken out of the environment before any thread or worker
+            // exists, so no Python worker inherits it.
+            // SAFETY: no thread has been started yet.
+            let notifier = unsafe { sd_notify::take_from_env() }
+                .map(|value| Notifier::new(&value))
+                .transpose()?;
+            serve_mcp(run_serve(args, notifier))
+        }
     }
 }
 

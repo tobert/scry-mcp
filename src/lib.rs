@@ -25,6 +25,7 @@ pub mod http_serve;
 pub mod loadout;
 pub mod mcp_http;
 pub mod render;
+pub mod sd_notify;
 pub mod server;
 pub mod socket;
 pub mod worker;

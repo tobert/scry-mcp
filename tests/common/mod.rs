@@ -393,7 +393,15 @@ impl ServeProcess {
     /// Spawn `cmd` (a `serve` invocation) and wait until `socket` accepts.
     /// Unless `cmd` sets `XDG_STATE_HOME` itself, its default archive goes
     /// under the socket's (temporary) directory, never the real one.
-    pub async fn start_cmd(mut cmd: tokio::process::Command, socket: &std::path::Path) -> Self {
+    pub async fn start_cmd(cmd: tokio::process::Command, socket: &std::path::Path) -> Self {
+        let mut me = Self::spawn_cmd(cmd, socket);
+        me.wait_ready().await;
+        me
+    }
+
+    /// Spawn `cmd` (a `serve` invocation) without waiting for it to serve.
+    /// The state dir is isolated as in [`Self::start_cmd`].
+    pub fn spawn_cmd(mut cmd: tokio::process::Command, socket: &std::path::Path) -> Self {
         isolate_state_home(&mut cmd, socket);
         cmd.env("RUST_LOG", "scry_mcp=info")
             .stdin(std::process::Stdio::null())
@@ -414,31 +422,36 @@ impl ServeProcess {
                 s.push('\n');
             }
         });
-        let mut me = Self {
+        Self {
             child,
             socket: socket.to_path_buf(),
             stderr,
-        };
+        }
+    }
+
+    /// Wait until the socket answers HTTP; panics if serve exits first or
+    /// after [`SERVE_DEADLINE`].
+    pub async fn wait_ready(&mut self) {
         let end = tokio::time::Instant::now() + SERVE_DEADLINE;
         loop {
             // Ready means the application answers HTTP, not just that the
             // socket accepts: bind (and the backlog) come before chmod and
             // before the server starts serving.
-            if http_answers(socket).await {
-                return me;
+            if http_answers(&self.socket).await {
+                return;
             }
-            if let Some(status) = me.child.try_wait().expect("try_wait") {
+            if let Some(status) = self.child.try_wait().expect("try_wait") {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 panic!(
                     "scry-mcp serve exited ({status}) before its socket was ready:\n{}",
-                    me.stderr()
+                    self.stderr()
                 );
             }
             assert!(
                 tokio::time::Instant::now() < end,
                 "socket {} never became ready:\n{}",
-                socket.display(),
-                me.stderr()
+                self.socket.display(),
+                self.stderr()
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -487,9 +500,15 @@ pub fn isolate_state_home(cmd: &mut tokio::process::Command, socket: &std::path:
 /// that doesn't exist, so the user's own loadouts
 /// (`~/.config/scry/loadouts`) never leak into a test. Every test that runs
 /// the binary starts here.
+///
+/// `NOTIFY_SOCKET` is removed too: when the tests run inside a systemd
+/// service (an agent's shell, CI), an inherited one would have every test
+/// server tell that service manager it is READY or STOPPING. Tests that want
+/// readiness set their own.
 pub fn scry_command() -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(BIN);
-    cmd.env("XDG_CONFIG_HOME", no_config_home());
+    cmd.env("XDG_CONFIG_HOME", no_config_home())
+        .env_remove("NOTIFY_SOCKET");
     cmd
 }
 
