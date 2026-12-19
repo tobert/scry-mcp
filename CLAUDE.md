@@ -1,8 +1,9 @@
 # Scry MCP
 
-scry-mcp is an MCP built in rust with two tools: `whiteboard()` and `whiteboard_list()`.
-A whiteboard call includes python code for generating SVG, run in a per-board worker process. An optional `alt` parameter
-is embedded as `<desc>` in the SVG and as an iTXt Description chunk in the PNG.
+scry-mcp is an MCP built in rust with two tools: `whiteboard()` and `whiteboard_list()`. A
+whiteboard call includes python code for generating SVG, run in a per-board worker process. An
+optional `alt` parameter is embedded as `<desc>` in the SVG and as an iTXt Description chunk in
+the PNG.
 
 Run it with a verb: `scry-mcp stdio` serves MCP on stdin/stdout; `scry-mcp serve` serves
 MCP over Streamable HTTP at `/mcp` on a Unix socket (`--socket`, default
@@ -11,22 +12,22 @@ exits non-zero. There is no TCP listener for MCP, on purpose (Amy: "never. let s
 us into it later"); don't add one.
 
 `serve` (`src/cli.rs`, `src/mcp_http.rs`) runs rmcp's `StreamableHttpService` stateless with
-JSON responses. Its factory hands out clones of one `ScryServer`, so every client of the
-socket shares one namespace (Amy: "a scry process has one namespace"); never build fresh
-state per request or per client. `mcp_http::request_guard` enforces our Host/Origin policy before rmcp (any Origin → 403;
-exactly one loopback Host; absolute-form authority must match Host); rmcp's checks alone let
-repeated Hosts, `localhost:abc` and foreign absolute-form targets reach tools (shown by the
-canary test in `tests/serve_uds.rs`). `src/socket.rs` holds the socket rules shared with `unix:` galleries: the path is walked
-from `/` with `O_PATH|O_NOFOLLOW` (no symlinks, no `..`; every ancestor root- or euid-owned
-and not group/world-writable unless sticky), the parent dir is ours and not
-group/world-writable (created 0700), everything after goes through the dir fd (`*at` calls;
-bind/connect via `/proc/self/fd/N/NAME`), `PATH.lock` is flocked for the process
-lifetime (makes check-unlink-bind race-free), the socket is 0600, a peer whose
-`SO_PEERCRED` uid isn't our euid gets 403, a live socket means refuse to start, a stale one
-is replaced, a non-socket is never touched, and on shutdown the socket is unlinked only if
-it is still our inode. The instructions and whiteboard description state the instance
-posture (`server::Instance`: shared + socket path, or private stdio), the sandbox state,
-and the retention.
+JSON responses. Its factory hands out clones of one `ScryServer`, so every client of the socket
+shares one namespace (Amy: "a scry process has one namespace"); never build fresh state per
+request or per client. `mcp_http::request_guard` enforces our Host/Origin policy before rmcp
+(any Origin → 403; exactly one loopback Host; absolute-form authority must match Host); rmcp's
+checks alone let repeated Hosts, `localhost:abc` and foreign absolute-form targets reach tools
+(shown by the canary test in `tests/serve_uds.rs`). `src/socket.rs` holds the socket rules
+shared with `unix:` galleries: the path is walked from `/` with `O_PATH|O_NOFOLLOW` (no
+symlinks, no `..`; every ancestor root- or euid-owned and not group/world-writable unless
+sticky), the parent dir is ours and not group/world-writable (created 0700), everything after
+goes through the dir fd (`*at` calls; bind/connect via `/proc/self/fd/N/NAME`), `PATH.lock` is
+flocked for the process lifetime (makes check-unlink-bind race-free), the socket is 0600, a
+peer whose `SO_PEERCRED` uid isn't our euid gets 403, a live socket means refuse to start, a
+stale one is replaced, a non-socket is never touched, and on shutdown the socket is unlinked
+only if it is still our inode. The instructions and whiteboard description state the instance
+posture (`server::Instance`: shared + socket path, or private stdio), the sandbox state, and
+the retention.
 
 Both listeners run on `src/http_serve.rs`, our own accept loop (not `axum::serve`): every
 connection task lives in a `JoinSet`, so `stop()` really closes keep-alive and SSE connections
@@ -37,16 +38,16 @@ of the span between `Runtime::start` and it. Whiteboard calls hold a per-board l
 `CellReport`.
 
 The gallery (`--gallery tcp:HOST:PORT|unix:PATH`, `src/gallery.rs`) has its own listener and
-router, with `GalleryLimits` (connections, SSE streams, header timeout). Its state is `board::BoardsView`, a read-only view of the board store with no path
-to the executor. It allows GET/HEAD only, checks `Host` against loopback names plus the bind
-host, and sends a CSP on every response. Pages load `/gallery/app.js` and `/gallery/style.css`,
-so keep inline script and inline event handlers out of them. Raw SVG gets `SVG_CSP` (sandbox).
-Handlers copy what they need out of the board store (`svg`/`png` are `Arc`s) and build pages
-after releasing its lock.
+router, with `GalleryLimits` (connections, SSE streams, header timeout). Its state is
+`board::BoardsView`, a read-only view of the board store with no path to the executor. It
+allows GET/HEAD only, checks `Host` against loopback names plus the bind host, and sends a CSP
+on every response. Pages load `/gallery/app.js` and `/gallery/style.css`, so keep inline script
+and inline event handlers out of them. Raw SVG gets `SVG_CSP` (sandbox). Handlers copy what
+they need out of the board store (`svg`/`png` are `Arc`s) and build pages after releasing its
+lock.
 
-The server negotiates both the 2025-11-25 `initialize`
-handshake and the 2026-07-28 stateless `server/discover` lifecycle; don't pin a protocol
-version in `get_info()`.
+The server negotiates both the 2025-11-25 `initialize` handshake and the 2026-07-28 stateless
+`server/discover` lifecycle; don't pin a protocol version in `get_info()`.
 
 The crate is a library (`src/lib.rs`) plus a thin CLI (`src/main.rs`, verbs in `src/cli.rs`).
 Integration tests in `tests/` drive `ScryServer` in-process over `tokio::io::duplex` and the
