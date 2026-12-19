@@ -1,6 +1,4 @@
 use chrono::{DateTime, Utc};
-use pyo3::Py;
-use pyo3::types::PyDict;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,7 +20,6 @@ pub struct Board {
     pub svg: String,
     pub png: Vec<u8>,
     pub alt: String,
-    pub namespace: Py<PyDict>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub history: Vec<Snapshot>,

@@ -5,12 +5,15 @@
 //! stdio.
 
 use crate::board::AppState;
+use crate::exec::{WorkerConfig, WorkerExecutor};
 use crate::gallery;
-use crate::server::ScryServer;
+use crate::server::{ScryServer, ServerOptions};
 use clap::{Args, Parser, Subcommand};
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -29,12 +32,53 @@ pub struct Cli {
 pub enum Command {
     /// Serve MCP over stdin/stdout (for clients that spawn scry as a child process).
     Stdio(StdioArgs),
+    /// Internal: one notebook's Python worker, spawned by the server. Speaks
+    /// a framed protocol on stdin/stdout; not for direct use.
+    #[command(hide = true)]
+    Worker,
 }
 
 #[derive(Debug, Args)]
 pub struct StdioArgs {
     #[command(flatten)]
     pub output: OutputArgs,
+    #[command(flatten)]
+    pub exec: ExecArgs,
+}
+
+/// How Python runs. Shared by every verb that serves MCP.
+#[derive(Debug, Args)]
+pub struct ExecArgs {
+    /// Turn off the advisory sandbox: unrestricted imports and the normal
+    /// builtins (open, exec, eval, ...). Python runs with the server's full
+    /// user privileges either way; the sandbox only prevents accidents.
+    #[arg(long)]
+    pub no_sandbox: bool,
+    /// Seconds a cell may run before it is interrupted (SIGINT, raising
+    /// KeyboardInterrupt). A cell that ignores the interrupt for 3 more
+    /// seconds has its worker killed and its notebook state is lost.
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    pub exec_timeout: u64,
+    /// Most notebooks at once; each has its own Python worker process.
+    /// Creating one more fails with an error (nothing is evicted).
+    #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..=4096))]
+    pub max_workers: u32,
+}
+
+impl ExecArgs {
+    /// The executor for these args, running workers from `worker_bin`.
+    pub fn executor(&self, worker_bin: PathBuf) -> WorkerExecutor {
+        let mut config = WorkerConfig::new(worker_bin);
+        config.sandbox = !self.no_sandbox;
+        config.max_workers = self.max_workers as usize;
+        WorkerExecutor::new(config)
+    }
+
+    pub fn server_options(&self) -> ServerOptions {
+        ServerOptions {
+            exec_timeout: Duration::from_secs(self.exec_timeout),
+        }
+    }
 }
 
 /// Where board output goes besides the MCP response: the web gallery and/or
@@ -77,6 +121,20 @@ pub async fn run_stdio(args: StdioArgs) -> anyhow::Result<()> {
 
     let state = AppState::new(gallery_addr.clone(), output_dir);
 
+    let worker_bin = std::env::current_exe()
+        .map_err(|e| anyhow::anyhow!("cannot locate the scry-mcp binary to run workers: {e}"))?;
+    let executor = args.exec.executor(worker_bin);
+    tracing::info!(
+        "Python workers: sandbox {}, cell timeout {}s, max {} notebooks",
+        if executor.config().sandbox {
+            "on"
+        } else {
+            "OFF"
+        },
+        args.exec.exec_timeout,
+        executor.config().max_workers,
+    );
+
     // Spawn web gallery only if --port was provided
     let gallery_handle = if let Some((ref addr, port)) = gallery_addr {
         let gallery_router = gallery::router(state.clone());
@@ -93,7 +151,7 @@ pub async fn run_stdio(args: StdioArgs) -> anyhow::Result<()> {
         None
     };
 
-    let server = ScryServer::new(state);
+    let server = ScryServer::new(state, Arc::new(executor), args.exec.server_options());
     let service = server.serve(stdio()).await.inspect_err(|e| {
         tracing::error!("MCP serve error: {e:?}");
     })?;
@@ -138,10 +196,71 @@ mod tests {
             "/tmp/x",
         ])
         .expect("stdio with args parses");
-        let Command::Stdio(args) = cli.command;
+        let Command::Stdio(args) = cli.command else {
+            panic!("expected stdio");
+        };
         assert_eq!(args.output.port, Some(3333));
         assert_eq!(args.output.address, "127.0.0.1");
         assert_eq!(args.output.output_dir, Some(PathBuf::from("/tmp/x")));
+    }
+
+    #[test]
+    fn exec_defaults_are_sandboxed_30s_16_workers() {
+        let cli = Cli::try_parse_from(["scry-mcp", "stdio"]).unwrap();
+        let Command::Stdio(args) = cli.command else {
+            panic!("expected stdio");
+        };
+        assert!(!args.exec.no_sandbox, "sandbox defaults on");
+        assert_eq!(args.exec.exec_timeout, 30);
+        assert_eq!(args.exec.max_workers, 16);
+        let executor = args.exec.executor(PathBuf::from("/bin/false"));
+        assert!(executor.config().sandbox);
+        assert_eq!(
+            args.exec.server_options().exec_timeout,
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn exec_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "scry-mcp",
+            "stdio",
+            "--no-sandbox",
+            "--exec-timeout",
+            "5",
+            "--max-workers",
+            "2",
+        ])
+        .unwrap();
+        let Command::Stdio(args) = cli.command else {
+            panic!("expected stdio");
+        };
+        let executor = args.exec.executor(PathBuf::from("/bin/false"));
+        assert!(!executor.config().sandbox);
+        assert_eq!(executor.config().max_workers, 2);
+        assert_eq!(
+            args.exec.server_options().exec_timeout,
+            Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn exec_limits_reject_zero() {
+        assert!(Cli::try_parse_from(["scry-mcp", "stdio", "--exec-timeout", "0"]).is_err());
+        assert!(Cli::try_parse_from(["scry-mcp", "stdio", "--max-workers", "0"]).is_err());
+    }
+
+    #[test]
+    fn worker_verb_parses_but_is_hidden() {
+        let cli = Cli::try_parse_from(["scry-mcp", "worker"]).unwrap();
+        assert!(matches!(cli.command, Command::Worker));
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("stdio"), "{help}");
+        assert!(
+            !help.contains("worker"),
+            "worker verb must not be advertised: {help}"
+        );
     }
 
     #[test]

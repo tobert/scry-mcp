@@ -183,11 +183,10 @@ async fn tools_list_is_deterministic() {
     b.cancel().await.expect("cancel");
 }
 
-// --- whiteboard round-trips (execute Python: hold PYTHON_LOCK) -------------
+// --- whiteboard round-trips (each board runs in a worker process) ----------
 
 #[tokio::test]
 async fn whiteboard_renders_png_over_both_lifecycles() {
-    let _py = PYTHON_LOCK.lock().await;
     for client in [
         initialize_client(ProtocolVersion::V_2025_11_25).await,
         discover_client().await,
@@ -215,7 +214,6 @@ async fn whiteboard_renders_png_over_both_lifecycles() {
 
 #[tokio::test]
 async fn whiteboard_rejects_malformed_svg() {
-    let _py = PYTHON_LOCK.lock().await;
     let client = discover_client().await;
     let result = to_json(
         &client
@@ -239,7 +237,6 @@ async fn whiteboard_rejects_malformed_svg() {
 
 #[tokio::test]
 async fn whiteboard_reports_python_traceback() {
-    let _py = PYTHON_LOCK.lock().await;
     let client = discover_client().await;
     let result = to_json(
         &client
@@ -260,7 +257,6 @@ async fn whiteboard_reports_python_traceback() {
 
 #[tokio::test]
 async fn whiteboard_returns_stdout() {
-    let _py = PYTHON_LOCK.lock().await;
     let client = initialize_client(ProtocolVersion::V_2025_11_25).await;
     let code = format!("print('scry-stdout-marker')\n{VALID_SVG_CODE}");
     let result = to_json(
@@ -274,6 +270,219 @@ async fn whiteboard_returns_stdout() {
     assert!(
         text.contains("--- stdout ---\nscry-stdout-marker"),
         "stdout captured: {text}"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+// --- workers, sandbox posture, interrupts (phase 1) ---------------------------
+
+use scry_mcp::server::ServerOptions;
+use std::time::Duration;
+
+async fn client_for(server: scry_mcp::server::ScryServer) -> Client {
+    client_config(ProtocolVersion::V_2025_11_25)
+        .serve(spawn_server(server))
+        .await
+        .expect("initialize")
+}
+
+async fn call(client: &Client, board: &str, code: &str) -> Value {
+    to_json(
+        &client
+            .call_tool(whiteboard_call(board, code))
+            .await
+            .expect("tools/call returns a result"),
+    )
+}
+
+fn fast_options(secs: u64) -> ServerOptions {
+    ServerOptions {
+        exec_timeout: Duration::from_secs(secs),
+    }
+}
+
+/// The server renders and stores boards but never runs Python itself; every
+/// cell goes to a worker process.
+#[tokio::test]
+async fn server_process_never_initializes_python() {
+    let client = discover_client().await;
+    let result = call(&client, "no-python-here", VALID_SVG_CODE).await;
+    assert!(!is_error(&result), "{result}");
+    assert_eq!(
+        unsafe { pyo3::ffi::Py_IsInitialized() },
+        0,
+        "the server process must not start an interpreter"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn tool_description_and_instructions_state_the_sandbox_posture() {
+    for sandbox in [true, false] {
+        let mut config = worker_config();
+        config.sandbox = sandbox;
+        let client = client_for(scry_server_with(config, fast_options(7))).await;
+        let tools = client.list_all_tools().await.expect("tools/list");
+        let wb = tools.iter().find(|t| t.name == "whiteboard").unwrap();
+        let desc = wb.description.as_deref().unwrap();
+        let instructions = client
+            .peer_info()
+            .unwrap()
+            .instructions
+            .clone()
+            .unwrap_or_default();
+        for text in [desc, instructions.as_str()] {
+            if sandbox {
+                assert!(text.contains("Python sandbox: ON"), "{text}");
+                assert!(
+                    text.contains("math, random, json"),
+                    "lists the allowlist: {text}"
+                );
+                assert!(text.contains("open()"), "names disabled builtins: {text}");
+            } else {
+                assert!(text.contains("Python sandbox: OFF"), "{text}");
+                assert!(text.contains("unrestricted"), "{text}");
+            }
+            assert!(text.contains("7s"), "states the cell timeout: {text}");
+        }
+        client.cancel().await.expect("cancel");
+    }
+}
+
+#[tokio::test]
+async fn whiteboard_sandbox_errors_are_specific() {
+    let client = discover_client().await;
+    let result = call(&client, "sandboxed", "import os").await;
+    assert!(is_error(&result), "{result}");
+    let text = result_text(&result);
+    assert!(
+        text.contains("import of 'os' is blocked by the scry sandbox"),
+        "{text}"
+    );
+    let result = call(
+        &client,
+        "sandboxed",
+        &format!("import math\nr = math.floor(9.5)\n{VALID_SVG_CODE}"),
+    )
+    .await;
+    assert!(
+        !is_error(&result),
+        "import statements work for allowlisted modules: {result}"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn whiteboard_reports_interrupt_and_keeps_state() {
+    let client = client_for(scry_server_with(worker_config(), fast_options(1))).await;
+    assert!(!is_error(&call(&client, "spin", "x = 5").await));
+    let result = call(&client, "spin", "print('spinning')\nwhile True: pass").await;
+    assert!(is_error(&result), "{result}");
+    let text = result_text(&result);
+    assert!(text.contains("Execution interrupted"), "{text}");
+    assert!(text.contains("1s deadline"), "{text}");
+    assert!(
+        text.contains("still alive and keeps its Python state"),
+        "{text}"
+    );
+    assert!(text.contains("KeyboardInterrupt"), "{text}");
+    assert!(text.contains("--- stdout ---\nspinning"), "{text}");
+
+    let result = call(&client, "spin", "print('x is', x)").await;
+    let text = result_text(&result);
+    assert!(text.contains("x is 5"), "{text}");
+    assert!(!text.contains("restarted"), "{text}");
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn whiteboard_reports_kill_then_restart() {
+    let mut config = worker_config();
+    config.interrupt_grace = Duration::from_secs(1);
+    let client = client_for(scry_server_with(config, fast_options(1))).await;
+    assert!(!is_error(&call(&client, "mule", VALID_SVG_CODE).await));
+    assert!(!is_error(&call(&client, "mule", "y = 1").await));
+    let stubborn = "while True:\n    try:\n        while True: pass\n    except BaseException:\n        pass\n";
+    let result = call(&client, "mule", stubborn).await;
+    assert!(is_error(&result), "{result}");
+    let text = result_text(&result);
+    assert!(text.contains("Execution killed"), "{text}");
+    assert!(text.contains("did not stop within 1s of SIGINT"), "{text}");
+    assert!(text.contains("lost all of its Python state"), "{text}");
+
+    let result = call(&client, "mule", "print('y' in globals())").await;
+    assert!(!is_error(&result), "{result}");
+    let text = result_text(&result);
+    assert!(
+        text.starts_with("NOTE: board 'mule' was restarted with a fresh Python interpreter"),
+        "the restart is said first: {text}"
+    );
+    assert!(text.contains("was lost"), "{text}");
+    assert!(text.contains("--- stdout ---\nFalse"), "{text}");
+
+    // Said once, not on every call after.
+    let text = result_text(&call(&client, "mule", "pass").await);
+    assert!(!text.contains("restarted"), "{text}");
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn whiteboard_shows_stderr() {
+    let mut config = worker_config();
+    config.sandbox = false;
+    let client = client_for(scry_server_with(config, fast_options(10))).await;
+    let code = format!("import sys\nprint('to-err', file=sys.stderr)\n{VALID_SVG_CODE}");
+    let result = call(&client, "err", &code).await;
+    assert!(!is_error(&result), "{result}");
+    assert!(
+        result_text(&result).contains("--- stderr ---\nto-err"),
+        "{result}"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn whiteboard_worker_limit_is_a_clear_error() {
+    let mut config = worker_config();
+    config.max_workers = 1;
+    let client = client_for(scry_server_with(config, fast_options(10))).await;
+    assert!(!is_error(&call(&client, "only", "pass").await));
+    let result = call(&client, "second", "pass").await;
+    assert!(is_error(&result), "{result}");
+    let text = result_text(&result);
+    assert!(text.contains("worker limit is reached"), "{text}");
+    assert!(text.contains("--max-workers"), "{text}");
+    // The first board still works; the refused one left no board behind.
+    assert!(!is_error(&call(&client, "only", "pass").await));
+    let list = result_text(&to_json(
+        &client
+            .call_tool(rmcp::model::CallToolRequestParams::new("whiteboard_list"))
+            .await
+            .unwrap(),
+    ));
+    assert!(!list.contains("second"), "{list}");
+    client.cancel().await.expect("cancel");
+}
+
+/// A client that gives up on a call (rmcp's call_tool sends
+/// notifications/cancelled when dropped) interrupts the cell instead of
+/// leaving it spinning until the deadline.
+#[tokio::test]
+async fn cancelled_call_interrupts_the_cell() {
+    let client = client_for(scry_server_with(worker_config(), fast_options(30))).await;
+    assert!(!is_error(&call(&client, "cancel-me", "x = 3").await));
+    let gave_up = tokio::time::timeout(
+        Duration::from_millis(500),
+        client.call_tool(whiteboard_call("cancel-me", "while True: pass")),
+    )
+    .await;
+    assert!(gave_up.is_err(), "the spin cell can't finish on its own");
+    let started = std::time::Instant::now();
+    let text = result_text(&call(&client, "cancel-me", "print('x =', x)").await);
+    assert!(text.contains("x = 3"), "{text}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the next call waited for the 30s deadline: the cancel didn't interrupt"
     );
     client.cancel().await.expect("cancel");
 }

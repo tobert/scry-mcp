@@ -1378,6 +1378,7 @@ dependencies = [
  "clap",
  "crc32fast",
  "futures-core",
+ "libc",
  "pyo3",
  "resvg",
  "rmcp",
