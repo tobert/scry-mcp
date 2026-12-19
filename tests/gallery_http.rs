@@ -591,6 +591,41 @@ async fn slow_request_heads_time_out() {
     gallery.stop().await;
 }
 
+/// An idle keep-alive connection (one complete request answered, then
+/// nothing) is closed after the header timeout, not kept open forever: this
+/// is distinct from a half-sent head.
+#[tokio::test]
+async fn idle_keep_alive_connections_time_out() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let limits = GalleryLimits {
+        header_read_timeout: Duration::from_millis(300),
+        ..GalleryLimits::default()
+    };
+    let (gallery, addr, _state) = gallery_with(limits).await;
+    let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let host = [("Host", "localhost")];
+    assert_eq!(
+        request_keep_open(&mut s, "GET", "/gallery/style.css", &host).await,
+        200
+    );
+    // Still open right after the response: keep-alive is in effect.
+    assert!(
+        !closed_within(&mut s, Duration::from_millis(100)).await,
+        "the connection closed at once; keep-alive is not being exercised"
+    );
+    let idle_since = std::time::Instant::now();
+    assert!(
+        closed_within(&mut s, Duration::from_secs(5)).await,
+        "an idle keep-alive connection was never closed"
+    );
+    assert!(
+        idle_since.elapsed() < Duration::from_secs(3),
+        "closed only after {:?}",
+        idle_since.elapsed()
+    );
+    gallery.stop().await;
+}
+
 // --- the binary: every way out removes a unix gallery -------------------------
 
 async fn eventually_async<F, Fut>(within: Duration, mut cond: F) -> bool
