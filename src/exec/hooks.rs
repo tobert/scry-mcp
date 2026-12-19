@@ -47,6 +47,9 @@ pub enum SpawnHold {
     BeforeSpawn,
     /// Forked (the child runs), not yet handed to the requester.
     AfterSpawn,
+    /// The reply (child or spawn error) is sent; the thread is not yet
+    /// done with the job.
+    AfterReply,
 }
 
 /// Blocks a thread at a point until released. Once released, stays open.
