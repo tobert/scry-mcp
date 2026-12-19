@@ -625,6 +625,72 @@ async fn group_writable_parent_directory_is_refused() {
     assert!(!socket.exists(), "nothing was bound");
 }
 
+/// A symlink anywhere on the path could be retargeted after the checks: it
+/// is refused, whether it is an ancestor or the socket's own directory, and
+/// nothing is created behind it.
+#[tokio::test]
+async fn symlinks_on_the_socket_path_are_refused() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    for socket in [link.join("mcp.sock"), link.join("sub").join("mcp.sock")] {
+        let (status, stderr) = serve_expecting_failure(serve_cmd(&socket)).await;
+        assert!(!status.success(), "{}", socket.display());
+        assert!(stderr.contains("is a symlink"), "{stderr}");
+        assert!(
+            stderr.contains(&real.display().to_string()),
+            "the error names the real path: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&real).unwrap().count(),
+            0,
+            "nothing was created through the symlink"
+        );
+    }
+}
+
+/// A directory above the socket's that others can write to (and isn't
+/// sticky) lets them rename the socket's directory away and put their own
+/// in its place: refused, even though the socket's directory is ours.
+#[tokio::test]
+async fn a_mutable_ancestor_is_refused() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let shared = dir.path().join("shared");
+    let mine = shared.join("mine");
+    std::fs::create_dir_all(&mine).unwrap();
+    std::fs::set_permissions(&mine, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let socket = mine.join("mcp.sock");
+
+    let (status, stderr) = serve_expecting_failure(serve_cmd(&socket)).await;
+    assert!(!status.success());
+    assert!(stderr.contains("not sticky"), "{stderr}");
+    assert!(stderr.contains(&shared.display().to_string()), "{stderr}");
+    assert!(!socket.exists(), "nothing was bound");
+
+    // Sticky (like /tmp), with our own directory inside: fine.
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    let _serve = ServeProcess::start(&socket, &[]).await;
+}
+
+/// `..` in the path is refused rather than walked.
+#[tokio::test]
+async fn dot_dot_in_the_socket_path_is_refused() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    std::fs::create_dir(dir.path().join("a")).unwrap();
+    let socket = dir.path().join("a").join("..").join("mcp.sock");
+    let (status, stderr) = serve_expecting_failure(serve_cmd(&socket)).await;
+    assert!(!status.success());
+    assert!(stderr.contains("contains '..'"), "{stderr}");
+}
+
 /// SIGTERM: the socket is removed and the Python workers stop; exit status 0.
 #[tokio::test]
 async fn sigterm_removes_the_socket_and_stops_workers() {

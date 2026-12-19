@@ -286,6 +286,24 @@ async fn unix_gallery_refuses_a_non_socket_path() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep me");
 }
 
+/// The gallery socket follows the MCP socket's path rules: no symlinks.
+#[tokio::test]
+async fn unix_gallery_refuses_a_symlinked_directory() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let spec: GallerySpec = format!("unix:{}", link.join("gallery.sock").display())
+        .parse()
+        .unwrap();
+    let err = BoundGallery::bind(&spec).await.err().expect("must refuse");
+    assert!(format!("{err:#}").contains("is a symlink"), "{err:#}");
+    assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+}
+
 // --- through the binary: board references follow the gallery spec ------------------
 
 fn gallery_line(text: &str) -> String {

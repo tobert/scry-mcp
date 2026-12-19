@@ -14,8 +14,11 @@ us into it later"); don't add one.
 JSON responses. Its factory hands out clones of one `ScryServer`, so every client of the
 socket shares one namespace (Amy: "a scry process has one namespace"); never build fresh
 state per request or per client. Any `Origin` header gets 403, and so does any non-loopback
-`Host`. `src/socket.rs` holds the socket rules shared with `unix:` galleries: the parent dir
-is ours and not group/world-writable (created 0700), `PATH.lock` is flocked for the process
+`Host`. `src/socket.rs` holds the socket rules shared with `unix:` galleries: the path is walked
+from `/` with `O_PATH|O_NOFOLLOW` (no symlinks, no `..`; every ancestor root- or euid-owned
+and not group/world-writable unless sticky), the parent dir is ours and not
+group/world-writable (created 0700), everything after goes through the dir fd (`*at` calls;
+bind/connect via `/proc/self/fd/N/NAME`), `PATH.lock` is flocked for the process
 lifetime (makes check-unlink-bind race-free), the socket is 0600, a peer whose
 `SO_PEERCRED` uid isn't our euid gets 403, a live socket means refuse to start, a stale one
 is replaced, a non-socket is never touched, and on shutdown the socket is unlinked only if

@@ -124,12 +124,23 @@ material (secrets, credentials, personal data) on a shared instance.**
 
 Socket safety:
 
-- The socket's directory must belong to you and must not be group- or
+- The path must not contain symlinks or `..`. scry walks it from `/` one
+  directory at a time without following symlinks, so what it checks is what
+  it uses. If your runtime directory is reached through a symlink, give the
+  real path; the error names it.
+- Every directory above the socket's must be owned by root or by you and must
+  not be group- or world-writable, unless it is sticky like `/tmp`. Inside a
+  shared sticky directory, the directory scry uses must be yours. Otherwise
+  another user could rename part of the path and put their own directory in
+  its place.
+- The socket's own directory must belong to you and must not be group- or
   world-writable. scry creates it with mode 0700 if it doesn't exist (its
   parent must exist). Otherwise scry refuses to start.
-- The socket file is mode 0600, and every connection's peer credentials
-  (`SO_PEERCRED`) are checked: a client running as another uid, root included,
-  gets 403.
+- After those checks scry holds the directory open and does everything
+  through that descriptor: it opens the lock, inspects and removes a stale
+  socket, and binds and probes through `/proc/self/fd/N/NAME` (Linux has no
+  `bindat`, so `/proc` must be mounted). The socket is chmodded through its own
+  descriptor and is never reached through a symlink.
 - scry holds an exclusive lock on `PATH.lock` beside the socket while it
   runs, so two scry processes can't claim the same socket. The lock file is
   left in place.
@@ -137,8 +148,10 @@ Socket safety:
   stale socket that nothing is listening on is removed and replaced, and the
   log says so. A path that isn't a socket, or a socket owned by another user,
   is never touched; scry exits with an error.
-- At shutdown scry removes the socket only if the path is still the socket it
-  bound.
+- At shutdown, or if startup fails after the bind, scry removes the socket
+  only if the name is still the socket it bound. (Another process running as
+  you could swap it between that check and the unlink; it could also just run
+  code as you.)
 - Requests that carry an `Origin` header get 403, so no browser page can talk
   to it. So do requests with a `Host` other than `localhost`, `127.0.0.1` or
   `::1`.

@@ -1490,6 +1490,7 @@ dependencies = [
  "rmcp 3.11.0",
  "rmcp 3.16.0",
  "roxmltree",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",
