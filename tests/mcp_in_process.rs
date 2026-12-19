@@ -1,0 +1,265 @@
+//! In-process MCP tests: an rmcp client talks to `ScryServer` over
+//! `tokio::io::duplex`, exercising both lifecycles the server must support:
+//!
+//! - 2025-11-25 and earlier: the `initialize` handshake.
+//! - 2026-07-28: stateless, `server/discover` + per-request `_meta`, no
+//!   `initialize` at all (SEP-2575 / SEP-2567).
+
+mod common;
+
+use common::*;
+use rmcp::model::ProtocolVersion;
+use rmcp::service::RunningService;
+use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient, ServiceExt};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+type Client = RunningService<RoleClient, rmcp::model::ClientConfig>;
+
+async fn initialize_client(version: ProtocolVersion) -> Client {
+    client_config(version)
+        .serve(spawn_in_process_server())
+        .await
+        .expect("initialize handshake should succeed")
+}
+
+async fn discover_client() -> Client {
+    client_config(ProtocolVersion::LATEST)
+        .serve_with_lifecycle(
+            spawn_in_process_server(),
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            },
+        )
+        .await
+        .expect("server/discover startup should succeed")
+}
+
+async fn tool_names(client: &Client) -> Vec<String> {
+    client
+        .list_all_tools()
+        .await
+        .expect("tools/list")
+        .into_iter()
+        .map(|t| t.name.into_owned())
+        .collect()
+}
+
+// --- lifecycle -------------------------------------------------------------
+
+#[tokio::test]
+async fn initialize_2025_11_25_handshake() {
+    let client = initialize_client(ProtocolVersion::V_2025_11_25).await;
+    let info = client.peer_info().expect("server info after initialize");
+    assert_eq!(info.protocol_version, ProtocolVersion::V_2025_11_25);
+    let server_info = info
+        .server_info
+        .as_ref()
+        .expect("initialize carries serverInfo");
+    assert_eq!(server_info.name, "scry-mcp");
+    assert!(
+        info.capabilities.tools.is_some(),
+        "tools capability advertised"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+/// A client asking `initialize` for a version that has no handshake (or one
+/// we don't know) must be answered with the newest handshake version the
+/// server supports. Pinning an older version in `get_info()` breaks this: the
+/// pin becomes the fallback, so such clients get downgraded to it.
+#[tokio::test]
+async fn initialize_negotiates_newest_handshake_version() {
+    let client = initialize_client(ProtocolVersion::LATEST).await;
+    let info = client.peer_info().expect("server info after initialize");
+    assert_eq!(
+        info.protocol_version,
+        ProtocolVersion::LATEST_WITH_INITIALIZE,
+        "server should fall back to its newest initialize-capable version"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn discover_2026_07_28_stateless_lifecycle() {
+    let client = discover_client().await;
+    let info = client.peer_info().expect("server info after discover");
+    assert_eq!(info.protocol_version, ProtocolVersion::V_2026_07_28);
+    let server_info = info
+        .server_info
+        .as_ref()
+        .expect("discover carries serverInfo");
+    assert_eq!(server_info.name, "scry-mcp");
+
+    // No initialize was sent (Discover mode never falls back); tools/list
+    // must work on per-request metadata alone.
+    let names = tool_names(&client).await;
+    assert!(names.contains(&"whiteboard".to_string()), "got {names:?}");
+    client.cancel().await.expect("cancel");
+}
+
+/// The same lifecycle on the wire, without rmcp's client: proves the server
+/// answers `server/discover` and a `tools/list` with no `initialize` ever sent,
+/// and shows exactly what a 2026-07-28 client sees.
+#[tokio::test]
+async fn discover_raw_json_rpc_without_initialize() {
+    let io = spawn_in_process_server();
+    let (read, mut write) = tokio::io::split(io);
+    let mut lines = BufReader::new(read).lines();
+
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "raw-test", "version": "0" },
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+    let mut send = async |msg: Value| {
+        let mut line = serde_json::to_vec(&msg).unwrap();
+        line.push(b'\n');
+        write.write_all(&line).await.unwrap();
+    };
+
+    send(json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta": meta}})).await;
+    let discover: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(discover["id"], 1, "{discover}");
+    let result = &discover["result"];
+    let versions: Vec<&str> = result["supportedVersions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("supportedVersions missing: {discover}"))
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(versions.contains(&"2026-07-28"), "{versions:?}");
+    assert!(versions.contains(&"2025-11-25"), "{versions:?}");
+    assert_eq!(
+        result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "scry-mcp",
+        "{discover}"
+    );
+    assert!(result["capabilities"]["tools"].is_object(), "{discover}");
+
+    send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta": meta}})).await;
+    let list: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(list["id"], 2, "{list}");
+    assert!(list.get("error").is_none(), "tools/list failed: {list}");
+    assert_eq!(
+        list["result"]["resultType"], "complete",
+        "2026-07-28 results carry resultType: {list}"
+    );
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["whiteboard", "whiteboard_list"]);
+}
+
+// --- tools/list ------------------------------------------------------------
+
+#[tokio::test]
+async fn tools_list_is_deterministic() {
+    // Two independent servers and two lifecycles: the order must not depend
+    // on HashMap iteration or on which handshake the client used.
+    let a = initialize_client(ProtocolVersion::V_2025_11_25).await;
+    let b = discover_client().await;
+    let expected = ["whiteboard", "whiteboard_list"];
+    assert_eq!(tool_names(&a).await, expected);
+    assert_eq!(tool_names(&b).await, expected);
+    assert_eq!(tool_names(&a).await, expected, "stable on repeat");
+    a.cancel().await.expect("cancel");
+    b.cancel().await.expect("cancel");
+}
+
+// --- whiteboard round-trips (execute Python: hold PYTHON_LOCK) -------------
+
+#[tokio::test]
+async fn whiteboard_renders_png_over_both_lifecycles() {
+    let _py = PYTHON_LOCK.lock().await;
+    for client in [
+        initialize_client(ProtocolVersion::V_2025_11_25).await,
+        discover_client().await,
+    ] {
+        let result = to_json(
+            &client
+                .call_tool(whiteboard_call("roundtrip", VALID_SVG_CODE))
+                .await
+                .expect("tools/call"),
+        );
+        assert!(!is_error(&result), "{result}");
+        let content = result["content"].as_array().unwrap();
+        let image = content
+            .iter()
+            .find(|c| c["type"] == "image")
+            .unwrap_or_else(|| panic!("no image block: {result}"));
+        assert_eq!(image["mimeType"], "image/png");
+        assert!(!image["data"].as_str().unwrap().is_empty());
+        let text = result_text(&result);
+        assert!(text.contains("Board: roundtrip"), "{text}");
+        assert!(text.contains("Size: 800x600"), "{text}");
+        client.cancel().await.expect("cancel");
+    }
+}
+
+#[tokio::test]
+async fn whiteboard_rejects_malformed_svg() {
+    let _py = PYTHON_LOCK.lock().await;
+    let client = discover_client().await;
+    let result = to_json(
+        &client
+            .call_tool(whiteboard_call("bad-xml", MALFORMED_SVG_CODE))
+            .await
+            .expect("tools/call returns a result, not a protocol error"),
+    );
+    assert!(is_error(&result), "{result}");
+    let text = result_text(&result);
+    assert!(text.contains("well-formed XML"), "{text}");
+    assert!(
+        !result["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["type"] == "image"),
+        "no image for malformed SVG: {result}"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn whiteboard_reports_python_traceback() {
+    let _py = PYTHON_LOCK.lock().await;
+    let client = discover_client().await;
+    let result = to_json(
+        &client
+            .call_tool(whiteboard_call("raises", RAISING_CODE))
+            .await
+            .expect("tools/call returns a result, not a protocol error"),
+    );
+    assert!(is_error(&result), "{result}");
+    let text = result_text(&result);
+    assert!(text.contains("ValueError: kaboom from scry test"), "{text}");
+    assert!(text.contains("Traceback (most recent call last)"), "{text}");
+    assert!(
+        text.contains("in explode"),
+        "traceback names the raising frame: {text}"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn whiteboard_returns_stdout() {
+    let _py = PYTHON_LOCK.lock().await;
+    let client = initialize_client(ProtocolVersion::V_2025_11_25).await;
+    let code = format!("print('scry-stdout-marker')\n{VALID_SVG_CODE}");
+    let result = to_json(
+        &client
+            .call_tool(whiteboard_call("stdout", &code))
+            .await
+            .expect("tools/call"),
+    );
+    assert!(!is_error(&result), "{result}");
+    let text = result_text(&result);
+    assert!(
+        text.contains("--- stdout ---\nscry-stdout-marker"),
+        "stdout captured: {text}"
+    );
+    client.cancel().await.expect("cancel");
+}

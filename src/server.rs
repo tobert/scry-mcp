@@ -9,7 +9,7 @@ use rmcp::ServerHandler;
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, Implementation, ProtocolVersion, ServerCapabilities, ServerConfig,
+    CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig,
 };
 use rmcp::schemars;
 use rmcp::{tool, tool_handler, tool_router};
@@ -367,8 +367,11 @@ impl ServerHandler for ScryServer {
         let server_info = Implementation::new("scry-mcp", env!("CARGO_PKG_VERSION"))
             .with_title("Scry — Computational Scrying Glass")
             .with_description("MCP server for generating SVG visuals via Python code with live web gallery");
+        // No protocol version pin: rmcp negotiates across
+        // `supported_protocol_versions()` (all KNOWN_VERSIONS), answering
+        // `initialize` for 2025-11-25 and older and `server/discover` for
+        // 2026-07-28. See tests/mcp_in_process.rs.
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_protocol_version(ProtocolVersion::V_2025_03_26)
             .with_server_info(server_info)
             .with_instructions(
                 "Scry: computational scrying glass. Use 'whiteboard' to execute Python code \

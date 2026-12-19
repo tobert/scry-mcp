@@ -169,8 +169,9 @@ pub fn execute_python(
             })
         }
         Err(py_err) => {
-            // Format the traceback for the model to see
-            let traceback = py_err.to_string();
+            // Format the traceback for the model to see: frames with line
+            // numbers, then `ExcType: message`, like Python itself prints.
+            let traceback = format_traceback(py, &py_err);
             let mut msg = String::new();
             if !stdout.is_empty() {
                 msg.push_str("--- stdout ---\n");
@@ -180,6 +181,19 @@ pub fn execute_python(
             msg.push_str(&traceback);
             Err(ScryError::Python(msg))
         }
+    }
+}
+
+/// Render a Python exception the way the interpreter would: the
+/// `Traceback (most recent call last):` block (when there is one) followed by
+/// `ExcType: message`. Formatting the traceback can itself fail; that failure
+/// is reported alongside the original error rather than hidden.
+fn format_traceback(py: Python<'_>, err: &PyErr) -> String {
+    use pyo3::types::PyTracebackMethods;
+    match err.traceback(py).map(|tb| tb.format()) {
+        Some(Ok(frames)) => format!("{frames}{err}"),
+        Some(Err(fmt_err)) => format!("{err}\n(traceback unavailable: {fmt_err})"),
+        None => err.to_string(),
     }
 }
 
@@ -213,9 +227,24 @@ pub async fn create_namespace_async(width: u32, height: u32) -> Result<Py<PyDict
 mod tests {
     use super::*;
 
+    /// The interpreter is process-global and `execute_python` swaps the
+    /// process-global `sys.stdout`, so tests executing Python on parallel
+    /// threads can steal each other's output. Every test here runs through
+    /// [`with_py`], which holds this lock. Phase 1 (worker processes) removes
+    /// the shared interpreter and this lock.
+    static PY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Serialize on [`PY_TEST_LOCK`], then attach to the interpreter. The
+    /// lock is taken before the GIL so a waiter never holds the GIL.
+    fn with_py<R>(f: impl FnOnce(Python<'_>) -> R) -> R {
+        // A failed test poisons the lock; the next test still needs it.
+        let _guard = PY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Python::attach(f)
+    }
+
     #[test]
     fn test_sandbox_blocks_import() {
-        Python::attach(|py| {
+        with_py(|py| {
             let ns = create_namespace(py, 800, 600).unwrap();
             let result = execute_python(py, &ns, "import os", 800, 600);
             assert!(result.is_err(), "import os should fail in sandbox");
@@ -224,7 +253,7 @@ mod tests {
 
     #[test]
     fn test_sandbox_blocks_dunder_import() {
-        Python::attach(|py| {
+        with_py(|py| {
             let ns = create_namespace(py, 800, 600).unwrap();
             let result = execute_python(py, &ns, "__import__('os')", 800, 600);
             assert!(result.is_err(), "__import__ should not be available");
@@ -233,7 +262,7 @@ mod tests {
 
     #[test]
     fn test_sandbox_blocks_open() {
-        Python::attach(|py| {
+        with_py(|py| {
             let ns = create_namespace(py, 800, 600).unwrap();
             let result = execute_python(py, &ns, "open('/etc/passwd')", 800, 600);
             assert!(result.is_err(), "open() should not be available");
@@ -242,7 +271,7 @@ mod tests {
 
     #[test]
     fn test_sandbox_blocks_exec() {
-        Python::attach(|py| {
+        with_py(|py| {
             let ns = create_namespace(py, 800, 600).unwrap();
             let result = execute_python(py, &ns, "exec('x = 1')", 800, 600);
             assert!(result.is_err(), "exec() should not be available");
@@ -251,7 +280,7 @@ mod tests {
 
     #[test]
     fn test_sandbox_blocks_eval() {
-        Python::attach(|py| {
+        with_py(|py| {
             let ns = create_namespace(py, 800, 600).unwrap();
             let result = execute_python(py, &ns, "eval('1+1')", 800, 600);
             assert!(result.is_err(), "eval() should not be available");
@@ -260,7 +289,7 @@ mod tests {
 
     #[test]
     fn test_sandbox_blocks_subprocess() {
-        Python::attach(|py| {
+        with_py(|py| {
             let ns = create_namespace(py, 800, 600).unwrap();
             let result = execute_python(py, &ns, "import subprocess", 800, 600);
             assert!(result.is_err(), "import subprocess should fail");
@@ -269,7 +298,7 @@ mod tests {
 
     #[test]
     fn test_safe_modules_available() {
-        Python::attach(|py| {
+        with_py(|py| {
             let ns = create_namespace(py, 800, 600).unwrap();
             let result = execute_python(py, &ns, "x = math.sqrt(16)\nprint(x)", 800, 600);
             assert!(result.is_ok(), "math should be available: {:?}", result.err());
@@ -280,7 +309,7 @@ mod tests {
 
     #[test]
     fn test_svg_callback() {
-        Python::attach(|py| {
+        with_py(|py| {
             let ns = create_namespace(py, 800, 600).unwrap();
             let result = execute_python(py, &ns, "svg('<svg></svg>')", 800, 600).unwrap();
             assert_eq!(result.svg_content, Some("<svg></svg>".to_string()));
@@ -289,7 +318,7 @@ mod tests {
 
     #[test]
     fn test_namespace_persistence() {
-        Python::attach(|py| {
+        with_py(|py| {
             let ns = create_namespace(py, 800, 600).unwrap();
             execute_python(py, &ns, "counter = 1", 800, 600).unwrap();
             let result = execute_python(py, &ns, "counter += 1\nprint(counter)", 800, 600).unwrap();
@@ -299,10 +328,40 @@ mod tests {
 
     #[test]
     fn test_stdout_capture() {
-        Python::attach(|py| {
+        with_py(|py| {
             let ns = create_namespace(py, 800, 600).unwrap();
             let result = execute_python(py, &ns, "print('hello world')", 800, 600).unwrap();
             assert_eq!(result.stdout.trim(), "hello world");
+        });
+    }
+
+    #[test]
+    fn test_error_includes_traceback_with_line_numbers() {
+        with_py(|py| {
+            let ns = create_namespace(py, 800, 600).unwrap();
+            let code = "def boom():\n    raise ValueError('nope')\n\nboom()\n";
+            let err = execute_python(py, &ns, code, 800, 600)
+                .err()
+                .expect("raising code should fail")
+                .to_string();
+            assert!(err.contains("Traceback (most recent call last):"), "{err}");
+            assert!(err.contains("line 2, in boom"), "{err}");
+            assert!(err.trim_end().ends_with("ValueError: nope"), "{err}");
+        });
+    }
+
+    #[test]
+    fn test_error_keeps_stdout_before_traceback() {
+        with_py(|py| {
+            let ns = create_namespace(py, 800, 600).unwrap();
+            let err = execute_python(py, &ns, "print('before')\n1/0", 800, 600)
+                .err()
+                .expect("division by zero should fail")
+                .to_string();
+            let out = err.find("before").expect("stdout kept");
+            let tb = err.find("Traceback").expect("traceback present");
+            assert!(out < tb, "stdout precedes traceback: {err}");
+            assert!(err.contains("ZeroDivisionError"), "{err}");
         });
     }
 }

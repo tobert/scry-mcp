@@ -6,7 +6,6 @@ rust-version = "1.89"
 license = "MIT"
 authors = ["Amy Tobey <tobert@gmail.com>"]
 description = "Computational scrying glass — MCP server for visual computing with embedded Python, SVG rendering, and live web gallery"
-homepage = "https://github.com/tobert/scry-mcp"
 repository = "https://github.com/tobert/scry-mcp"
 readme = "README.md"
 keywords = ["mcp", "svg", "python", "visualization"]
@@ -33,3 +32,7 @@ chrono = { version = "0.4", features = ["serde"] }
 futures-core = "0.3"
 tokio-stream = { version = "0.1", features = ["sync"] }
 clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+rmcp = { version = "3.16", features = ["client", "transport-child-process"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "process", "time"] }
