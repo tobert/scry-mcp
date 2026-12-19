@@ -42,9 +42,12 @@
 //!   see [`super::spawner`].
 //! - Workers are only reaped after the leader and its group are SIGKILLed,
 //!   so neither the pid nor the pgid can be reused by an unrelated process
-//!   while we still signal them. Reaping is bounded ([`REAP_TIMEOUT`]); a
-//!   worker stuck in the kernel past that is left to tokio's orphan reaper
-//!   and never signalled again. Dropped workers are killed and reaped by
+//!   while we still signal them. Waiting is bounded ([`REAP_TIMEOUT`]); a
+//!   worker stuck in the kernel past that ([`Reap::TimedOutHandedOff`]) is
+//!   never signalled again, and a background task keeps waiting for it.
+//!   Until it is reaped it is *lingering* ([`Tasks`]), and its notebook's
+//!   name and slot stay reserved: a slot is released only once every worker
+//!   it had is confirmed reaped. Dropped workers are killed and reaped by
 //!   tokio's `kill_on_drop`.
 
 use super::protocol::{self, CellResult, FromWorker, KIND_LOG, KIND_MSG, ToWorker};
@@ -55,11 +58,12 @@ use super::{
 };
 use futures_core::future::BoxFuture;
 use std::collections::HashMap;
+use std::fmt;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
@@ -102,6 +106,8 @@ pub struct WorkerConfig {
     pub interrupt_grace: Duration,
     /// How long a fresh worker gets to start Python and report ready.
     pub startup_timeout: Duration,
+    #[cfg(test)]
+    pub(crate) hooks: super::hooks::Hooks,
 }
 
 impl WorkerConfig {
@@ -117,6 +123,70 @@ impl WorkerConfig {
             max_workers: Self::DEFAULT_MAX_WORKERS,
             interrupt_grace: Self::DEFAULT_INTERRUPT_GRACE,
             startup_timeout: Self::DEFAULT_STARTUP_TIMEOUT,
+            #[cfg(test)]
+            hooks: Default::default(),
+        }
+    }
+
+    fn reap_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(t) = self.hooks.reap_timeout {
+            return t;
+        }
+        REAP_TIMEOUT
+    }
+
+    fn stall(&self) -> Stall {
+        Stall {
+            #[cfg(test)]
+            rx: self.hooks.stall_reap.clone(),
+        }
+    }
+}
+
+/// What reaping waits on before `wait()`: a test hook (see `hooks`); empty
+/// in a real build.
+#[derive(Default)]
+struct Stall {
+    #[cfg(test)]
+    rx: Option<watch::Receiver<bool>>,
+}
+
+/// Wait for `child` to exit and reap it. The one place reaping waits, so a
+/// test can make it look like the kernel is holding the process.
+async fn reap_wait(child: &mut Child, stall: &mut Stall) -> io::Result<std::process::ExitStatus> {
+    #[cfg(test)]
+    if let Some(rx) = &mut stall.rx {
+        // A dropped sender ends the stall.
+        let _ = rx.wait_for(|stalled| !*stalled).await;
+    }
+    #[cfg(not(test))]
+    let _ = stall;
+    child.wait().await
+}
+
+/// How killing and reaping a worker ended.
+#[derive(Debug, Clone)]
+enum Reap {
+    /// Confirmed: `wait` returned this exit status (described).
+    Reaped(String),
+    /// Not reaped within this long after SIGKILL: stuck in the kernel. A
+    /// background task keeps waiting; the worker is lingering until then.
+    TimedOutHandedOff(Duration),
+    /// `wait` failed, so whether and by whom it was reaped is unknown. Never
+    /// signalled again and never confirmed: it lingers for good.
+    WaitError(String),
+}
+
+impl fmt::Display for Reap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Reap::Reaped(status) => f.write_str(status),
+            Reap::TimedOutHandedOff(t) => write!(
+                f,
+                "did not exit within {t:?} of SIGKILL (not reaped yet; still waiting for it)"
+            ),
+            Reap::WaitError(e) => write!(f, "unknown exit status (waiting for it failed: {e})"),
         }
     }
 }
@@ -260,7 +330,8 @@ fn pidfd_send_signal(pidfd: &OwnedFd, sig: libc::c_int) -> io::Result<()> {
 }
 
 struct Worker {
-    child: Child,
+    /// `None` once handed to a background reaper (or given up on).
+    child: Option<Child>,
     /// The leader's pidfd: readable once it exits, before it is reaped.
     exit: AsyncFd<OwnedFd>,
     proto: OwnedWriteHalf,
@@ -272,9 +343,14 @@ struct Worker {
     stderr: OutputPipe,
     pid: u32,
     next_id: u64,
-    /// Reaped, or handed to tokio's orphan reaper: either way no longer
-    /// ours to signal.
-    reaped: bool,
+    /// Set by the first kill-and-reap; from then on the worker is never
+    /// signalled again.
+    reap: Option<Reap>,
+    notebook: String,
+    /// Where a worker that isn't reaped in time is recorded as lingering.
+    tasks: Arc<Tasks>,
+    reap_timeout: Duration,
+    stall: Stall,
 }
 
 impl Worker {
@@ -302,10 +378,12 @@ impl Worker {
     /// SIGKILL the leader (directly: it may have left its group) and its
     /// original process group (what the cell started), then reap the leader.
     /// Both signals go out while the leader is unreaped, so neither its pid
-    /// nor the pgid can name anyone else's processes.
-    async fn kill_and_reap(&mut self) -> String {
-        if self.reaped {
-            return "already reaped".into();
+    /// nor the pgid can name anyone else's processes. Only
+    /// [`Reap::Reaped`] confirms the worker is gone; otherwise it is
+    /// recorded as lingering (see the module docs).
+    async fn kill_and_reap(&mut self) -> Reap {
+        if let Some(done) = &self.reap {
+            return done.clone();
         }
         if let Err(e) = pidfd_send_signal(self.exit.get_ref(), libc::SIGKILL)
             && e.raw_os_error() != Some(libc::ESRCH)
@@ -314,20 +392,53 @@ impl Worker {
         }
         killpg(self.pid, libc::SIGKILL);
         self.reader.abort();
-        let status = match tokio::time::timeout(REAP_TIMEOUT, self.child.wait()).await {
-            Ok(Ok(status)) => describe_status(status),
-            Ok(Err(e)) => format!("unknown exit status ({e})"),
+        // The child stays in `self` while we wait: if this future is
+        // dropped, Worker::drop still signals before the Child is dropped.
+        let child = self
+            .child
+            .as_mut()
+            .expect("an unreaped worker has its child");
+        let waited =
+            tokio::time::timeout(self.reap_timeout, reap_wait(child, &mut self.stall)).await;
+        let (pid, notebook) = (self.pid, self.notebook.as_str());
+        let reap = match waited {
+            Ok(Ok(status)) => Reap::Reaped(describe_status(status)),
+            Ok(Err(e)) => {
+                tracing::error!(
+                    notebook,
+                    pid,
+                    "waiting for a SIGKILLed worker failed: {e}; it can't be confirmed reaped \
+                     and its notebook's name stays reserved"
+                );
+                self.tasks.linger(notebook);
+                // Not ours to signal any more (someone may have reaped it):
+                // keep kill_on_drop from signalling its pid.
+                std::mem::forget(self.child.take());
+                Reap::WaitError(e.to_string())
+            }
             Err(_) => {
                 tracing::error!(
-                    pid = self.pid,
-                    "worker did not exit within {REAP_TIMEOUT:?} of SIGKILL; leaving it to \
-                     the runtime's orphan reaper"
+                    notebook,
+                    pid,
+                    "worker did not exit within {:?} of SIGKILL; still waiting for it in the \
+                     background, and its notebook's name stays reserved until then",
+                    self.reap_timeout
                 );
-                format!("did not exit within {REAP_TIMEOUT:?} of SIGKILL")
+                let id = self.tasks.linger(notebook);
+                let child = self.child.take().expect("checked above");
+                tokio::spawn(reap_late(
+                    child,
+                    std::mem::take(&mut self.stall),
+                    self.tasks.clone(),
+                    id,
+                    notebook.to_string(),
+                    pid,
+                ));
+                Reap::TimedOutHandedOff(self.reap_timeout)
             }
         };
-        self.reaped = true;
-        status
+        self.reap = Some(reap.clone());
+        reap
     }
 
     /// Wait (bounded) for the leader to exit on its own: after the channel
@@ -338,7 +449,7 @@ impl Worker {
 
     /// Kill and reap, then take what's buffered in the output pipes.
     async fn kill_and_drain(&mut self, out: &mut CaptureBuf, err: &mut CaptureBuf) -> String {
-        let status = self.kill_and_reap().await;
+        let status = self.kill_and_reap().await.to_string();
         self.stdout.drain_buffered(out);
         self.stderr.drain_buffered(err);
         status
@@ -348,7 +459,7 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.reader.abort();
-        if !self.reaped {
+        if self.reap.is_none() {
             // The Child's kill_on_drop SIGKILLs the leader and tokio reaps
             // it; this takes the rest of the group with it.
             let _ = pidfd_send_signal(self.exit.get_ref(), libc::SIGKILL);
@@ -357,7 +468,39 @@ impl Drop for Worker {
     }
 }
 
-fn killpg(pgid: u32, sig: libc::c_int) {
+/// Keep waiting for a worker that SIGKILL didn't reap in time; once it is
+/// reaped, it no longer lingers. Not an executor task: shutdown doesn't wait
+/// on the kernel, it reports the notebook as abandoned.
+async fn reap_late(
+    mut child: Child,
+    mut stall: Stall,
+    tasks: Arc<Tasks>,
+    id: u64,
+    notebook: String,
+    pid: u32,
+) {
+    match reap_wait(&mut child, &mut stall).await {
+        Ok(status) => {
+            tracing::warn!(
+                notebook,
+                pid,
+                "a lingering worker was reaped late: {}",
+                describe_status(status)
+            );
+            tasks.reaped_late(id);
+        }
+        Err(e) => {
+            tracing::error!(
+                notebook,
+                pid,
+                "waiting for a lingering worker failed: {e}; it stays unconfirmed"
+            );
+            std::mem::forget(child);
+        }
+    }
+}
+
+pub(super) fn killpg(pgid: u32, sig: libc::c_int) {
     if unsafe { libc::killpg(pgid as libc::pid_t, sig) } != 0 {
         let e = io::Error::last_os_error();
         // ESRCH: the group is already empty, which is fine.
@@ -479,8 +622,19 @@ struct Slot {
     /// stays in the registry, holding its name and its place under the cap,
     /// until its worker is reaped.
     closing: AtomicBool,
-    /// Set once teardown is complete.
-    gone: watch::Sender<bool>,
+    /// How far teardown has got.
+    gone: watch::Sender<Teardown>,
+}
+
+/// Progress of a slot's teardown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Teardown {
+    Running,
+    /// Its worker was killed but isn't confirmed reaped: the slot stays
+    /// reserved until it is.
+    Lingering,
+    /// Released from the registry.
+    Released,
 }
 
 impl Slot {
@@ -489,7 +643,7 @@ impl Slot {
             state: Arc::new(tokio::sync::Mutex::new(SlotState::Starting)),
             running: Mutex::new(None),
             closing: AtomicBool::new(false),
-            gone: watch::Sender::new(false),
+            gone: watch::Sender::new(Teardown::Running),
         }
     }
 }
@@ -512,12 +666,17 @@ impl Registry {
 
 type Notebooks = Arc<Mutex<Registry>>;
 
-/// Counts the executor's detached tasks (creates, runs, teardowns), so
-/// `shutdown()` can wait for them.
+/// The executor's books: its detached tasks (creates, runs, teardowns), so
+/// `shutdown()` can wait for them, and its *lingering* workers: SIGKILLed
+/// but not confirmed reaped, by notebook name.
 #[derive(Default)]
 struct Tasks {
     count: AtomicUsize,
     idle: Notify,
+    lingering: Mutex<HashMap<u64, String>>,
+    next_linger: AtomicU64,
+    /// Notified whenever a lingering worker is reaped.
+    reaped: Notify,
 }
 
 struct TaskGuard(Arc<Tasks>);
@@ -539,6 +698,74 @@ impl Tasks {
             notified.await;
         }
     }
+
+    /// Record a worker of `notebook` as killed but not reaped.
+    fn linger(&self, notebook: &str) -> u64 {
+        let id = self.next_linger.fetch_add(1, Ordering::SeqCst);
+        self.lingering
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, notebook.to_string());
+        id
+    }
+
+    fn reaped_late(&self, id: u64) {
+        self.lingering
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        self.reaped.notify_waiters();
+    }
+
+    /// Whether `notebook` has a worker that isn't confirmed reaped.
+    fn has_lingering(&self, notebook: &str) -> bool {
+        self.lingering
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|n| n == notebook)
+    }
+
+    /// Wait until every worker `notebook` had is confirmed reaped.
+    async fn until_reaped(&self, notebook: &str) {
+        loop {
+            let notified = self.reaped.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.has_lingering(notebook) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Release a notebook's name and slot once every worker it had is confirmed
+/// reaped: now, or (if one lingers) from a background task when it is. The
+/// slot's state must already be final (`Gone`).
+fn release_slot(tasks: &Arc<Tasks>, notebooks: &Notebooks, notebook: &str, slot: &Arc<Slot>) {
+    let release = |notebooks: &Notebooks, slot: &Arc<Slot>, notebook: &str| {
+        notebooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release(notebook, slot);
+        slot.gone.send_replace(Teardown::Released);
+    };
+    if !tasks.has_lingering(notebook) {
+        release(notebooks, slot, notebook);
+        return;
+    }
+    tracing::error!(
+        notebook,
+        "a worker of this notebook is not confirmed reaped; its name stays reserved until it is"
+    );
+    slot.gone.send_replace(Teardown::Lingering);
+    let (tasks, notebooks, slot) = (tasks.clone(), notebooks.clone(), slot.clone());
+    let notebook = notebook.to_string();
+    tokio::spawn(async move {
+        tasks.until_reaped(&notebook).await;
+        release(&notebooks, &slot, &notebook);
+    });
 }
 
 impl Drop for TaskGuard {
@@ -676,26 +903,24 @@ impl WorkerExecutor {
     }
 }
 
-/// Kill a dropped notebook's worker, then release its name and slot.
-async fn teardown(notebooks: Notebooks, notebook: String, slot: Arc<Slot>) {
+/// Kill a dropped notebook's worker, then release its name and slot (once
+/// every worker it had is confirmed reaped; see [`release_slot`]).
+async fn teardown(tasks: Arc<Tasks>, notebooks: Notebooks, notebook: String, slot: Arc<Slot>) {
     // Waits for the in-flight cell; queued calls get the lock first (it is
     // fair) and leave at once, since the slot is closing.
     let mut state = slot.state.lock().await;
     if let SlotState::Live(worker) = &mut *state {
-        let status = worker.kill_and_reap().await;
-        tracing::info!(notebook, "dropped notebook; worker {status}");
+        let reap = worker.kill_and_reap().await;
+        tracing::info!(notebook, "dropped notebook; worker {reap}");
     }
     *state = SlotState::Gone;
     drop(state);
-    notebooks
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .release(&notebook, &slot);
-    slot.gone.send_replace(true);
+    release_slot(&tasks, &notebooks, &notebook, &slot);
 }
 
 async fn spawn_worker(
     config: &WorkerConfig,
+    tasks: &Arc<Tasks>,
     notebook: &str,
     shutdown: &mut ShutdownRx,
 ) -> Result<Worker, ExecError> {
@@ -783,7 +1008,7 @@ async fn spawn_worker(
     let (tx, events) = mpsc::channel(16);
     let reader = tokio::spawn(reader_loop(read_half, notebook.to_string(), tx));
     let mut worker = Worker {
-        child,
+        child: Some(child),
         exit,
         proto: write_half,
         events,
@@ -798,7 +1023,11 @@ async fn spawn_worker(
         },
         pid,
         next_id: 1,
-        reaped: false,
+        reap: None,
+        notebook: notebook.to_string(),
+        tasks: tasks.clone(),
+        reap_timeout: config.reap_timeout(),
+        stall: config.stall(),
     };
 
     let init = protocol::encode_msg(&ToWorker::Init {
@@ -837,11 +1066,8 @@ async fn spawn_worker(
             return Ok(worker);
         }
         Ok(Err(StartupError::Shutdown)) => {
-            let status = worker.kill_and_reap().await;
-            tracing::info!(
-                notebook,
-                "abandoned a starting worker for shutdown; {status}"
-            );
+            let reap = worker.kill_and_reap().await;
+            tracing::info!(notebook, "abandoned a starting worker for shutdown; {reap}");
             return Err(ExecError::ShuttingDown);
         }
         Ok(Err(StartupError::Failed(message))) => message,
@@ -987,6 +1213,7 @@ async fn await_ready(
 async fn create_on(
     notebooks: Notebooks,
     config: Arc<WorkerConfig>,
+    tasks: Arc<Tasks>,
     notebook: String,
     mut shutdown: ShutdownRx,
 ) -> Result<(), ExecError> {
@@ -1024,12 +1251,13 @@ async fn create_on(
     };
     // Unpublishes the slot unless startup succeeds, even if it panics.
     let mut unpublish = Unpublish {
+        tasks: &tasks,
         notebooks: &notebooks,
         notebook: &notebook,
         slot: &slot,
         armed: true,
     };
-    match spawn_worker(&config, &notebook, &mut shutdown).await {
+    match spawn_worker(&config, &tasks, &notebook, &mut shutdown).await {
         Ok(worker) => {
             *guard = SlotState::Live(Box::new(worker));
             unpublish.armed = false;
@@ -1042,8 +1270,11 @@ async fn create_on(
     }
 }
 
-/// Removes a half-created notebook from the map on drop, unless disarmed.
+/// Removes a half-created notebook from the map on drop, unless disarmed
+/// (once a worker that failed to start is confirmed reaped; see
+/// [`release_slot`]).
 struct Unpublish<'a> {
+    tasks: &'a Arc<Tasks>,
     notebooks: &'a Notebooks,
     notebook: &'a str,
     slot: &'a Arc<Slot>,
@@ -1055,11 +1286,7 @@ impl Drop for Unpublish<'_> {
         if !self.armed {
             return;
         }
-        self.notebooks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .release(self.notebook, self.slot);
-        self.slot.gone.send_replace(true);
+        release_slot(self.tasks, self.notebooks, self.notebook, self.slot);
     }
 }
 
@@ -1078,14 +1305,15 @@ async fn idle_death(worker: &mut Worker) -> Option<String> {
         Ok(Event::Broken(e)) => format!("broke the protocol while idle ({e})"),
         Ok(Event::Msg(m)) => format!("sent an unexpected message while idle ({m:?})"),
     };
-    let status = worker.kill_and_reap().await;
-    Some(format!("its worker {what} [{status}]"))
+    let reap = worker.kill_and_reap().await;
+    Some(format!("its worker {what} [{reap}]"))
 }
 
 /// `Ok(None)`: the caller cancelled before the cell started; nothing ran.
 async fn run_on(
     slot: Arc<Slot>,
     config: Arc<WorkerConfig>,
+    tasks: Arc<Tasks>,
     notebook: String,
     request: RunRequest,
     ticket: Arc<Ticket>,
@@ -1119,7 +1347,7 @@ async fn run_on(
                 reason: reason.clone(),
             };
             tracing::warn!(notebook, "restarting dead notebook: {reason}");
-            let worker = spawn_worker(&config, &notebook, &mut shutdown).await?;
+            let worker = spawn_worker(&config, &tasks, &notebook, &mut shutdown).await?;
             *state = SlotState::Live(Box::new(worker));
             Some(Restart { reason })
         }
@@ -1139,8 +1367,8 @@ async fn run_on(
         // for the next caller: nothing ran in the new worker yet.
         Ok(None) => {
             if let Some(Restart { reason }) = restarted {
-                let status = worker.kill_and_reap().await;
-                tracing::info!(notebook, "cancelled before running; worker {status}");
+                let reap = worker.kill_and_reap().await;
+                tracing::info!(notebook, "cancelled before running; worker {reap}");
                 *state = SlotState::Dead { reason };
             }
             return Ok(None);
@@ -1150,16 +1378,16 @@ async fn run_on(
         // reaches the next call: nothing ran here either.
         Err(DriveError::Request(message)) => {
             if let Some(Restart { reason }) = restarted {
-                let status = worker.kill_and_reap().await;
-                tracing::info!(notebook, "request refused after a restart; worker {status}");
+                let reap = worker.kill_and_reap().await;
+                tracing::info!(notebook, "request refused after a restart; worker {reap}");
                 *state = SlotState::Dead { reason };
             }
             return Err(ExecError::Request(message));
         }
         Err(DriveError::Worker(message)) => {
-            let status = worker.kill_and_reap().await;
+            let reap = worker.kill_and_reap().await;
             *state = SlotState::Dead {
-                reason: format!("its worker failed: {message} [{status}]"),
+                reason: format!("its worker failed: {message} [{reap}]"),
             };
             return Err(ExecError::WorkerFailed { notebook, message });
         }
@@ -1434,6 +1662,7 @@ impl Executor for WorkerExecutor {
             let create = create_on(
                 self.notebooks.clone(),
                 self.config.clone(),
+                self.tasks.clone(),
                 notebook.to_string(),
                 self.shutdown.subscribe(),
             );
@@ -1473,6 +1702,7 @@ impl Executor for WorkerExecutor {
             let run = run_on(
                 slot,
                 self.config.clone(),
+                self.tasks.clone(),
                 notebook.to_string(),
                 request,
                 ticket.clone(),
@@ -1524,14 +1754,20 @@ impl Executor for WorkerExecutor {
                 // The first dropper starts teardown, in a task of its own so
                 // it completes whether or not anyone keeps waiting.
                 let guard = self.tasks.enter();
-                let teardown = teardown(self.notebooks.clone(), notebook.to_string(), slot);
+                let teardown = teardown(
+                    self.tasks.clone(),
+                    self.notebooks.clone(),
+                    notebook.to_string(),
+                    slot,
+                );
                 tokio::spawn(async move {
                     let _guard = guard;
                     teardown.await
                 });
             }
-            // Every dropper waits for the same teardown.
-            if gone.wait_for(|gone| *gone).await.is_err() {
+            // Every dropper waits for the same teardown: until the slot is
+            // released, or until its worker is left lingering.
+            if gone.wait_for(|t| *t != Teardown::Running).await.is_err() {
                 unreachable!("the slot (and its sender) outlives this borrow");
             }
             Ok(true)
@@ -1574,16 +1810,21 @@ impl Executor for WorkerExecutor {
                 let stopped = async {
                     let mut state = slot.state.clone().lock_owned().await;
                     if let SlotState::Live(worker) = &mut *state {
-                        let status = worker.kill_and_reap().await;
-                        tracing::info!(notebook = name, "shutdown: worker {status}");
+                        let reap = worker.kill_and_reap().await;
+                        tracing::info!(notebook = name, "shutdown: worker {reap}");
                     }
                     *state = SlotState::Gone;
                 };
                 match tokio::time::timeout_at(deadline, stopped).await {
                     Ok(()) => {
-                        self.notebooks.lock().unwrap().release(&name, &slot);
-                        slot.gone.send_replace(true);
-                        report.closed.push(name);
+                        // Only confirmed reaps count as closed; a lingering
+                        // worker keeps its slot (release_slot).
+                        if self.tasks.has_lingering(&name) {
+                            report.abandoned.push(name.clone());
+                        } else {
+                            report.closed.push(name.clone());
+                        }
+                        release_slot(&self.tasks, &self.notebooks, &name, &slot);
                     }
                     Err(_) => {
                         tracing::error!(notebook = name, "shutdown: worker not stopped in time");
@@ -1592,8 +1833,12 @@ impl Executor for WorkerExecutor {
                 }
             }
             report.closed.sort();
+            report.abandoned.sort();
             report.unfinished.sort();
             report
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

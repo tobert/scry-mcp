@@ -31,6 +31,14 @@ keeps signals from reaching a reaped (and possibly reused) pid. Workers are fork
 Integration tests that run Python must use the real binary as the worker:
 `WorkerConfig::new(env!("CARGO_BIN_EXE_scry-mcp"))` (see tests/common). In a test,
 `current_exe()` is the test harness, so executor tests belong in `tests/`, not lib unit tests.
+The exception: failure paths a real process can't produce on demand (a worker stuck in the
+kernel after SIGKILL) use `cfg(test)` hooks (`src/exec/hooks.rs`), so those tests are unit tests
+in `src/exec/worker_executor/tests.rs`, with fake workers built from
+`tests/common/fake_worker_prelude.py`.
+
+A worker not reaped within `REAP_TIMEOUT` of SIGKILL *lingers*: a background task keeps waiting,
+and its notebook's name and slot stay reserved until it is reaped. `shutdown()` reports such
+notebooks as `abandoned`, never `closed`.
 
 SVGs are validated as well-formed XML before rendering, so model mistakes like
 unescaped `&` or `--` inside comments fail with a clear XML parse error rather

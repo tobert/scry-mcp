@@ -194,6 +194,12 @@ pub async fn run_stdio(args: StdioArgs) -> anyhow::Result<()> {
     // Stop the workers while the runtime still runs, so they are reaped
     // rather than left to PR_SET_PDEATHSIG and the kernel.
     let report = executor.shutdown(within).await;
+    if !report.abandoned.is_empty() {
+        tracing::error!(
+            "workers SIGKILLed but not confirmed reaped (stuck in the kernel?): {}",
+            report.abandoned.join(", ")
+        );
+    }
     if !report.unfinished.is_empty() {
         tracing::error!(
             "workers still busy after {within:?}: {}",
