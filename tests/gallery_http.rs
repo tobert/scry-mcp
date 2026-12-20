@@ -1153,16 +1153,41 @@ async fn unknown_versions_and_odd_paths_are_404() {
     }
 }
 
+/// A board directory that is a symlink to a well-formed board outside the
+/// archive is not followed. The outside copy's metadata names the same board,
+/// so following the link would serve it with a 200: only `O_NOFOLLOW` on the
+/// directory open stops it.
 #[tokio::test]
 async fn a_symlinked_board_directory_is_not_followed() {
     let _wd = Watchdog::new(WATCHDOG);
     let (tmp, archive) = archive_with_versions();
     let boards = tmp.path().join("state/boards");
-    std::os::unix::fs::symlink(boards.join("other"), boards.join("linked")).unwrap();
+    let outside = tmp.path().join("outside-other");
+    std::fs::rename(boards.join("other"), &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, boards.join("other")).unwrap();
     let (_g, addr) = archived_gallery(&archive).await;
-    let r = get(&addr, "/gallery/board/linked/v/1/png", "localhost").await;
+    let r = get(&addr, "/gallery/board/other/v/1/png", "localhost").await;
     assert_ne!(r.status, 200, "{}", r.text());
     assert!(!r.body.starts_with(b"\x89PNG"), "{}", r.text());
+    assert_page_headers(&r);
+}
+
+/// A version file that is a symlink out of the archive is not followed,
+/// though its metadata is genuine: only `O_NOFOLLOW` on the file open stops
+/// the outside bytes being served.
+#[tokio::test]
+async fn a_symlinked_version_file_is_not_followed() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let (tmp, archive) = archive_with_versions();
+    let png = tmp.path().join("state/boards/other/v000001.png");
+    let outside = tmp.path().join("outside.png");
+    std::fs::write(&outside, b"\x89PNGoutside-the-archive").unwrap();
+    std::fs::remove_file(&png).unwrap();
+    std::os::unix::fs::symlink(&outside, &png).unwrap();
+    let (_g, addr) = archived_gallery(&archive).await;
+    let r = get(&addr, "/gallery/board/other/v/1/png", "localhost").await;
+    assert_ne!(r.status, 200, "{}", r.text());
+    assert!(!r.text().contains("outside-the-archive"), "{}", r.text());
     assert_page_headers(&r);
 }
 

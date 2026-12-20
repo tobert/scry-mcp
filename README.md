@@ -416,7 +416,11 @@ doesn't understand.
 archive. To prune, stop scry and delete files yourself: whole
 `boards/<name>/` or `notebooks/<name>/` directories, or a version's three
 `vNNNNNN.*` files together. The directory is in the log line `Archive: ...`
-at startup and in the server instructions. Good luck.
+at startup and in the server instructions. Good luck. Deleting a board's
+newest version lets the next one reuse its number, and gallery permalinks are
+cached as immutable, so a link shared before the prune can show the old image
+from a browser cache; prune whole boards, or older versions only, if links are
+out there.
 
 **The archive keeps whatever cells print**, and on a shared instance every
 client's cells. Don't put private material (secrets, credentials, personal

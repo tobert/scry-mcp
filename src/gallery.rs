@@ -290,9 +290,10 @@ impl FromStr for GalleryUrl {
             None => None,
         };
         let host = if bracketed {
+            // Canonical form (`fd00::5`), as browsers send it in Host.
             host.parse::<std::net::Ipv6Addr>()
-                .map_err(|_| bad(format!("[{host}] is not an IPv6 address")))?;
-            host.to_ascii_lowercase()
+                .map_err(|_| bad(format!("[{host}] is not an IPv6 address")))?
+                .to_string()
         } else if host.parse::<std::net::Ipv4Addr>().is_ok() {
             host.to_string()
         } else {
@@ -1407,6 +1408,7 @@ mod tests {
             ("HTTPS://box.ts.net/", "https://box.ts.net"),
             ("http://127.0.0.1:3333/", "http://127.0.0.1:3333"),
             ("http://[::1]:3333/", "http://[::1]:3333"),
+            ("http://[FD00:0:0:0:0:0:0:5]:8443/", "http://[fd00::5]:8443"),
         ] {
             let url: GalleryUrl = given.parse().unwrap_or_else(|e| panic!("{given}: {e}"));
             assert_eq!(url.base(), base, "{given}");
@@ -1416,6 +1418,9 @@ mod tests {
         assert_eq!(url.host(), "box.ts.net");
         let v6: GalleryUrl = "http://[::1]:3333/".parse().unwrap();
         assert_eq!(v6.host(), "::1");
+        // Browsers send the canonical form in Host; the allowlist must match it.
+        let long: GalleryUrl = "http://[fd00:0:0:0:0:0:0:5]:8443/".parse().unwrap();
+        assert_eq!(long.host(), "fd00::5");
         for (bad, why) in [
             ("box.ts.net", "http:// or https://"),
             ("ftp://box.ts.net/", "http:// or https://"),
