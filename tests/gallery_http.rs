@@ -733,7 +733,7 @@ async fn stdio_signal_stops_workers_without_waiting_for_the_gallery() {
     let _wd = Watchdog::new(WATCHDOG);
     let dir = private_dir();
     let gsock = dir.path().join("gallery.sock");
-    let mut cmd = Command::new(BIN);
+    let mut cmd = scry_command();
     cmd.args(["stdio", "--no-sandbox", "--exec-timeout", "600"])
         .arg("--gallery")
         .arg(format!("unix:{}", gsock.display()))
