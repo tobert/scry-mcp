@@ -103,6 +103,9 @@ serve only:
 both verbs:
       --gallery <SPEC>               Serve the read-only web gallery: tcp:HOST:PORT (e.g. tcp:127.0.0.1:3333,
                                      tcp:[::1]:3333) or unix:PATH. Omit to run without a gallery
+      --gallery-host <NAME>          Also answer to this Host name (repeatable; a DNS hostname, no port)
+      --gallery-url <URL>            The gallery's public base URL for links (http/https, path /); its
+                                     host is answered to as well. See "Sharing the gallery over Tailscale"
       --state-dir <PATH>             Archive every cell and board version here, and load it at startup
                                      [default for serve: $XDG_STATE_HOME/scry/<socket-stem>-<hash8>;
                                      for stdio: no archive]
@@ -231,10 +234,11 @@ view of the board store. Hardening:
 
 - GET and HEAD only; every other method gets 405.
 - There must be exactly one `Host` header, naming `localhost`, `127.0.0.1`,
-  `[::1]` or the configured bind host, with an optional port (0 to 65535); an
-  absolute-form request target must name the same host and port. Anything
-  else gets 403. This blocks DNS rebinding. (The same rules as the MCP
-  endpoint, with a different list of names.)
+  `[::1]`, the configured bind host, a `--gallery-host` name or the
+  `--gallery-url` host, with an optional port (0 to 65535); an absolute-form
+  request target must name the same host and port. Anything else gets 403.
+  This blocks DNS rebinding. (The same rules as the MCP endpoint, with a
+  different list of names.)
 - Pages carry a Content-Security-Policy with no inline script (`script-src
   'self'`; the live-reload script is `/gallery/app.js`), plus
   `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
@@ -251,8 +255,73 @@ view of the board store. Hardening:
   built after copying what they need out of the board store, so a slow reader
   never holds up a whiteboard call.
 
+With an archive, every version has a permalink:
+`/gallery/board/NAME/v/N` (a page), `/gallery/board/NAME/v/N/png` and
+`/gallery/board/NAME/v/N/svg`. They are read from the archive on disk and
+never change, so they are what to share; the board page
+(`/gallery/board/NAME`) always shows the latest version and links to its
+permalink. Tool results that publish an archived version carry it (a
+`Permalink:` line, and `board.permalink` in the `python` tool's
+`structuredContent`). A name is looked up only through the archive's own name
+encoding, never as a path, and only versions whose metadata is written are
+served; anything else is 404, as are all permalinks when there is no archive.
+
 The gallery shows every board to anyone who can reach it. Bind TCP galleries to
 loopback (scry logs a warning otherwise).
+
+### Sharing the gallery over Tailscale
+
+[`tailscale serve`](https://tailscale.com/kb/1247/funnel-serve-use-cases) can put the gallery on
+your tailnet over HTTPS, with a certificate for the machine's MagicDNS name. MCP
+stays on its local socket; only the gallery is exposed. Give the gallery a
+loopback TCP listener and tell scry its public URL:
+
+```sh
+scry-mcp serve --gallery tcp:127.0.0.1:3333 \
+  --gallery-url https://box.tailnet-1234.ts.net:8443/
+tailscale serve --bg --https=8443 http://127.0.0.1:3333
+```
+
+`box.tailnet-1234.ts.net` is the machine's MagicDNS name (`tailscale status
+--json` shows it as `Self.DNSName`; leave off its trailing dot). Tool results
+then link to `https://box.tailnet-1234.ts.net:8443/gallery/board/NAME` (the
+latest version) and to the permalink of the version just saved, which is the
+link to paste into Slack. `tailscale serve status` shows what is shared, and
+`tailscale serve --https=8443 off` stops it.
+
+How the pieces fit (checked against tailscale 1.104's source,
+`ipn/ipnlocal/serve.go`):
+
+- For a TCP target, `tailscale serve` passes the browser's `Host`
+  (`box.tailnet-1234.ts.net:8443`) through to scry, which refuses names that
+  aren't on its list. The `--gallery-url` host is put on the list (scry logs
+  it). Add any other name browsers will use with `--gallery-host NAME`.
+- The gallery needs a port of its own. Its pages link to `/gallery/...` from
+  the root, so mounting it under a path (`--set-path`) would break them, and
+  scry refuses a `--gallery-url` with a path other than `/`.
+- `tailscale serve` also accepts `unix:/path` targets, but a `unix:` gallery
+  doesn't work behind it: tailscaled runs as root, and scry's sockets admit
+  only connections from scry's own uid, so tailscaled gets 403. (It would send
+  `Host: localhost`, so no `--gallery-host` would be needed.) A loopback TCP
+  listener can be reached by every local user of the machine; on a shared
+  machine, keep that in mind.
+
+Before you share a link:
+
+- **`serve` only, never Funnel.** `tailscale funnel` would put the gallery,
+  and with it the whole archive, on the public internet.
+- **Anyone the tailnet's access rules let reach this machine on that port sees
+  everything**: every board, and every archived version of every board. There
+  is no per-board sharing. Machines shared into other tailnets count too.
+- **Slack link previews can't fetch it.** Slack's servers aren't on your
+  tailnet, so links won't unfurl; the person you send one to needs tailnet
+  access to open it.
+
+A possible later step (not built): `tailscale serve` sets
+`Tailscale-User-Login` on proxied requests (and strips any value a client
+sends), so the gallery could admit only listed tailnet users. The header is
+absent for requests from tagged machines and from the machine itself, so such
+a check would have to decide what those get.
 
 ### The archive
 
@@ -347,7 +416,11 @@ doesn't understand.
 archive. To prune, stop scry and delete files yourself: whole
 `boards/<name>/` or `notebooks/<name>/` directories, or a version's three
 `vNNNNNN.*` files together. The directory is in the log line `Archive: ...`
-at startup and in the server instructions. Good luck.
+at startup and in the server instructions. Good luck. Deleting a board's
+newest version lets the next one reuse its number, and gallery permalinks are
+cached as immutable, so a link shared before the prune can show the old image
+from a browser cache; prune whole boards, or older versions only, if links are
+out there.
 
 **The archive keeps whatever cells print**, and on a shared instance every
 client's cells. Don't put private material (secrets, credentials, personal
@@ -530,7 +603,8 @@ output, the board, the error last) and image content, plus
   result?,            # text of the last expression's value
   outputs: [{index, kind, mime, text?, bytes, archive_path?, width?, height?,
              rendered, inline, note?}],
-  board?: {name, version, width, height, svg_path?, png_path?, gallery?, inline, note?},
+  board?: {name, version, width, height, svg_path?, png_path?, gallery?, permalink?,
+           inline, note?},
   error?, notices: [...], duration_ms }
 ```
 

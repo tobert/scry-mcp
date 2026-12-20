@@ -473,6 +473,74 @@ fn a_board_directory_that_disagrees_with_its_metadata_stops_startup() {
     assert!(err.contains("names board \"x\""), "{err}");
 }
 
+/// The gallery's read-only view of the archive: committed versions by
+/// board name and number, never a path built from the name.
+#[test]
+fn the_reader_finds_committed_versions_by_name_only() {
+    use scry_mcp::archive::VersionPart;
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    let (archive, _) = Archive::open(&dir).unwrap();
+    for board in ["a b", "x"] {
+        archive
+            .save_board_version(&NewVersion {
+                board,
+                svg: "<svg/>",
+                png: &[7],
+                alt: "the alt",
+                width: 3,
+                height: 2,
+                board_created_at: chrono::Utc::now(),
+                published_at: chrono::Utc::now(),
+                notebook: board,
+                cell: 1,
+            })
+            .unwrap();
+    }
+    let reader = archive.reader().unwrap();
+    let meta = reader.meta("a b", 1).unwrap().expect("version 1");
+    assert_eq!((meta.board.as_str(), meta.version), ("a b", 1));
+    assert_eq!(meta.alt, "the alt");
+    let (meta, png) = reader.read("a b", 1, VersionPart::Png).unwrap().unwrap();
+    assert_eq!((meta.width, meta.height, png), (3, 2, vec![7]));
+    let (_, svg) = reader.read("x", 1, VersionPart::Svg).unwrap().unwrap();
+    assert_eq!(svg, b"<svg/>");
+    for (board, v) in [
+        ("a b", 2),
+        ("a b", 0),
+        ("nope", 1),
+        ("a%20b", 1),
+        ("../x", 1),
+    ] {
+        assert!(reader.meta(board, v).unwrap().is_none(), "{board} v{v}");
+        assert!(
+            reader.read(board, v, VersionPart::Png).unwrap().is_none(),
+            "{board} v{v}"
+        );
+    }
+    // Metadata that names another board is an error, not that board.
+    std::fs::rename(dir.join("boards/x"), dir.join("boards/y")).unwrap();
+    let err = format!("{:#}", reader.meta("y", 1).unwrap_err());
+    assert!(err.contains("names board \"x\""), "{err}");
+    // The reader sees versions saved after it was made.
+    archive
+        .save_board_version(&NewVersion {
+            board: "a b",
+            svg: "<svg n='2'/>",
+            png: &[8],
+            alt: "",
+            width: 1,
+            height: 1,
+            board_created_at: chrono::Utc::now(),
+            published_at: chrono::Utc::now(),
+            notebook: "a b",
+            cell: 2,
+        })
+        .unwrap();
+    let (_, png) = reader.read("a b", 2, VersionPart::Png).unwrap().unwrap();
+    assert_eq!(png, [8]);
+}
+
 // --- cell logs ----------------------------------------------------------------------
 
 #[test]
