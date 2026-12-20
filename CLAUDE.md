@@ -90,8 +90,12 @@ of the span between `Runtime::start` and it. Cell calls (both tools) hold a per-
 (`server::BoardOps`, holders counted under its mutex) from binding and create to publish (and
 the cell log append); the lease moves into every blocking archive write
 (`server::archive_write`) and comes back when it's done, so a dropped call can't release its
-notebook mid-write. Every post-execution response goes through `CellReport`, and every
-response for a numbered cell goes through `ScryServer::conclude`, which logs it.
+notebook mid-write. Once a cell is numbered, the rest of the call (`ScryServer::run_numbered`)
+runs in a task of its own (tracked by `in_flight`) that owns the lease: a dropped call fires
+its `stop` token, which cancels the cell like a client cancellation, and the task still
+publishes what it saved and logs the cell. Every post-execution response goes through
+`CellReport`, and every response for a numbered cell goes through `ScryServer::conclude`,
+which logs it.
 
 The gallery (`--gallery tcp:HOST:PORT|unix:PATH`, `src/gallery.rs`) has its own listener and
 router, with `GalleryLimits` (connections, SSE streams, header timeout). Its state is
