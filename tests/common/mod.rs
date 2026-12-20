@@ -335,6 +335,8 @@ pub struct ServeProcess {
     pub child: tokio::process::Child,
     pub socket: std::path::PathBuf,
     stderr: Arc<std::sync::Mutex<String>>,
+    /// The collector of `stderr`; done once the pipe is closed.
+    stderr_closed: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ServeProcess {
@@ -356,7 +358,7 @@ impl ServeProcess {
         let stderr = Arc::new(std::sync::Mutex::new(String::new()));
         let mut pipe = child.stderr.take().expect("piped stderr");
         let sink = stderr.clone();
-        tokio::spawn(async move {
+        let collector = tokio::spawn(async move {
             use tokio::io::AsyncBufReadExt;
             let mut lines = tokio::io::BufReader::new(&mut pipe).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -370,6 +372,7 @@ impl ServeProcess {
             child,
             socket: socket.to_path_buf(),
             stderr,
+            stderr_closed: Some(collector),
         };
         let end = tokio::time::Instant::now() + SERVE_DEADLINE;
         loop {
@@ -380,7 +383,7 @@ impl ServeProcess {
                 return me;
             }
             if let Some(status) = me.child.try_wait().expect("try_wait") {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                me.wait_stderr_closed().await;
                 panic!(
                     "scry-mcp serve exited ({status}) before its socket was ready:\n{}",
                     me.stderr()
@@ -411,13 +414,26 @@ impl ServeProcess {
         self.stderr()
     }
 
-    /// Send `sig` and wait (bounded) for exit.
+    /// Send `sig` and wait (bounded) for exit, and for its whole stderr:
+    /// the process exiting doesn't mean its last lines have been read.
     pub async fn signal_and_wait(&mut self, sig: libc::c_int) -> std::process::ExitStatus {
         unsafe { libc::kill(self.pid() as libc::pid_t, sig) };
-        tokio::time::timeout(SERVE_DEADLINE, self.child.wait())
+        let status = tokio::time::timeout(SERVE_DEADLINE, self.child.wait())
             .await
             .expect("serve did not exit after the signal")
-            .expect("wait")
+            .expect("wait");
+        self.wait_stderr_closed().await;
+        status
+    }
+
+    /// Wait (bounded) until every line of stderr has been collected.
+    async fn wait_stderr_closed(&mut self) {
+        if let Some(collector) = self.stderr_closed.take() {
+            tokio::time::timeout(SERVE_DEADLINE, collector)
+                .await
+                .expect("serve's stderr never closed")
+                .expect("the stderr collector failed");
+        }
     }
 }
 
