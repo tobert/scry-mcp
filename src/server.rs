@@ -411,6 +411,40 @@ impl Drop for BoardOpGuard {
     }
 }
 
+/// Run blocking archive work `work` while holding `lease`, a cell call's
+/// lease on its notebook. The lease moves into the blocking task and comes
+/// back with the result: if the call is dropped mid-write (the client went
+/// away), the notebook stays leased until the write is done, so the next
+/// call can't write the board's next version, its outputs or its cell log
+/// line beside it. A panic in `work` is caught and is an error like any
+/// other, so the lease comes back then too.
+///
+/// On error, the lease is `None` only if `work` never ran (the runtime is
+/// shutting down); it was released without anything being written.
+async fn archive_write<T: Send + 'static>(
+    lease: BoardOpGuard,
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<(T, BoardOpGuard), (String, Option<BoardOpGuard>)> {
+    let done = tokio::task::spawn_blocking(move || {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        (r, lease)
+    })
+    .await;
+    match done {
+        Ok((Ok(Ok(v)), lease)) => Ok((v, lease)),
+        Ok((Ok(Err(e)), lease)) => Err((format!("{e:#}"), Some(lease))),
+        Ok((Err(panic), lease)) => {
+            let what = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "a panic with no message".to_string());
+            Err((format!("the archive writer crashed: {what}"), Some(lease)))
+        }
+        Err(e) => Err((format!("the archive writer never ran: {e}"), None)),
+    }
+}
+
 /// Which tool a cell came from: shapes the response and the board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tool {
@@ -666,7 +700,17 @@ impl ScryServer {
     /// executor's measure of the run when there was one; otherwise the
     /// caller sets the wall-clock time. A failed append makes the
     /// result an error that says what wasn't saved.
-    async fn conclude(&self, mut entry: CellEntry, mut result: CallToolResult) -> CallToolResult {
+    ///
+    /// `lease` is the call's lease on the notebook; it is held until the
+    /// append is done, even if this call is dropped first (see
+    /// [`archive_write`]). `None` only if an earlier archive write lost it,
+    /// and then nothing is appended: the log's order is kept by the lease.
+    async fn conclude(
+        &self,
+        lease: Option<BoardOpGuard>,
+        mut entry: CellEntry,
+        mut result: CallToolResult,
+    ) -> CallToolResult {
         entry.finished_at = Utc::now();
         let mut meta = MetaObject::new();
         meta.0.insert(
@@ -684,11 +728,14 @@ impl ScryServer {
             return result;
         };
         let id = entry.id.clone();
-        let saved = tokio::task::spawn_blocking(move || archive.append_cell(&entry)).await;
-        let failure = match saved {
-            Ok(Ok(_)) => return result,
-            Ok(Err(e)) => format!("{e:#}"),
-            Err(e) => format!("the archive writer crashed: {e}"),
+        let failure = match lease {
+            Some(lease) => match archive_write(lease, move || archive.append_cell(&entry)).await {
+                Ok(_) => return result,
+                Err((e, _)) => e,
+            },
+            None => "the notebook's lease was lost when an earlier archive write for this cell \
+                     never ran, so the entry could not be appended in order"
+                .to_string(),
         };
         tracing::error!(cell = %id, "cell log entry NOT saved: {failure}");
         result.is_error = Some(true);
@@ -782,18 +829,22 @@ impl ScryServer {
     }
 
     /// Durably save `rendered` as the next version of board `name`, if this
-    /// instance archives.
+    /// instance archives. `lease` (the call's lease on the notebook) is held
+    /// until the save is done, even if this call is dropped first, and comes
+    /// back with the result; see [`archive_write`].
+    #[allow(clippy::too_many_arguments)]
     async fn archive_version(
         &self,
+        lease: BoardOpGuard,
         name: &str,
         rendered: &Rendered,
         alt: &str,
         (w, h): (u32, u32),
         cell: u64,
         at: chrono::DateTime<Utc>,
-    ) -> Result<Option<SavedVersion>, String> {
+    ) -> Result<(Option<SavedVersion>, BoardOpGuard), (String, Option<BoardOpGuard>)> {
         let Some(archive) = self.options.archive.clone() else {
-            return Ok(None);
+            return Ok((None, lease));
         };
         let board_created_at = self
             .state
@@ -809,7 +860,7 @@ impl ScryServer {
             rendered.png.clone(),
             alt.to_string(),
         );
-        let saved = tokio::task::spawn_blocking(move || {
+        let (saved, lease) = archive_write(lease, move || {
             archive.save_board_version(&NewVersion {
                 board: &name,
                 svg: &svg,
@@ -823,25 +874,23 @@ impl ScryServer {
                 cell,
             })
         })
-        .await;
-        match saved {
-            Ok(Ok(saved)) => Ok(Some(saved)),
-            Ok(Err(e)) => Err(format!("{e:#}")),
-            Err(e) => Err(format!("the archive writer crashed: {e}")),
-        }
+        .await?;
+        Ok((Some(saved), lease))
     }
 
     /// Validate, render and archive what a cell displayed. Returns the
-    /// outputs (not yet fitted to the inline budget) and, if saving them
-    /// failed, why.
+    /// outputs (not yet fitted to the inline budget), if saving them failed,
+    /// why, and the call's lease on the notebook, which is held until the
+    /// save is done (see [`archive_write`]; `None` if it was lost).
     async fn prepare_outputs(
         &self,
+        lease: BoardOpGuard,
         notebook: &str,
         cell: u64,
         items: Vec<crate::exec::DisplayItem>,
-    ) -> (Vec<Output>, Option<String>) {
+    ) -> (Vec<Output>, Option<String>, Option<BoardOpGuard>) {
         if items.is_empty() {
-            return (Vec::new(), None);
+            return (Vec::new(), None, Some(lease));
         }
         let prepared = tokio::task::spawn_blocking(move || display::prepare(cell, items)).await;
         let mut outputs = match prepared {
@@ -850,18 +899,19 @@ impl ScryServer {
                 return (
                     Vec::new(),
                     Some(format!("preparing the cell's display outputs crashed: {e}")),
+                    Some(lease),
                 );
             }
         };
         let Some(archive) = self.options.archive.clone() else {
-            return (outputs, None);
+            return (outputs, None, Some(lease));
         };
         let files: Vec<(String, Vec<u8>)> = outputs
             .iter()
             .map(|o| (o.file.clone(), o.data.clone()))
             .collect();
         let name = notebook.to_string();
-        let saved = tokio::task::spawn_blocking(move || {
+        let saved = archive_write(lease, move || {
             let refs: Vec<(String, &[u8])> = files
                 .iter()
                 .map(|(n, b)| (n.clone(), b.as_slice()))
@@ -869,15 +919,14 @@ impl ScryServer {
             archive.save_outputs(&name, &refs)
         })
         .await;
-        let failure = match saved {
-            Ok(Ok(paths)) => {
+        let (failure, lease) = match saved {
+            Ok((paths, lease)) => {
                 for (o, p) in outputs.iter_mut().zip(paths) {
                     o.archive_path = Some(p);
                 }
-                return (outputs, None);
+                return (outputs, None, Some(lease));
             }
-            Ok(Err(e)) => format!("{e:#}"),
-            Err(e) => format!("the archive writer crashed: {e}"),
+            Err(failed) => failed,
         };
         tracing::error!(notebook, cell, "display outputs NOT saved: {failure}");
         (
@@ -886,6 +935,7 @@ impl ScryServer {
                 "ARCHIVE ERROR: saving the cell's display outputs failed: {failure}. The cell \
                  log does not reference any of them; they are shown here only."
             )),
+            lease,
         )
     }
 
@@ -926,7 +976,10 @@ impl ScryServer {
         // server: bind, create, run, render, publish and log happen under
         // this lock, so boards change in the order cells ran and no result
         // is lost to a half-set-up notebook. Waiters queue FIFO.
-        let _board_op = tokio::select! {
+        // The lease moves into each blocking archive write and comes back
+        // (`archive_write`), so a call dropped mid-write keeps the notebook
+        // until the write is done.
+        let board_op = tokio::select! {
             biased;
             _ = ct.cancelled() => return cancelled_before_running(noun, &name),
             guard = self.board_ops.lock(&name) => guard,
@@ -1085,7 +1138,7 @@ impl ScryServer {
                 entry.error = Some(format!("{msg} Its output was not captured."));
                 entry.duration_ms = wall_ms(entry.started_at);
                 let r = unrun(tool, &entry, &format!("Cell: {cell_id}\n\n{msg}"));
-                return self.conclude(entry, r).await;
+                return self.conclude(Some(board_op), entry, r).await;
             }
             r = self.executor.run(&name, request) => r,
         };
@@ -1099,7 +1152,7 @@ impl ScryServer {
                 entry.error = Some(e.to_string());
                 entry.duration_ms = wall_ms(entry.started_at);
                 let r = unrun(tool, &entry, &format!("Cell: {cell_id}\n\n{e}"));
-                return self.conclude(entry, r).await;
+                return self.conclude(Some(board_op), entry, r).await;
             }
         };
         entry.status = CellStatus::of(&result.outcome);
@@ -1119,8 +1172,8 @@ impl ScryServer {
         );
 
         // What the cell displayed: validated, rendered, archived.
-        let (outputs, outputs_archive_error) = self
-            .prepare_outputs(&name, cell, result.outputs.clone())
+        let (outputs, outputs_archive_error, mut lease) = self
+            .prepare_outputs(board_op, &name, cell, result.outputs.clone())
             .await;
         let mut notices = result.notices.clone();
         if let Some(e) = &outputs_archive_error {
@@ -1140,7 +1193,22 @@ impl ScryServer {
                 cell,
                 hook_code: hook_code.as_deref(),
             };
-            match self.publish_board(target, svg).await {
+            let board = match lease.take() {
+                Some(held) => {
+                    let (board, held) = self.publish_board(held, target, svg).await;
+                    lease = held;
+                    board
+                }
+                // The outputs write never ran (the runtime is stopping):
+                // publishing now could race the next call.
+                None => Err(BoardFailure::Archive(format!(
+                    "ARCHIVE ERROR: the cell ran, but its board was NOT published: the \
+                     notebook's lease was lost when saving its display outputs never ran, so \
+                     board '{name}' could not be updated in order. It still shows its previous \
+                     image."
+                ))),
+            };
+            match board {
                 Ok(p) => {
                     entry.board_version = Some(BoardRef {
                         board: name.clone(),
@@ -1232,15 +1300,18 @@ impl ScryServer {
         if outputs_archive_error.is_some() {
             response.is_error = Some(true);
         }
-        self.conclude(entry, response).await
+        self.conclude(lease, entry, response).await
     }
 
-    /// Render, archive and publish the cell's SVG as a board.
+    /// Render, archive and publish the cell's SVG as a board. `lease` (the
+    /// call's lease on the notebook) comes back with the result, `None` only
+    /// if an archive write lost it; see [`archive_write`].
     async fn publish_board(
         &self,
+        lease: BoardOpGuard,
         target: BoardTarget<'_>,
         svg: String,
-    ) -> Result<Published, BoardFailure> {
+    ) -> (Result<Published, BoardFailure>, Option<BoardOpGuard>) {
         let name = target.name;
         // Validation, <desc>, rasterizing and PNG metadata are CPU-bound:
         // off the async threads. (resvg has no complexity budget of its own;
@@ -1251,8 +1322,13 @@ impl ScryServer {
         };
         let rendered = match rendered {
             Ok(Ok(r)) => r,
-            Ok(Err(msg)) => return Err(BoardFailure::Svg(msg)),
-            Err(e) => return Err(BoardFailure::Svg(format!("SVG rendering crashed: {e}"))),
+            Ok(Err(msg)) => return (Err(BoardFailure::Svg(msg)), Some(lease)),
+            Err(e) => {
+                return (
+                    Err(BoardFailure::Svg(format!("SVG rendering crashed: {e}"))),
+                    Some(lease),
+                );
+            }
         };
         let (pw, ph) = image::ImageReader::with_format(
             std::io::Cursor::new(&rendered.png[..]),
@@ -1272,18 +1348,19 @@ impl ScryServer {
         // Write-through: the version is durable before anyone sees it, and
         // a board never shows what the archive doesn't have.
         let at = Utc::now();
-        let saved = match self
-            .archive_version(name, &rendered, target.alt, size, target.cell, at)
+        let (saved, lease) = match self
+            .archive_version(lease, name, &rendered, target.alt, size, target.cell, at)
             .await
         {
             Ok(saved) => saved,
-            Err(e) => {
+            Err((e, lease)) => {
                 tracing::error!(board = %name, "board version NOT saved: {e}");
-                return Err(BoardFailure::Archive(format!(
+                let msg = format!(
                     "ARCHIVE ERROR: the cell ran and its SVG rendered, but saving it as a new \
                      version of board '{name}' failed: {e}. The new image was NOT saved and the \
                      board was NOT updated; it still shows its previous image."
-                )));
+                );
+                return (Err(BoardFailure::Archive(msg)), lease);
             }
         };
         let version = self
@@ -1303,13 +1380,16 @@ impl ScryServer {
             (pw, ph),
             saved.as_ref().map(|s| s.png.clone()),
         );
-        Ok(Published {
-            rendered,
-            version,
-            size,
-            saved,
-            image,
-        })
+        (
+            Ok(Published {
+                rendered,
+                version,
+                size,
+                saved,
+                image,
+            }),
+            Some(lease),
+        )
     }
 
     fn board_info(&self, name: &str, p: &Published, image: Option<&Output>) -> BoardInfo {
@@ -1975,6 +2055,240 @@ mod tests {
             ops.locks.lock().unwrap().is_empty(),
             "an entry outlived every holder"
         );
+    }
+
+    // --- a dropped call keeps its notebook until its archive writes finish -------
+
+    use crate::archive::{ArchiveHold, Held};
+    use crate::exec::NotebookSpec;
+    use crate::exec::hooks::Gate;
+
+    /// Runs no Python: a cell's code is the SVG it draws.
+    #[derive(Default)]
+    struct EchoExecutor {
+        notebooks: Mutex<HashMap<String, String>>,
+    }
+
+    impl Executor for EchoExecutor {
+        fn sandboxed(&self) -> bool {
+            true
+        }
+        fn create_with<'a>(
+            &'a self,
+            notebook: &'a str,
+            spec: Arc<NotebookSpec>,
+        ) -> BoxFuture<'a, Result<(), ExecError>> {
+            let mut notebooks = self.notebooks.lock().unwrap();
+            let r = if notebooks.contains_key(notebook) {
+                Err(ExecError::AlreadyExists(notebook.to_string()))
+            } else {
+                notebooks.insert(notebook.to_string(), spec.loadout.clone());
+                Ok(())
+            };
+            Box::pin(async move { r })
+        }
+        fn notebook_loadout(&self, notebook: &str) -> Option<String> {
+            self.notebooks.lock().unwrap().get(notebook).cloned()
+        }
+        fn probe(&self, _spec: Arc<NotebookSpec>) -> BoxFuture<'_, Result<Duration, String>> {
+            Box::pin(async { Ok(Duration::ZERO) })
+        }
+        fn run<'a>(
+            &'a self,
+            _notebook: &'a str,
+            request: RunRequest,
+        ) -> BoxFuture<'a, Result<RunOutput, ExecError>> {
+            Box::pin(async move {
+                let mut out = output(Outcome::Ok);
+                out.svg = Some(request.code);
+                Ok(out)
+            })
+        }
+        fn interrupt(&self, _notebook: &str) -> Result<bool, ExecError> {
+            Ok(false)
+        }
+        fn drop_notebook<'a>(
+            &'a self,
+            notebook: &'a str,
+        ) -> BoxFuture<'a, Result<bool, ExecError>> {
+            let existed = self.notebooks.lock().unwrap().remove(notebook).is_some();
+            Box::pin(async move { Ok(existed) })
+        }
+        fn shutdown(&self, _within: Duration) -> BoxFuture<'_, crate::exec::ShutdownReport> {
+            Box::pin(async { crate::exec::ShutdownReport::default() })
+        }
+    }
+
+    /// A server on a fresh archive whose first write to reach `at` does
+    /// what `held` says.
+    fn held_server(at: ArchiveHold, held: Held) -> (tempfile::TempDir, ScryServer) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (archive, _) = Archive::open(&tmp.path().join("state")).expect("open archive");
+        *archive.hold.lock().unwrap() = Some((at, held));
+        let options = ServerOptions {
+            archive: Some(Arc::new(archive)),
+            ..ServerOptions::default()
+        };
+        let server = ScryServer::new(
+            AppState::new(None),
+            Arc::new(EchoExecutor::default()),
+            options,
+        );
+        (tmp, server)
+    }
+
+    /// A `whiteboard` cell on board `b` that draws an SVG titled `label`.
+    fn drawing(label: &str) -> CellCall {
+        CellCall {
+            tool: Tool::Whiteboard,
+            notebook: "b".into(),
+            code: format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><title>{label}</title></svg>"#
+            ),
+            loadout: None,
+            restart: false,
+            timeout: Duration::from_secs(30),
+            size: Some((4, 4)),
+            alt: String::new(),
+        }
+    }
+
+    fn spawn_call(server: &ScryServer, call: CellCall) -> tokio::task::JoinHandle<CallToolResult> {
+        let server = server.clone();
+        tokio::spawn(async move { server.execute(call, &CancellationToken::new()).await })
+    }
+
+    fn text_of(r: &CallToolResult) -> String {
+        let v = serde_json::to_value(r).unwrap();
+        v["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Opens the gate when dropped, so a failing test fails instead of
+    /// hanging: the runtime waits for blocked writers when it shuts down.
+    struct ReleaseOnDrop(Arc<Gate>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    async fn wait_reached(gate: &Gate) {
+        let reached = tokio::time::timeout(Duration::from_secs(10), async {
+            while !gate.reached() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(reached.is_ok(), "no write reached the hold");
+    }
+
+    /// Call A is dropped (its task aborted) while it writes, then B starts on
+    /// the same board. B must not finish until A's write does. Returns B's
+    /// result.
+    async fn drop_a_mid_write_then_run_b(server: &ScryServer, gate: &Gate) -> CallToolResult {
+        let a = spawn_call(server, drawing("CALL_A"));
+        wait_reached(gate).await;
+        a.abort();
+        assert!(a.await.unwrap_err().is_cancelled(), "A was dropped");
+        let b = spawn_call(server, drawing("CALL_B"));
+        // Give B every chance to overtake A's write.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !b.is_finished(),
+            "B ran while dropped call A was still writing to the archive"
+        );
+        gate.release();
+        let b = tokio::time::timeout(Duration::from_secs(10), b)
+            .await
+            .expect("B finishes once A's write is done")
+            .unwrap();
+        assert!(
+            server.board_ops.locks.lock().unwrap().is_empty(),
+            "a lease outlived its call"
+        );
+        b
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_call_keeps_its_board_until_its_version_is_saved() {
+        let gate = Arc::new(Gate::default());
+        let (tmp, server) = held_server(ArchiveHold::SaveVersion, Held::Gate(gate.clone()));
+        let _release = ReleaseOnDrop(gate.clone());
+        let b = drop_a_mid_write_then_run_b(&server, &gate).await;
+        let text = text_of(&b);
+        assert_eq!(b.is_error, Some(false), "{text}");
+        assert!(text.contains("Version: 2"), "{text}");
+        let dir = tmp.path().join("state/boards/b");
+        for (v, label) in [(1, "CALL_A"), (2, "CALL_B")] {
+            let svg = std::fs::read_to_string(dir.join(format!("v{v:06}.svg"))).unwrap();
+            assert!(svg.contains(label), "version {v} is {label}: {svg}");
+            assert!(dir.join(format!("v{v:06}.json")).exists(), "v{v} committed");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_call_keeps_its_board_until_its_cell_is_logged() {
+        let gate = Arc::new(Gate::default());
+        let (_tmp, server) = held_server(ArchiveHold::AppendCell, Held::Gate(gate.clone()));
+        let _release = ReleaseOnDrop(gate.clone());
+        let b = drop_a_mid_write_then_run_b(&server, &gate).await;
+        assert_eq!(b.is_error, Some(false), "{}", text_of(&b));
+        let log = std::fs::read_to_string(server.archive().unwrap().cell_log_path("b")).unwrap();
+        let cells: Vec<u64> = log
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["cell"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(cells, vec![1, 2], "the log is in cell order: {log}");
+    }
+
+    /// A writer that panics fails the call with a clear message and still
+    /// gives the board back, for both kinds of write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_crashed_archive_writer_fails_the_call_and_frees_the_board() {
+        for (at, says) in [
+            (
+                ArchiveHold::SaveVersion,
+                "saving it as a new version of board 'b' failed: the archive writer crashed",
+            ),
+            (
+                ArchiveHold::AppendCell,
+                "its cell log entry was NOT saved: the archive writer crashed",
+            ),
+        ] {
+            let (_tmp, server) = held_server(at, Held::Panic);
+            let r = spawn_call(&server, drawing("CRASH")).await.unwrap();
+            let text = text_of(&r);
+            assert_eq!(r.is_error, Some(true), "{at:?}: {text}");
+            assert!(text.contains("ARCHIVE ERROR"), "{at:?}: {text}");
+            assert!(text.contains(says), "{at:?}: {text}");
+            assert!(
+                text.contains("test hold: the archive writer panics"),
+                "{at:?}: the panic's message is reported: {text}"
+            );
+            assert!(
+                server.board_ops.locks.lock().unwrap().is_empty(),
+                "{at:?}: the lease outlived the failed call"
+            );
+            let next = tokio::time::timeout(
+                Duration::from_secs(10),
+                spawn_call(&server, drawing("NEXT")),
+            )
+            .await
+            .expect("the board is free after a failed write")
+            .unwrap();
+            assert_eq!(next.is_error, Some(false), "{at:?}: {}", text_of(&next));
+        }
     }
 
     async fn futures_poll_once<F: std::future::Future + Unpin>(f: &mut F) -> Option<F::Output> {

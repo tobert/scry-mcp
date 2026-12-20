@@ -85,7 +85,9 @@ and `Drop` aborts them. Both verbs stop through one `cli::Runtime::shutdown` (ga
 `Executor::shutdown`, then in-flight tool calls) on success, error and signals; keep `?` out
 of the span between `Runtime::start` and it. Cell calls (both tools) hold a per-notebook lease
 (`server::BoardOps`, holders counted under its mutex) from binding and create to publish (and
-the cell log append), every post-execution response goes through `CellReport`, and every
+the cell log append); the lease moves into every blocking archive write
+(`server::archive_write`) and comes back when it's done, so a dropped call can't release its
+notebook mid-write. Every post-execution response goes through `CellReport`, and every
 response for a numbered cell goes through `ScryServer::conclude`, which logs it.
 
 The gallery (`--gallery tcp:HOST:PORT|unix:PATH`, `src/gallery.rs`) has its own listener and
