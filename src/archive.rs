@@ -320,6 +320,28 @@ pub struct Archive {
     /// on disk. New versions take the next one, so nothing is overwritten.
     versions: Mutex<HashMap<String, u64>>,
     _lock: File,
+    /// Tests only: what the first write to reach a point does there.
+    #[cfg(test)]
+    pub(crate) hold: Mutex<Option<(ArchiveHold, Held)>>,
+}
+
+/// What a write does at its [`ArchiveHold`]. Tests only.
+#[cfg(test)]
+pub(crate) enum Held {
+    /// Block until the gate opens.
+    Gate(Arc<crate::exec::hooks::Gate>),
+    /// Panic, as a bug in the writer would.
+    Panic,
+}
+
+/// Where [`Archive::hold`] stops a write. Tests only.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArchiveHold {
+    /// A board version's number is reserved; none of its files is written.
+    SaveVersion,
+    /// The cell log is open; the entry is not yet written.
+    AppendCell,
 }
 
 impl std::fmt::Debug for Archive {
@@ -528,10 +550,29 @@ impl Archive {
             dir,
             versions: Mutex::new(HashMap::new()),
             _lock: lock,
+            #[cfg(test)]
+            hold: Mutex::new(None),
         };
         let boards = archive.load_boards()?;
         let notebooks = archive.load_notebooks()?;
         Ok((archive, Loaded { boards, notebooks }))
+    }
+
+    /// Tests only: the first write to reach `at` does what the hold says.
+    #[cfg(test)]
+    fn hold(&self, at: ArchiveHold) {
+        let held = {
+            let mut hold = self.hold.lock().unwrap();
+            match &*hold {
+                Some((point, _)) if *point == at => hold.take().map(|(_, held)| held),
+                _ => None,
+            }
+        };
+        match held {
+            Some(Held::Gate(gate)) => gate.pass(),
+            Some(Held::Panic) => panic!("test hold: the archive writer panics at {at:?}"),
+            None => {}
+        }
     }
 
     /// The state dir.
@@ -569,6 +610,8 @@ impl Archive {
             *v += 1;
             *v
         };
+        #[cfg(test)]
+        self.hold(ArchiveHold::SaveVersion);
         let (svg_name, png_name, meta_name) = (
             version_file(version, "svg"),
             version_file(version, "png"),
@@ -638,6 +681,8 @@ impl Archive {
         let mut line = serde_json::to_vec(entry).expect("cell entries serialize");
         line.push(b'\n');
         let mut file = File::from(fd);
+        #[cfg(test)]
+        self.hold(ArchiveHold::AppendCell);
         if let Err(e) = file.write_all(&line).and_then(|()| file.sync_data()) {
             // Don't leave a partial line for the next entry to run into.
             let undo = rustix::fs::ftruncate(&file, before).and_then(|()| rustix::fs::fsync(&file));
