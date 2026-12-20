@@ -19,11 +19,14 @@
 //!   was gone when the child was ready ([`kill_late_child`]), or the
 //!   requester's [`Pending`], if it gave up with the child already sent;
 //! - the job's [`SpawnClaim`] is held until the job is settled, so
-//!   `shutdown()` sees spawns still in progress. A forked child travels
-//!   with the claim, so whoever holds the child holds the claim; a spawn
-//!   error drops the thread's share before replying. Either way the claim
-//!   has ended by the time the requester has its answer, so a failed
-//!   create never finds its own job still counted as in progress.
+//!   `shutdown()` sees spawns still in progress and the notebook's name
+//!   stays reserved. A forked child travels with the claim, so whoever
+//!   holds the child holds the claim: the requester keeps it until the
+//!   child is a worker or its teardown is settled (reaped, or recorded as
+//!   lingering, which reserves the name from then on). A spawn error drops
+//!   the thread's share before replying. Either way the claim has ended by
+//!   the time the requester has its answer, so a failed create never finds
+//!   its own job still counted as in progress.
 
 use super::worker_executor::{SpawnClaim, kill_late_child};
 use std::io;
@@ -127,18 +130,17 @@ pub struct Pending {
 }
 
 impl Pending {
-    /// Wait for the child. Cancel-safe: if this future is dropped, the
+    /// Wait for the child, with the job's claim: the caller holds it until
+    /// it has a worker or has settled the child's teardown (reaped, or
+    /// recorded as lingering). Cancel-safe: if this future is dropped, the
     /// `Pending` still owns the reply.
-    pub async fn child(&mut self) -> io::Result<Child> {
+    pub async fn child(&mut self) -> io::Result<(Child, Arc<SpawnClaim>)> {
         let rx = self.rx.as_mut().expect("child() is called once");
         let result = rx.await;
         self.rx = None;
-        // Our claim, and the one that came with a child, end here: from now
-        // on the child is the caller's to kill and reap.
+        // Our own share ends here; a child's travels on with it.
         self.claim = None;
-        let (child, _claim) = result
-            .map_err(|_| io::Error::other("the worker spawner thread dropped the request"))??;
-        Ok(child)
+        result.map_err(|_| io::Error::other("the worker spawner thread dropped the request"))?
     }
 }
 

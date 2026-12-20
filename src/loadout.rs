@@ -378,10 +378,13 @@ fn parse_preload(entry: &str) -> Result<Preload, String> {
             "preload entry {entry:?}: {a:?} is not a Python name"
         ));
     }
-    Ok(Preload {
+    let p = Preload {
         module: module.to_string(),
         alias: alias.map(str::to_string),
-    })
+    };
+    crate::exec::check_preload_binding(&p.module, p.alias.as_deref())
+        .map_err(|e| format!("preload entry {entry:?}: {e}"))?;
+    Ok(p)
 }
 
 /// Split SKILL.md into its YAML frontmatter and body.
@@ -1003,6 +1006,12 @@ mod tests {
             ("open with allow", "imports = \"open\"\nallow = [\"x\"]\n"),
             ("bad preload", "preload = [\"from x import y\"]\n"),
             ("duplicate binding", "preload = [\"a as x\", \"b as x\"]\n"),
+            (
+                "binding __builtins__",
+                "preload = [\"builtins as __builtins__\"]\n",
+            ),
+            ("binding a dunder", "preload = [\"json as __name__\"]\n"),
+            ("a dunder package", "preload = [\"__phony__.x\"]\n"),
             ("zero rlimit", "[rlimits]\ncpu_seconds = 0\n"),
             ("unknown rlimit", "[rlimits]\nstack = 1\n"),
             ("missing prelude", "prelude = \"p.py\"\n"),

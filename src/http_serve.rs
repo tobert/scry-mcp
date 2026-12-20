@@ -14,6 +14,10 @@
 //! - Dropping an [`HttpServer`] aborts the server task, and dropping its
 //!   `JoinSet` aborts every connection (they stop at their next await).
 //!
+//! A connection hyper is done with is closed in stages ([`linger`]), so a
+//! client still sending a request body that went unread gets its response
+//! rather than a reset.
+//!
 //! Limits: an optional cap on open connections (past it, the loop stops
 //! accepting until one closes; the kernel backlog holds the rest) and a
 //! header read timeout, which in hyper also bounds how long an idle
@@ -210,6 +214,51 @@ impl Drop for HttpServer {
     }
 }
 
+/// How long a connection hyper is done with keeps reading, after its
+/// response, what the client is still sending; and the most it reads.
+const LINGER: Duration = Duration::from_secs(2);
+const LINGER_MAX_BYTES: usize = 64 << 20;
+
+/// Close a connection in stages (RFC 9112 §9.6): end our side, so the
+/// client sees the end of its response, then read and discard whatever it
+/// still sends until it closes too, bounded by [`LINGER`] and
+/// [`LINGER_MAX_BYTES`]. hyper answers a refused request (a 403 from a
+/// guard, a 404) without reading its body, and drains only what has
+/// already arrived; closing a socket with request bytes unread, or still
+/// to come, fails the client's send with EPIPE or its read with ECONNRESET
+/// (a TCP reset can discard the response outright), so the client never
+/// sees why it was refused.
+async fn linger(mut io: Io, name: &'static str) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if let Err(e) = io.shutdown().await {
+        tracing::debug!("{name}: ending a finished connection: {e}");
+        return;
+    }
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut discarded = 0;
+    let drain = async {
+        loop {
+            match io.read(&mut buf).await {
+                Ok(0) => return true,
+                Ok(n) => {
+                    discarded += n;
+                    if discarded >= LINGER_MAX_BYTES {
+                        return false;
+                    }
+                }
+                Err(_) => return true,
+            }
+        }
+    };
+    let closed = tokio::time::timeout(LINGER, drain).await.unwrap_or(false);
+    if !closed {
+        tracing::debug!(
+            "{name}: closing a finished connection whose client is still sending \
+             ({discarded} bytes discarded)"
+        );
+    }
+}
+
 async fn run(
     listener: Listener,
     router: Router,
@@ -257,22 +306,34 @@ async fn run(
             if let Some(peer) = &peer {
                 req.extensions_mut().insert(ConnectInfo(peer.clone()));
             }
-            router.clone().call(req)
+            // Boxed so the connection is Unpin, as poll_without_shutdown
+            // requires.
+            Box::pin(router.clone().call(req))
         });
-        let conn = http.serve_connection(TokioIo::new(io), service);
+        let mut conn = http.serve_connection(TokioIo::new(io), service);
         let graceful = graceful.clone();
         conns.spawn(async move {
             let _permit = permit;
-            tokio::pin!(conn);
+            // Without hyper's own shutdown, which would close the socket
+            // with the rest of a request body still unread.
             let result = tokio::select! {
-                r = conn.as_mut() => r,
+                r = std::future::poll_fn(|cx| conn.poll_without_shutdown(cx)) => r,
                 _ = graceful.cancelled() => {
-                    conn.as_mut().graceful_shutdown();
-                    conn.await
+                    std::pin::Pin::new(&mut conn).graceful_shutdown();
+                    std::future::poll_fn(|cx| conn.poll_without_shutdown(cx)).await
                 }
             };
-            if let Err(e) = result {
-                tracing::debug!("{name}: connection ended: {e}");
+            match result {
+                Ok(()) => {
+                    let io = conn.into_parts().io.into_inner();
+                    // Shutting down, close at once: a client still sending
+                    // may then see a reset instead of its response.
+                    tokio::select! {
+                        _ = linger(io, name) => {}
+                        _ = graceful.cancelled() => {}
+                    }
+                }
+                Err(e) => tracing::debug!("{name}: connection ended: {e}"),
             }
         });
     }
@@ -297,7 +358,7 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::routing::get;
+    use axum::routing::{get, post};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Signals when dropped: the handler's future was torn down.
@@ -373,5 +434,118 @@ mod tests {
             tokio::net::TcpStream::connect(addr).await.is_err(),
             "the listener is closed"
         );
+    }
+
+    fn test_limits() -> Limits {
+        Limits {
+            max_connections: None,
+            header_read_timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// Larger than any socket buffer, so the client can't finish sending it
+    /// unless the server reads it.
+    const BIG_BODY: usize = 8 << 20;
+
+    /// A request refused before its body is read (a 403 from a guard, a
+    /// 404, ...) still gets its response when the body is larger than the
+    /// socket buffers: the server reads and discards what the client is
+    /// still sending before it closes, instead of closing with the body
+    /// unread (EPIPE or ECONNRESET for the client, and no response).
+    #[tokio::test]
+    async fn a_refused_request_gets_its_response_despite_an_unread_body() {
+        use axum::http::StatusCode;
+        let router = Router::new().route("/", post(|| async { StatusCode::FORBIDDEN }));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let unix = tokio::net::UnixListener::bind(&path).unwrap();
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let servers = [
+            HttpServer::spawn(
+                Listener::Unix(unix),
+                router.clone(),
+                test_limits(),
+                CancellationToken::new(),
+                "unix",
+            ),
+            HttpServer::spawn(
+                Listener::Tcp(tcp),
+                router,
+                test_limits(),
+                CancellationToken::new(),
+                "tcp",
+            ),
+        ];
+        let head = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {BIG_BODY}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let mut request = head.into_bytes();
+        request.resize(request.len() + BIG_BODY, b'x');
+        let unix = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        for (name, response) in [
+            ("unix", exchange(unix, &request).await),
+            ("tcp", exchange(tcp, &request).await),
+        ] {
+            let response = response.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(
+                response.starts_with(b"HTTP/1.1 403 "),
+                "{name}: {:?}",
+                String::from_utf8_lossy(&response)
+            );
+        }
+        for server in servers {
+            server.stop(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// A connection lingering for a client that keeps it open after its
+    /// response doesn't hold up `stop`: lingering ends when shutdown
+    /// starts, well inside a grace period shorter than [`LINGER`].
+    #[tokio::test]
+    async fn stop_does_not_wait_for_a_lingering_connection() {
+        let router = Router::new().route("/", get(|| async { "hi" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = HttpServer::spawn(
+            Listener::Tcp(listener),
+            router,
+            test_limits(),
+            CancellationToken::new(),
+            "test",
+        );
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut response))
+            .await
+            .expect("the response ends: the server closed its side")
+            .unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200 "));
+        // `client` stays open, so the server is lingering on it.
+        let report = server.stop(LINGER / 2).await;
+        assert_eq!(report.aborted, 0, "{report:?}");
+        drop(client);
+    }
+
+    /// Send all of `request`, then read until the server closes.
+    async fn exchange<S>(mut stream: S, request: &[u8]) -> std::io::Result<Vec<u8>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let io = async {
+            stream.write_all(request).await?;
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await?;
+            Ok(response)
+        };
+        tokio::time::timeout(Duration::from_secs(10), io)
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::other("timed out")))
     }
 }

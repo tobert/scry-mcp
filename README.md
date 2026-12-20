@@ -22,7 +22,7 @@ its own listener.
 
 **`whiteboard_list`** — List all boards, including those loaded from the archive, with thumbnails, versions, URLs, and metadata.
 
-Every cell result starts with its cell id, `Cell: <notebook>#<n>` (also in the result's `_meta` as `scry/cell`, with the loadout), so clients sharing a server can tell whose cell is whose.
+Every result for a numbered cell starts with its cell id, `Cell: <notebook>#<n>` (also in the result's `_meta` as `scry/cell`, with the loadout), so clients sharing a server can tell whose cell is whose. (Errors before a cell gets a number, such as bad arguments, a worker that won't start, or a cancel before the cell ran, have none.)
 
 ## Requirements
 
@@ -103,6 +103,9 @@ serve only:
 both verbs:
       --gallery <SPEC>               Serve the read-only web gallery: tcp:HOST:PORT (e.g. tcp:127.0.0.1:3333,
                                      tcp:[::1]:3333) or unix:PATH. Omit to run without a gallery
+      --gallery-host <NAME>          Also answer to this Host name (repeatable; a DNS hostname, no port)
+      --gallery-url <URL>            The gallery's public base URL for links (http/https, path /); its
+                                     host is answered to as well. See "Sharing the gallery over Tailscale"
       --state-dir <PATH>             Archive every cell and board version here, and load it at startup
                                      [default for serve: $XDG_STATE_HOME/scry/<socket-stem>-<hash8>;
                                      for stdio: no archive]
@@ -119,8 +122,8 @@ both verbs:
 > gallery flags `--address`/`--port` are replaced by `--gallery tcp:HOST:PORT`.
 > **`--output-dir` is removed.** It wrote only each board's latest image, and
 > boards with similar names overwrote each other's files. The archive keeps
-> every version under `STATE/boards/`, and every result names its files
-> (`PNG:` / `SVG:` lines). Pass `--state-dir PATH` instead (`serve` archives by
+> every version under `STATE/boards/`, and every result that publishes a
+> board names its files (`PNG:` / `SVG:` lines). Pass `--state-dir PATH` instead (`serve` archives by
 > default). `--output-dir` now fails at startup with a message saying so.
 
 ### Serving on a Unix socket
@@ -289,10 +292,11 @@ view of the board store. Hardening:
 
 - GET and HEAD only; every other method gets 405.
 - There must be exactly one `Host` header, naming `localhost`, `127.0.0.1`,
-  `[::1]` or the configured bind host, with an optional port (0 to 65535); an
-  absolute-form request target must name the same host and port. Anything
-  else gets 403. This blocks DNS rebinding. (The same rules as the MCP
-  endpoint, with a different list of names.)
+  `[::1]`, the configured bind host, a `--gallery-host` name or the
+  `--gallery-url` host, with an optional port (0 to 65535); an absolute-form
+  request target must name the same host and port. Anything else gets 403.
+  This blocks DNS rebinding. (The same rules as the MCP endpoint, with a
+  different list of names.)
 - Pages carry a Content-Security-Policy with no inline script (`script-src
   'self'`; the live-reload script is `/gallery/app.js`), plus
   `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
@@ -309,8 +313,73 @@ view of the board store. Hardening:
   built after copying what they need out of the board store, so a slow reader
   never holds up a whiteboard call.
 
+With an archive, every version has a permalink:
+`/gallery/board/NAME/v/N` (a page), `/gallery/board/NAME/v/N/png` and
+`/gallery/board/NAME/v/N/svg`. They are read from the archive on disk and
+never change, so they are what to share; the board page
+(`/gallery/board/NAME`) always shows the latest version and links to its
+permalink. Tool results that publish an archived version carry it (a
+`Permalink:` line, and `board.permalink` in the `python` tool's
+`structuredContent`). A name is looked up only through the archive's own name
+encoding, never as a path, and only versions whose metadata is written are
+served; anything else is 404, as are all permalinks when there is no archive.
+
 The gallery shows every board to anyone who can reach it. Bind TCP galleries to
 loopback (scry logs a warning otherwise).
+
+### Sharing the gallery over Tailscale
+
+[`tailscale serve`](https://tailscale.com/kb/1247/funnel-serve-use-cases) can put the gallery on
+your tailnet over HTTPS, with a certificate for the machine's MagicDNS name. MCP
+stays on its local socket; only the gallery is exposed. Give the gallery a
+loopback TCP listener and tell scry its public URL:
+
+```sh
+scry-mcp serve --gallery tcp:127.0.0.1:3333 \
+  --gallery-url https://box.tailnet-1234.ts.net:8443/
+tailscale serve --bg --https=8443 http://127.0.0.1:3333
+```
+
+`box.tailnet-1234.ts.net` is the machine's MagicDNS name (`tailscale status
+--json` shows it as `Self.DNSName`; leave off its trailing dot). Tool results
+then link to `https://box.tailnet-1234.ts.net:8443/gallery/board/NAME` (the
+latest version) and to the permalink of the version just saved, which is the
+link to paste into Slack. `tailscale serve status` shows what is shared, and
+`tailscale serve --https=8443 off` stops it.
+
+How the pieces fit (checked against tailscale 1.104's source,
+`ipn/ipnlocal/serve.go`):
+
+- For a TCP target, `tailscale serve` passes the browser's `Host`
+  (`box.tailnet-1234.ts.net:8443`) through to scry, which refuses names that
+  aren't on its list. The `--gallery-url` host is put on the list (scry logs
+  it). Add any other name browsers will use with `--gallery-host NAME`.
+- The gallery needs a port of its own. Its pages link to `/gallery/...` from
+  the root, so mounting it under a path (`--set-path`) would break them, and
+  scry refuses a `--gallery-url` with a path other than `/`.
+- `tailscale serve` also accepts `unix:/path` targets, but a `unix:` gallery
+  doesn't work behind it: tailscaled runs as root, and scry's sockets admit
+  only connections from scry's own uid, so tailscaled gets 403. (It would send
+  `Host: localhost`, so no `--gallery-host` would be needed.) A loopback TCP
+  listener can be reached by every local user of the machine; on a shared
+  machine, keep that in mind.
+
+Before you share a link:
+
+- **`serve` only, never Funnel.** `tailscale funnel` would put the gallery,
+  and with it the whole archive, on the public internet.
+- **Anyone the tailnet's access rules let reach this machine on that port sees
+  everything**: every board, and every archived version of every board. There
+  is no per-board sharing. Machines shared into other tailnets count too.
+- **Slack link previews can't fetch it.** Slack's servers aren't on your
+  tailnet, so links won't unfurl; the person you send one to needs tailnet
+  access to open it.
+
+A possible later step (not built): `tailscale serve` sets
+`Tailscale-User-Login` on proxied requests (and strips any value a client
+sends), so the gallery could admit only listed tailnet users. The header is
+absent for requests from tagged machines and from the machine itself, so such
+a check would have to decide what those get.
 
 ### The archive
 
@@ -370,8 +439,8 @@ and continuing across restarts), the code, stdout and stderr as captured
 (with truncated byte counts), a status (`ok`, `error`, `interrupted`,
 `killed`, `not_delivered`, `crashed`, `worker_failed`, `not_run`,
 `cancelled`), the error or traceback, any SVG or archive error, the board
-version it published, whether it was the first cell in a new namespace (and
-why the previous worker died, if it did), the sandbox setting, start and
+version it published, whether it was the first cell to run in its namespace
+(and why the previous worker died, if that namespace replaced one), the sandbox setting, start and
 finish times, and duration, plus the tool (`python` or `whiteboard`), the
 notebook's loadout, and a reference for every display output (index, kind
 `display` or `result`, MIME type, file under `outputs/`, size, image
@@ -393,9 +462,10 @@ before its JSON, which commits it, is written. Each cell entry is a single
 append followed by `fdatasync`. If a write fails, the tool call fails and
 says what was not saved. If a version can't be saved, the board isn't
 updated, so the board never shows something the archive doesn't have. At
-startup, a log whose last line was torn by a crash is cut back to its last
-complete entry. The torn bytes are kept in
-`cells.jsonl.torn-<offset>-<time>` and the log reports an error. Leftover temporary files are removed, and a
+startup, a log whose last line was torn by a crash is repaired: a whole
+entry missing only its newline gets the newline and is kept; anything else is
+cut back to the last complete entry, with the torn bytes kept in
+`cells.jsonl.torn-<offset>-<time>`. Either way the log reports an error. Leftover temporary files are removed, and a
 version without its JSON is ignored. Anything else that can't be read stops
 startup with an error naming the file, rather than appending to a log scry
 doesn't understand.
@@ -404,7 +474,11 @@ doesn't understand.
 archive. To prune, stop scry and delete files yourself: whole
 `boards/<name>/` or `notebooks/<name>/` directories, or a version's three
 `vNNNNNN.*` files together. The directory is in the log line `Archive: ...`
-at startup and in the server instructions. Good luck.
+at startup and in the server instructions. Good luck. Deleting a board's
+newest version lets the next one reuse its number, and gallery permalinks are
+cached as immutable, so a link shared before the prune can show the old image
+from a browser cache; prune whole boards, or older versions only, if links are
+out there.
 
 **The archive keeps whatever cells print**, and on a shared instance every
 client's cells. Don't put private material (secrets, credentials, personal
@@ -520,8 +594,12 @@ cpu_seconds = 600              # RLIMIT_CPU: total CPU for the worker's life
 ```
 
 Validation is strict: an unknown key, a malformed preload, a duplicate
-binding, a missing prelude, a bad name, or a `SKILL.md` without front matter
-stops startup with an error naming the file. A loadout directory with
+binding, a preload that binds a dunder name (`builtins as __builtins__` would
+replace the sandboxed builtins), a missing prelude, a bad name, or a
+`SKILL.md` without front matter stops startup with an error naming the file.
+The executor refuses dunder bindings in any notebook spec too, and under the
+sandbox a worker whose preload or prelude replaced `__builtins__` refuses to
+start (the loadout is listed unavailable). A loadout directory with
 neither file is an error too; stray non-directories are skipped with a
 warning.
 
@@ -570,7 +648,8 @@ way the output gets a note saying what happened and where the full image is
 archived (or that there is no archive). `whiteboard_list` fits its
 thumbnails to the same budget. At most 100 displayed objects per cell are
 kept (each may carry several MIME types), and text over 64 KiB is cut in the
-result (whole in the archive).
+result (whole in the archive). Notices are bounded too: at most 100 per cell,
+each cut to 64 KiB and 1 MiB in all, with one more saying what was dropped.
 
 **Result.** Text content (cell id, loadout, notices, stdout, stderr, each
 output, the board, the error last) and image content, plus
@@ -582,7 +661,8 @@ output, the board, the error last) and image content, plus
   result?,            # text of the last expression's value
   outputs: [{index, kind, mime, text?, bytes, archive_path?, width?, height?,
              rendered, inline, note?}],
-  board?: {name, version, width, height, svg_path?, png_path?, gallery?, inline, note?},
+  board?: {name, version, width, height, svg_path?, png_path?, gallery?, permalink?,
+           inline, note?},
   error?, notices: [...], duration_ms }
 ```
 
@@ -600,11 +680,16 @@ container for real isolation.
   (for `svg`: `import math` and `from collections import Counter` work;
   `import os` fails with an `ImportError` naming the allowlist). `open`, `exec`, `eval`, `compile`, `input`
   and `breakpoint` raise `PermissionError`. The import check applies only to the
-  notebook's own code, so libraries keep importing what they need internally.
+  notebook's own code, so libraries keep importing what they need internally,
+  and allowed libraries can still write files and reach the network (numpy
+  and pandas file and URL I/O, for example).
 - **Off** (`--no-sandbox`): normal Python in every loadout. Any installed
   module can be imported, and files, network, and subprocesses are
-  available. The `python` and `whiteboard` tools are then annotated
-  `destructiveHint` and `openWorldHint`.
+  available.
+
+Either way the `python` and `whiteboard` tools are annotated
+`destructiveHint` and `openWorldHint`: the sandbox doesn't stop a cell from
+changing files or contacting other systems.
 
 The tool description and server instructions state which mode is active, so
 models aren't told something untrue.
@@ -621,7 +706,15 @@ between calls. The board's last rendered image is kept either way. When a client
 cancels a call, that call's cell gets the same treatment: it is skipped if it was
 still queued, and otherwise interrupted, then killed if it ignores the interrupt.
 A call cancelled while its board's worker is still starting doesn't run; the
-worker finishes starting and the next call uses it.
+worker finishes starting and the next call uses it. (A replacement for a dead
+worker, started for the cancelled call, is given up instead; the next call
+starts another and says why the first one died.) A cancelled cell is
+logged once it has been skipped, interrupted or killed, and a call that is
+dropped (its client went away) is treated as cancelled. If the namespace
+changed during a call whose result was never returned (a cancelled cell
+started a new one, or ran in a replacement for a dead worker, or the call was
+cancelled or dropped after its cell ran), the next result still says so, and since which cell; an interrupted cell keeps what it
+did, so that namespace isn't called empty.
 
 An interrupted cell's result says an interrupt was requested and whether the
 cell stopped (with its traceback) or caught the interrupt and returned. Either
@@ -632,8 +725,8 @@ The default of 30 s keeps the deadline plus the grace period under the common
 than a bare client timeout while the cell keeps spinning.
 
 When the client ends the session, or scry gets SIGTERM or SIGINT, scry
-shuts down in steps, each with its own bound. These add up; there is no
-single overall deadline:
+shuts down in steps, each with its own bound. Steps 2 and 3 run at the
+same time; the others add up, and there is no single overall deadline:
 
 1. MCP stops. `stdio`, session ended: rmcp gives calls in flight up to 5 s.
    `stdio`, signal: no wait. `serve`, signal: the socket stops accepting,
@@ -642,19 +735,20 @@ single overall deadline:
    connection still open is closed.
 2. The gallery, if any, stops: requests get up to 2 s, then its connections
    are closed and its socket removed.
-3. The workers stop: running cells are interrupted, those that don't stop
+3. At the same time, the workers stop: running cells are interrupted, those that don't stop
    are killed, and workers are reaped. This step gets 10 s, except 2 s for
    `stdio` after a signal, since MCP stdio clients send SIGKILL soon after
    SIGTERM. A worker still not done when it runs out is left to die with
    scry (`PR_SET_PDEATHSIG`), and the log names it.
-4. Tool calls still unwinding get up to 2 s to send their results.
+4. Once the workers are done, tool calls still unwinding get up to 2 s to
+   send their results.
 
-So the worst cases are about 19 s for `stdio` after the session ends, 6 s
-for `stdio` after a signal, and 21 s for `serve` after a signal; normally
-each step finishes at once. `serve` removes its MCP socket last. With a
-gallery, a `stdio` client's SIGKILL can land before step 3 is done; the
-workers still die with scry, and a `unix:` gallery's socket is left behind
-until the next start removes it as stale.
+So the worst cases are about 17 s for `stdio` after the session ends, 4 s
+for `stdio` after a signal, and 19 s for `serve` after a signal; normally
+each step finishes at once. `serve` removes its MCP socket last. A `stdio`
+client's SIGKILL can still land before steps 2–4 finish; the workers die
+with scry anyway, and a `unix:` gallery's socket is left behind until the
+next start removes it as stale.
 
 `--max-workers` (default 16) caps the number of notebooks. Creating one more
 fails with an error that lists the existing notebooks; nothing is evicted.

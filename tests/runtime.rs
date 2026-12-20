@@ -19,7 +19,7 @@ use rmcp::service::RunningService;
 use rmcp::{RoleClient, ServiceExt};
 use scry_mcp::archive::{Archive, encode_name};
 use scry_mcp::board::AppState;
-use scry_mcp::exec::{ExecError, Executor, WorkerConfig, WorkerExecutor};
+use scry_mcp::exec::{ExecError, Executor, NotebookSpec, WorkerConfig, WorkerExecutor};
 use scry_mcp::loadout::{LoadoutSet, Status};
 use scry_mcp::server::{ScryServer, ServerOptions};
 use serde_json::{Value, json};
@@ -161,18 +161,63 @@ fn open_config() -> WorkerConfig {
 
 /// Whether the built-in `loadout` starts here; if not, print a loud skip.
 async fn loadout_works(loadout: &str, test: &str) -> bool {
-    let set = LoadoutSet::builtin();
-    let spec = Arc::new(set.get(loadout).unwrap().spec());
-    match WorkerExecutor::new(open_config()).probe(spec).await {
-        Ok(_) => true,
-        Err(why) => {
+    loadout_works_in(&LoadoutSet::builtin(), loadout, test).await
+}
+
+/// Whether `loadout` of `set` starts here. If it doesn't only because a
+/// package it preloads isn't installed (an optional dependency), print a
+/// loud skip; any other startup failure (a broken prelude, a bad preload)
+/// is a bug in the loadout, and fails the test.
+async fn loadout_works_in(set: &LoadoutSet, loadout: &str, test: &str) -> bool {
+    let l = set.get(loadout).unwrap();
+    let spec = Arc::new(l.spec());
+    let why = match WorkerExecutor::new(open_config()).probe(spec).await {
+        Ok(_) => return true,
+        Err(why) => why,
+    };
+    // Exactly what importing a missing preloaded package raises, during
+    // the preload step (not from the prelude or a later import).
+    let missing = l.preload.iter().find(|p| {
+        why.contains("preloading the loadout's modules")
+            && why.contains(&format!(
+                "ModuleNotFoundError: No module named '{}'",
+                p.top_level()
+            ))
+    });
+    match missing {
+        Some(p) => {
             eprintln!(
-                "\n*** SKIPPED {test}: the built-in loadout '{loadout}' doesn't start on this \
-                 machine: {why}\n"
+                "\n*** SKIPPED {test}: the loadout '{loadout}' needs '{}', which isn't \
+                 installed on this machine: {why}\n",
+                p.top_level()
             );
             false
         }
+        None => panic!(
+            "{test}: the loadout '{loadout}' failed to start, and not for a missing \
+             dependency: {why}"
+        ),
     }
+}
+
+/// A loadout that can't start only because one of its preloaded packages
+/// isn't installed is skipped; one that fails any other way (a broken
+/// prelude, a bad preload binding) fails the test.
+#[tokio::test]
+async fn loadout_works_skips_only_a_missing_dependency() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = user_loadouts();
+    let set = LoadoutSet::discover(None, None, &[dir.path().to_path_buf()]).unwrap();
+    assert!(
+        !loadout_works_in(&set, "broken", "this test").await,
+        "a missing preloaded package is a skip"
+    );
+    let failed =
+        tokio::spawn(async move { loadout_works_in(&set, "badprelude", "this test").await }).await;
+    assert!(
+        failed.as_ref().is_err_and(|e| e.is_panic()),
+        "a broken prelude fails, not skips: {failed:?}"
+    );
 }
 
 /// A user loadout dir with: `mini` (json preloaded as `j`, nothing else
@@ -426,6 +471,42 @@ display(Svg(), Png(), Jpeg(), Md(), Tex(), Js(), Html(), Plain(), Broken())
         "{notices:?}"
     );
     assert!(text.contains("no png today"), "{text}");
+    rig.done().await;
+}
+
+/// A cell that floods notices (many, and big ones) gets a bounded result
+/// with a summary, and its worker survives.
+#[tokio::test]
+async fn a_flood_of_notices_is_bounded_and_the_notebook_lives() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let rig = Rig::new(worker_config(), options()).await;
+    let r = rig
+        .run(
+            "flood",
+            "for i in range(5000):\n    scry.notice(f'n{i}')\nx = 1",
+        )
+        .await;
+    assert!(!is_error(&r), "{r}");
+    let notices = sc(&r)["notices"].as_array().unwrap();
+    assert!(notices.len() <= 101, "{}", notices.len());
+    assert_eq!(notices[0], "n0");
+    let last = notices.last().unwrap().as_str().unwrap();
+    assert!(last.contains("4900 more notice(s) were dropped"), "{last}");
+    // Over the frame limit in total, each under the per-notice cap.
+    let r = rig
+        .run(
+            "flood",
+            "for i in range(1100):\n    scry.notice('y' * 65000)\nx += 1",
+        )
+        .await;
+    assert!(!is_error(&r), "{r}");
+    assert!(
+        sc(&r)["notices"].to_string().contains("were dropped"),
+        "{}",
+        sc(&r)["notices"]
+    );
+    let r = rig.run("flood", "x").await;
+    assert_eq!(sc(&r)["result"], "2", "the same namespace: {r}");
     rig.done().await;
 }
 
@@ -690,6 +771,18 @@ async fn open_imports_are_refused_under_the_sandbox() {
     }
     assert!(ex.probe(spec).await.unwrap_err().contains("--no-sandbox"));
 
+    // A spec that rebinds __builtins__ would replace the sandboxed
+    // builtins: refused by the executor, however the spec was built.
+    let spec = Arc::new(NotebookSpec {
+        preload: vec![("builtins".into(), Some("__builtins__".into()))],
+        ..NotebookSpec::stdlib()
+    });
+    match ex.create_with("b", spec.clone()).await {
+        Err(ExecError::Request(msg)) => assert!(msg.contains("__builtins__"), "{msg}"),
+        other => panic!("expected a refusal: {other:?}"),
+    }
+    assert!(ex.probe(spec).await.unwrap_err().contains("__builtins__"));
+
     // Without the sandbox it is just Python.
     let rig = Rig::new(open_config(), options()).await;
     let r = rig
@@ -698,6 +791,41 @@ async fn open_imports_are_refused_under_the_sandbox() {
     assert!(!is_error(&r), "{r}");
     assert_eq!(sc(&r)["result"], "True");
     rig.done().await;
+}
+
+/// A loadout's prelude that rebinds `__builtins__` would turn the sandbox
+/// off for every cell: the worker refuses to start it.
+#[tokio::test]
+async fn a_prelude_cannot_replace_the_sandboxed_builtins() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("rebind");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: rebind\ndescription: Rebinds builtins.\n---\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("loadout.toml"), "prelude = \"prelude.py\"\n").unwrap();
+    // A copy: the same names, but no longer the sandbox's own object.
+    std::fs::write(
+        dir.join("prelude.py"),
+        "__builtins__ = dict(__builtins__) if isinstance(__builtins__, dict) else \
+         vars(__builtins__)\n",
+    )
+    .unwrap();
+    let set = probed(tmp.path(), &worker_config()).await;
+    match set.status("rebind", true) {
+        Some(Status::Unavailable(why)) => assert!(why.contains("__builtins__"), "{why}"),
+        other => panic!("expected the loadout to be unavailable: {other:?}"),
+    }
+    // Without the sandbox there is nothing to protect.
+    let set = probed(tmp.path(), &open_config()).await;
+    assert!(
+        matches!(set.status("rebind", false), Some(Status::Available)),
+        "{:?}",
+        set.status("rebind", false)
+    );
 }
 
 #[tokio::test]
@@ -779,6 +907,15 @@ async fn whiteboard_binds_new_boards_to_the_default_loadout() {
         },
     )
     .await;
+    // The schema describes the default loadout's preloads, not the
+    // classic stdlib list.
+    let wb = rig.tool("whiteboard");
+    let code_doc = wb.input_schema["properties"]["code"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(code_doc.contains("default loadout (mini)"), "{code_doc}");
+    assert!(code_doc.contains("preimported: j"), "{code_doc}");
+    assert!(!code_doc.contains("colorsys"), "{code_doc}");
     let code = format!("label = j.dumps('ok')\n{VALID_SVG_CODE}");
     let r = to_json(
         &rig.client
@@ -1167,15 +1304,45 @@ async fn tools_carry_annotations_titles_and_the_loadout_enum() {
             assert!(t.title.is_some(), "{cell_tool}");
             assert_eq!(a.read_only_hint, Some(false), "{cell_tool}");
             assert_eq!(a.idempotent_hint, Some(false), "{cell_tool}");
+            // The sandbox is advisory: allowed libraries can still write
+            // files and reach the network, so these hold either way.
             assert_eq!(
                 a.destructive_hint,
-                Some(!sandbox),
+                Some(true),
                 "{cell_tool} sandbox={sandbox}"
             );
             assert_eq!(
                 a.open_world_hint,
-                Some(!sandbox),
+                Some(true),
                 "{cell_tool} sandbox={sandbox}"
+            );
+            if sandbox {
+                let desc = t.description.as_deref().unwrap();
+                assert!(
+                    desc.contains("can still write files and reach the network"),
+                    "{cell_tool}: {desc}"
+                );
+            }
+        }
+        let code_doc = rig.tool("whiteboard").input_schema["properties"]["code"]["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            code_doc.contains(
+                "default loadout (svg); preimported: math, random, json, re, textwrap, \
+                 itertools, functools, collections, colorsys, hashlib, string, dataclasses"
+            ),
+            "{code_doc}"
+        );
+        // Only numbered cells have ids: errors before that (bad arguments, a
+        // worker that won't start, a cancel before the cell ran) don't.
+        for cell_tool in ["python", "whiteboard"] {
+            let desc = rig.tool(cell_tool).description.as_deref().unwrap();
+            assert!(!desc.contains("Every result names"), "{desc}");
+            assert!(
+                desc.contains("before it got a number"),
+                "{cell_tool}: {desc}"
             );
         }
         let close = rig.tool("notebook_close").annotations.clone().unwrap();

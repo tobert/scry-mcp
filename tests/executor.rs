@@ -7,7 +7,7 @@ mod common;
 
 use common::*;
 use scry_mcp::exec::{
-    ExecError, Executor, InterruptCause, Outcome, RunOutput, RunRequest, WorkerExecutor,
+    Dropped, ExecError, Executor, InterruptCause, Outcome, RunOutput, RunRequest, WorkerExecutor,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -798,6 +798,80 @@ async fn cancelled_stubborn_cell_is_killed() {
     assert!(reason.contains("the call was cancelled"), "{reason}");
 }
 
+/// The namespace is executor state: an id per interpreter, the reason it
+/// replaced a dead one, and the first cell delivered to it. A cell
+/// cancelled while queued is never delivered, so it isn't recorded.
+#[tokio::test]
+async fn namespaces_outlive_runs_and_record_their_first_cell() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let ex = Arc::new(open_executor());
+    ex.create("ns").await.unwrap();
+    let first = ex
+        .namespace("ns")
+        .expect("a created notebook has a namespace");
+    assert_eq!(first.restart_reason, None);
+    assert_eq!(first.first_cell, None);
+    // Queued behind a running cell, then dropped: never delivered.
+    let running = Marker::new("ns-queued");
+    let busy = {
+        let ex = ex.clone();
+        let code = format!("{}\nimport time\ntime.sleep(1)", running.touch_py());
+        tokio::spawn(async move {
+            ex.run("ns", RunRequest::new(code, T).with_label("ns#1"))
+                .await
+        })
+    };
+    running.wait(T).await;
+    drop_queued(ex.run("ns", RunRequest::new("pass", T).with_label("ns#2"))).await;
+    busy.await.unwrap().unwrap();
+    ex.settle("ns").await;
+    let ns = ex.namespace("ns").unwrap();
+    assert_eq!(ns.id, first.id);
+    assert_eq!(ns.first_cell.as_deref(), Some("ns#1"));
+    // A crash ends it; the next run starts another, with a reason.
+    let out = ex
+        .run(
+            "ns",
+            RunRequest::new("import os\nos._exit(3)", T).with_label("ns#3"),
+        )
+        .await
+        .unwrap();
+    assert!(out.outcome.notebook_died(), "{out:?}");
+    let out = ex
+        .run("ns", RunRequest::new("pass", T).with_label("ns#4"))
+        .await
+        .unwrap();
+    assert!(out.restarted.is_some());
+    let ns = ex.namespace("ns").unwrap();
+    assert_ne!(ns.id, first.id);
+    assert!(
+        ns.restart_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("exited unexpectedly")),
+        "{ns:?}"
+    );
+    assert_eq!(ns.first_cell.as_deref(), Some("ns#4"));
+}
+
+/// Poll `call` once (so it is queued) and drop it.
+async fn drop_queued<F: std::future::Future>(call: F)
+where
+    F::Output: std::fmt::Debug,
+{
+    tokio::pin!(call);
+    if let Some(r) = futures_poll_once(&mut call).await {
+        panic!("the queued call finished at once: {r:?}");
+    }
+}
+
+async fn futures_poll_once<F: std::future::Future + Unpin>(f: &mut F) -> Option<F::Output> {
+    std::future::poll_fn(|cx| match std::pin::Pin::new(&mut *f).poll(cx) {
+        std::task::Poll::Ready(v) => std::task::Poll::Ready(Some(v)),
+        std::task::Poll::Pending => std::task::Poll::Ready(None),
+    })
+    .await
+}
+
 /// A worker that dies while idle (OOM killer, kill -9) is noticed before the
 /// next cell is sent: the cell runs in a fresh worker and the restart is
 /// reported, instead of a "crash" of a cell that never ran.
@@ -895,8 +969,8 @@ async fn max_workers_cap_fails_creation_without_evicting() {
 
     // Dropping frees a slot and reaps the worker.
     let pid = ex.worker_pid("a").await.unwrap();
-    assert!(ex.drop_notebook("a").await.unwrap());
-    assert!(!ex.drop_notebook("a").await.unwrap());
+    assert_eq!(ex.drop_notebook("a").await.unwrap(), Dropped::Released);
+    assert_eq!(ex.drop_notebook("a").await.unwrap(), Dropped::Absent);
     assert!(!pid_exists(pid), "dropped worker reaped");
     ex.create("c").await.unwrap();
     assert_eq!(ex.notebooks(), ["b", "c"]);
@@ -1650,6 +1724,66 @@ async fn shutdown_stops_everything_within_its_bound() {
         Err(ExecError::ShuttingDown)
     ));
     assert!(ex.notebooks().is_empty());
+}
+
+/// A second, shorter shutdown tightens a first one still under way: a cell
+/// that survives SIGINT is killed within the second's bound, not the
+/// first's, and the second reports its worker closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shorter_second_shutdown_tightens_the_first() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let mut config = worker_config();
+    config.sandbox = false;
+    config.interrupt_grace = Duration::from_secs(600);
+    let ex = Arc::new(executor(config));
+    run(&ex, "busy", "pass").await;
+    let pid = ex.worker_pid("busy").await.unwrap();
+    let running = Marker::new("sd2-busy");
+    let interrupted = Marker::new("sd2-sigint");
+    // Notes the first shutdown's SIGINT, and keeps running.
+    let stubborn = format!(
+        "import signal\n\
+         signal.signal(signal.SIGINT, lambda *_: {})\n\
+         {}\n\
+         while True: pass",
+        interrupted.touch_py(),
+        running.touch_py()
+    );
+    let busy = {
+        let ex = ex.clone();
+        tokio::spawn(async move { ex.run("busy", RunRequest::new(stubborn, LONG)).await })
+    };
+    running.wait(T).await;
+
+    // Kills by 60 s from now: longer than the watchdog allows.
+    let first = {
+        let ex = ex.clone();
+        tokio::spawn(async move { ex.shutdown(Duration::from_secs(120)).await })
+    };
+    interrupted.wait(T).await;
+    let within = Duration::from_secs(4);
+    let started = Instant::now();
+    let report = bounded("second shutdown", T, ex.shutdown(within)).await;
+    let took = started.elapsed();
+    assert!(
+        took < within + SLACK,
+        "shutdown took {took:?} of {within:?}"
+    );
+    assert!(report.unfinished.is_empty(), "{report:?}");
+    assert_eq!(report.closed, ["busy"], "{report:?}");
+    assert!(!pid_exists(pid), "the worker was reaped");
+    let busy = busy.await.unwrap().unwrap();
+    assert!(
+        matches!(
+            busy.outcome,
+            Outcome::Killed {
+                cause: InterruptCause::Shutdown,
+                ..
+            }
+        ),
+        "{busy:#?}"
+    );
+    bounded("first shutdown", T, first).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

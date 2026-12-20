@@ -114,6 +114,9 @@ fn read_msg(r: &mut impl io::Read) -> Result<Option<ToWorker>, String> {
 const MAX_TRACEBACK: usize = 1024 * 1024;
 /// Longest notice a `Done` frame carries.
 const MAX_NOTICE: usize = 64 * 1024;
+/// Most notice bytes (JSON-encoded, all together) a `Done` frame carries;
+/// the rest are dropped, with one notice saying how many.
+const MAX_NOTICES_BYTES: usize = 1024 * 1024;
 
 /// `s` cut to about `max` bytes: its head and tail, with a marker saying how
 /// much of the middle is gone.
@@ -158,13 +161,49 @@ fn encode_done(id: u64, mut result: protocol::CellResult) -> Result<Vec<u8>, Str
     for n in &mut result.notices {
         cut_middle(n, MAX_NOTICE, "notice");
     }
+    // All notices together are bounded too, keeping the first ones.
+    let mut used = 0;
+    let mut keep = 0;
+    for n in &result.notices {
+        let size = serde_json::to_vec(n)
+            .map_err(|e| format!("encoding a notice: {e}"))?
+            .len()
+            + 1;
+        if used + size > MAX_NOTICES_BYTES {
+            break;
+        }
+        used += size;
+        keep += 1;
+    }
+    let total_notices = result.notices.len();
+    if keep < total_notices {
+        result.notices.truncate(keep);
+        result.notices.push(format!(
+            "{} of this cell's {total_notices} notice(s) were dropped: together they exceeded \
+             {MAX_NOTICES_BYTES} bytes",
+            total_notices - keep
+        ));
+    }
     // Measure each output once: the frame is the rest plus the outputs and
     // the commas between them.
     let outputs = std::mem::take(&mut result.outputs);
     let mut base = encode(&result)?.len();
     if base >= LIMIT {
-        // Only the SVG can still be this big (the error and notices are
-        // capped above, and a cell with an error keeps no SVG).
+        // The traceback and notices are bounded above, so the SVG must be
+        // what is too big (a cell with an error keeps no SVG). Blame it
+        // only if that's so.
+        let svg_len = result.svg.as_ref().map_or(0, |s| s.len());
+        let without = encode(&protocol::CellResult {
+            svg: None,
+            ..result.clone()
+        })?
+        .len();
+        if svg_len == 0 || without >= LIMIT {
+            return Err(format!(
+                "a cell result of {base} bytes is over the protocol limit, and not because of \
+                 its SVG ({svg_len} bytes)"
+            ));
+        }
         let svg = result.svg.take().map_or(0, |s| s.len());
         result.error = Some(protocol::CellError {
             traceback: format!(
@@ -334,6 +373,33 @@ mod tests {
             r.notices[0].starts_with("2 display output(s) were dropped"),
             "{:?}",
             r.notices
+        );
+    }
+
+    /// Notices alone over the frame limit (each under the per-notice cap):
+    /// they are bounded with one summary, the cell's SVG isn't blamed (or
+    /// dropped), and the worker lives.
+    #[test]
+    fn too_many_notices_are_bounded_and_never_blame_the_svg() {
+        let result = protocol::CellResult {
+            svg: Some("<svg/>".into()),
+            notices: (0..1100)
+                .map(|i| format!("{i} {}", "n".repeat(MAX_NOTICE - 10)))
+                .collect(),
+            ..Default::default()
+        };
+        let json = encode_done(1, result).expect("notices alone must not kill the worker");
+        assert!(json.len() < protocol::MAX_FRAME);
+        let r = decode(&json);
+        assert_eq!(r.svg.as_deref(), Some("<svg/>"), "the SVG is kept");
+        assert!(r.error.is_none(), "{:?}", r.error);
+        let total: usize = r.notices.iter().map(String::len).sum();
+        assert!(total <= MAX_NOTICES_BYTES + 1024, "{total}");
+        assert!(r.notices[0].starts_with("0 "), "kept from the start");
+        let last = r.notices.last().unwrap();
+        assert!(
+            last.contains("notice(s) were dropped") && last.contains("1100"),
+            "{last}"
         );
     }
 

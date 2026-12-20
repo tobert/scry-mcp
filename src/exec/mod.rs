@@ -9,7 +9,7 @@
 //! The server process never initializes Python itself.
 
 #[cfg(test)]
-mod hooks;
+pub(crate) mod hooks;
 pub mod protocol;
 mod spawner;
 mod worker_executor;
@@ -41,6 +41,21 @@ pub const SAFE_MODULES: &[&str] = &[
 /// Builtins the sandbox replaces with stubs that raise a clear error.
 pub const SANDBOX_BLOCKED_BUILTINS: &[&str] =
     &["open", "exec", "eval", "compile", "input", "breakpoint"];
+
+/// Refuse a preload binding the notebook runtime reserves: a dunder name
+/// (`__builtins__` would replace the sandboxed builtins, `__name__` or
+/// `__scry_post_cell__` would change how cells run). `alias` is the
+/// `as` name; without one, `module`'s top-level package is bound.
+pub fn check_preload_binding(module: &str, alias: Option<&str>) -> Result<(), String> {
+    let binds = alias.unwrap_or_else(|| module.split('.').next().unwrap_or(module));
+    if binds.len() > 4 && binds.starts_with("__") && binds.ends_with("__") {
+        return Err(format!(
+            "it binds {binds:?}, and dunder names are reserved for the notebook runtime \
+             (binding __builtins__ would replace the sandboxed builtins)"
+        ));
+    }
+    Ok(())
+}
 
 /// Resource limits a worker sets on itself before it starts Python.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -228,6 +243,25 @@ impl Outcome {
     }
 }
 
+/// A notebook's current Python namespace (interpreter), as the executor
+/// knows it. This is persistent executor state, not part of any one run's
+/// result: a caller that never saw a run's result (a cancelled call) can
+/// still learn, on its next call, that the namespace changed and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Namespace {
+    /// Unique among every namespace started in this process, by any
+    /// notebook: a new one each time a notebook is created or its dead
+    /// worker is replaced.
+    pub id: u64,
+    /// Why this namespace replaced a dead worker's. `None` if the
+    /// notebook was created with it.
+    pub restart_reason: Option<String>,
+    /// [`RunRequest::label`] of the first cell delivered to it (at least
+    /// in part), if any has been: that cell, and every one after it, ran
+    /// here.
+    pub first_cell: Option<String>,
+}
+
 /// This run had to start a fresh worker because the previous one died.
 #[derive(Debug, Clone)]
 pub struct Restart {
@@ -327,6 +361,19 @@ impl fmt::Display for ExecError {
 
 impl std::error::Error for ExecError {}
 
+/// What [`Executor::drop_notebook`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dropped {
+    /// There was no such notebook.
+    Absent,
+    /// Its workers are confirmed reaped; its name and slot are free.
+    Released,
+    /// Its worker was SIGKILLed but isn't confirmed reaped (stuck in the
+    /// kernel past [`REAP_TIMEOUT`]): its name and slot stay reserved
+    /// ([`ExecError::Closing`]) until a background task reaps it.
+    Lingering,
+}
+
 /// What [`Executor::shutdown`] did. Each notebook is in exactly one list.
 #[derive(Debug, Clone, Default)]
 pub struct ShutdownReport {
@@ -373,6 +420,19 @@ pub trait Executor: Send + Sync {
     /// dead, but not closing) was created with.
     fn notebook_loadout(&self, notebook: &str) -> Option<String>;
 
+    /// The notebook's current namespace, if it holds a worker slot. It
+    /// changes only while a cell call is running on the notebook, so after
+    /// [`Executor::run`] returns, or after [`Executor::settle`] for a
+    /// cancelled one, it describes where that cell ran (if it was
+    /// delivered).
+    fn namespace(&self, notebook: &str) -> Option<Namespace>;
+
+    /// Wait until no call to [`Executor::run`] is in flight on the
+    /// notebook, including one whose future was dropped (its cell is being
+    /// skipped, interrupted or killed on its own). Returns at once if the
+    /// notebook has no slot.
+    fn settle<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, ()>;
+
     /// Start a worker on `spec` outside any notebook (no slot used), wait
     /// until it is ready (preloads imported, prelude run), then stop it.
     /// Returns how long startup took, or why it failed.
@@ -395,7 +455,7 @@ pub trait Executor: Send + Sync {
     fn interrupt(&self, notebook: &str) -> Result<bool, ExecError>;
 
     /// Kill the notebook's worker and forget the notebook, freeing its slot.
-    /// Returns whether it existed.
+    /// Returns whether it existed, and whether its slot is free yet.
     ///
     /// The notebook is closing from the first poll: calls queued behind it
     /// fail with [`ExecError::Closing`] instead of running, and creating the
@@ -407,8 +467,8 @@ pub trait Executor: Send + Sync {
     /// had is confirmed reaped. If one is stuck in the kernel past
     /// [`REAP_TIMEOUT`] after SIGKILL, this returns anyway (logging an
     /// error), and the name stays reserved ([`ExecError::Closing`]) until a
-    /// background task reaps it.
-    fn drop_notebook<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, Result<bool, ExecError>>;
+    /// background task reaps it ([`Dropped::Lingering`]).
+    fn drop_notebook<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, Result<Dropped, ExecError>>;
 
     /// Stop everything, within `within`: refuse new calls
     /// ([`ExecError::ShuttingDown`]), skip queued ones, abandon workers that
@@ -420,6 +480,8 @@ pub trait Executor: Send + Sync {
     /// by `within / 2`), then kill and reap every worker. Only confirmed
     /// reaps are reported closed; see [`ShutdownReport`]. Call it while the
     /// runtime is still running. Idempotent: a notebook left abandoned
-    /// stays abandoned in later reports until its worker is reaped.
+    /// stays abandoned in later reports until its worker is reaped. A call
+    /// while another is under way tightens it if its own `within / 2` ends
+    /// sooner, and never loosens it.
     fn shutdown(&self, within: Duration) -> BoxFuture<'_, ShutdownReport>;
 }

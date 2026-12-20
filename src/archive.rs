@@ -30,8 +30,10 @@
 //! metadata is not loaded. Each cell entry is one `write` of one line on an
 //! `O_APPEND` descriptor, then `fdatasync`; a failed write is truncated
 //! away. A torn last line found at startup (a crash mid-append) is logged
-//! as an error and moved aside into `cells.jsonl.torn-<offset>-<time>`; earlier
-//! entries are untouched. Anything else unreadable stops startup with an
+//! as an error: if it is a whole entry missing only its newline, the
+//! newline is added and the entry kept; otherwise it is moved aside into
+//! `cells.jsonl.torn-<offset>-<time>` and truncated away. Earlier entries
+//! are untouched. Anything else unreadable stops startup with an
 //! error naming the file: scry won't append to a log it can't read.
 //!
 //! Names on disk ([`encode_name`]) are an injective encoding of the board
@@ -303,11 +305,14 @@ pub struct CellEntry {
     pub stderr_truncated_bytes: u64,
     /// The board version this cell published, if any.
     pub board_version: Option<BoardRef>,
-    /// This cell ran in a namespace with no earlier cells in it: the
-    /// notebook's first cell in this server process, or the first after its
-    /// worker died. Cells from here on rebuild state from scratch.
+    /// This cell was the first to run in its namespace (no earlier cell
+    /// ran there): the notebook's first cell in this server process, or the
+    /// first after a close, a requested restart or its worker dying. Cells
+    /// from here on rebuild state from scratch. A cancelled cell counts if
+    /// it was delivered to the worker.
     pub new_namespace: bool,
-    /// Why the previous worker died, if this cell's run restarted it.
+    /// Why the previous worker died, if this cell was the first in the
+    /// namespace that replaced it.
     pub restart_reason: Option<String>,
     pub sandbox: bool,
     /// The notebook's loadout. (Absent in logs from before loadouts: those
@@ -362,6 +367,33 @@ pub struct Archive {
     /// on disk. New versions take the next one, so nothing is overwritten.
     versions: Mutex<HashMap<String, u64>>,
     _lock: File,
+    /// Tests only: what the first write to reach a point does there.
+    #[cfg(test)]
+    pub(crate) hold: Mutex<Option<(ArchiveHold, Held)>>,
+}
+
+/// What a write does at its [`ArchiveHold`]. Tests only.
+#[cfg(test)]
+pub(crate) enum Held {
+    /// Block until the gate opens.
+    Gate(Arc<crate::exec::hooks::Gate>),
+    /// Panic, as a bug in the writer would.
+    Panic,
+    /// Fail there, as an I/O error would.
+    Fail,
+}
+
+/// Where [`Archive::hold`] stops a write. Tests only.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArchiveHold {
+    /// A board version's number is reserved; none of its files is written.
+    SaveVersion,
+    /// The cell log is open; the entry is not yet written.
+    AppendCell,
+    /// A board version's metadata is renamed into place; its directory is
+    /// not yet synced. ([`Held::Fail`] fails that sync.)
+    CommitSync,
 }
 
 impl std::fmt::Debug for Archive {
@@ -408,27 +440,33 @@ fn ensure_dir_at(dir: &OwnedFd, name: &str, path: &Path) -> anyhow::Result<Owned
 
 /// The names in `dir`, without `.` and `..`.
 fn list_dir(dir: &OwnedFd, path: &Path) -> anyhow::Result<Vec<String>> {
+    let (names, odd) = list_names(dir, path)?;
+    for name in odd {
+        tracing::warn!("ignoring {}/{name}: not a name scry writes", path.display());
+    }
+    Ok(names)
+}
+
+/// The names in `dir` (sorted), and separately, lossily, those that
+/// aren't UTF-8 (never names scry writes).
+fn list_names(dir: &OwnedFd, path: &Path) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     let entries = rustix::fs::Dir::read_from(dir)
         .with_context(|| format!("cannot list {}", path.display()))?;
-    let mut names = Vec::new();
+    let (mut names, mut odd) = (Vec::new(), Vec::new());
     for entry in entries {
         let entry = entry.with_context(|| format!("cannot list {}", path.display()))?;
         let name = entry.file_name().to_bytes();
         if name == b"." || name == b".." {
             continue;
         }
-        let Ok(name) = std::str::from_utf8(name) else {
-            tracing::warn!(
-                "ignoring {}/{}: not a name scry writes",
-                path.display(),
-                String::from_utf8_lossy(name)
-            );
-            continue;
-        };
-        names.push(name.to_string());
+        match std::str::from_utf8(name) {
+            Ok(name) => names.push(name.to_string()),
+            Err(_) => odd.push(String::from_utf8_lossy(name).into_owned()),
+        }
     }
     names.sort();
-    Ok(names)
+    odd.sort();
+    Ok((names, odd))
 }
 
 /// Read regular file `name` in `dir`; `None` if it doesn't exist.
@@ -494,6 +532,32 @@ fn version_file(version: u64, ext: &str) -> String {
     format!("v{version:06}.{ext}")
 }
 
+/// [`Archive::save_board_version`]'s error when the version was written
+/// and committed (its metadata is in place) but syncing its directory
+/// failed: it is on disk, and may or may not survive a crash. A scry that
+/// restarts without a crash loads it.
+#[derive(Debug)]
+pub struct Unsynced {
+    pub version: u64,
+    pub meta: PathBuf,
+    pub cause: String,
+}
+
+impl std::fmt::Display for Unsynced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "version {} was written ({} is in place), but syncing its directory failed ({}), \
+             so it may not survive a crash",
+            self.version,
+            self.meta.display(),
+            self.cause
+        )
+    }
+}
+
+impl std::error::Error for Unsynced {}
+
 impl Archive {
     /// Open the state dir at `path` (created 0700, parents too, if missing),
     /// lock it, and load what it holds. The path gets the same checks as a
@@ -516,9 +580,12 @@ impl Archive {
         let format_path = root.join(FORMAT_FILE);
         let partial_format = format!("{TMP_PREFIX}{FORMAT_FILE}");
         if read_at(&dir, FORMAT_FILE, &format_path)?.is_none() {
-            let foreign: Vec<_> = list_dir(&dir, &root)?
+            // A name that isn't UTF-8 is never ours: foreign too.
+            let (names, odd) = list_names(&dir, &root)?;
+            let foreign: Vec<_> = names
                 .into_iter()
                 .filter(|n| n != LOCK_FILE && *n != partial_format)
+                .chain(odd)
                 .collect();
             if !foreign.is_empty() {
                 bail!(
@@ -570,10 +637,31 @@ impl Archive {
             dir,
             versions: Mutex::new(HashMap::new()),
             _lock: lock,
+            #[cfg(test)]
+            hold: Mutex::new(None),
         };
         let boards = archive.load_boards()?;
         let notebooks = archive.load_notebooks()?;
         Ok((archive, Loaded { boards, notebooks }))
+    }
+
+    /// Tests only: the first write to reach `at` does what the hold says.
+    #[cfg(test)]
+    fn hold(&self, at: ArchiveHold) -> anyhow::Result<()> {
+        let held = {
+            let mut hold = self.hold.lock().unwrap();
+            match &*hold {
+                Some((point, _)) if *point == at => hold.take().map(|(_, held)| held),
+                _ => None,
+            }
+        };
+        match held {
+            Some(Held::Gate(gate)) => gate.pass(),
+            Some(Held::Panic) => panic!("test hold: the archive writer panics at {at:?}"),
+            Some(Held::Fail) => bail!("test hold: an I/O error at {at:?}"),
+            None => {}
+        }
+        Ok(())
     }
 
     /// The state dir.
@@ -675,6 +763,8 @@ impl Archive {
             *v += 1;
             *v
         };
+        #[cfg(test)]
+        self.hold(ArchiveHold::SaveVersion)?;
         let (svg_name, png_name, meta_name) = (
             version_file(version, "svg"),
             version_file(version, "png"),
@@ -703,7 +793,19 @@ impl Archive {
         let mut json = serde_json::to_vec_pretty(&meta).expect("version metadata serializes");
         json.push(b'\n');
         write_atomic(&dir, &meta_name, &json, &saved.meta)?;
-        fsync_dir(&dir, &board_path)?;
+        // The version is committed (its metadata is in place); only its
+        // durability is in question if this fails.
+        let synced = Ok(());
+        #[cfg(test)]
+        let synced = synced.and_then(|()| self.hold(ArchiveHold::CommitSync));
+        if let Err(e) = synced.and_then(|()| fsync_dir(&dir, &board_path)) {
+            return Err(Unsynced {
+                version,
+                meta: saved.meta.clone(),
+                cause: format!("{e:#}"),
+            }
+            .into());
+        }
         Ok(saved)
     }
 
@@ -744,6 +846,8 @@ impl Archive {
         let mut line = serde_json::to_vec(entry).expect("cell entries serialize");
         line.push(b'\n');
         let mut file = File::from(fd);
+        #[cfg(test)]
+        self.hold(ArchiveHold::AppendCell)?;
         if let Err(e) = file.write_all(&line).and_then(|()| file.sync_data()) {
             // Don't leave a partial line for the next entry to run into.
             let undo = rustix::fs::ftruncate(&file, before).and_then(|()| rustix::fs::fsync(&file));
@@ -859,14 +963,123 @@ fn remove_partial(dir: &OwnedFd, name: &str, dir_path: &Path) -> anyhow::Result<
 /// A version read back: its metadata, SVG and PNG.
 type LoadedVersion = (VersionMeta, Arc<str>, Arc<[u8]>);
 
-/// A complete version: its metadata (checked against the directory and file
-/// names) and data.
-fn read_version(
+/// Which file of a board version to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionPart {
+    Svg,
+    Png,
+}
+
+impl VersionPart {
+    fn ext(self) -> &'static str {
+        match self {
+            VersionPart::Svg => "svg",
+            VersionPart::Png => "png",
+        }
+    }
+}
+
+/// A read-only view of the archive's board versions, for the gallery's
+/// permalinks. It finds a version by board name (through [`encode_name`],
+/// so no path is ever built from the name) and number, reads only
+/// committed versions (with metadata that matches), opens everything
+/// relative to the state dir's descriptor without following symlinks, and
+/// can't write. Its reads are blocking: call them from `spawn_blocking`.
+#[derive(Clone)]
+pub struct ArchiveReader {
+    root: PathBuf,
+    dir: Arc<OwnedFd>,
+}
+
+impl std::fmt::Debug for ArchiveReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArchiveReader")
+            .field("root", &self.root)
+            .finish()
+    }
+}
+
+impl Archive {
+    /// A read-only view of this archive's board versions. It has its own
+    /// descriptor for the state dir and none of the archive's write paths.
+    pub fn reader(&self) -> anyhow::Result<ArchiveReader> {
+        let dir = open_dir_at(&self.dir, ".")
+            .with_context(|| format!("cannot open state dir {}", self.root.display()))?;
+        Ok(ArchiveReader {
+            root: self.root.clone(),
+            dir: Arc::new(dir),
+        })
+    }
+}
+
+impl ArchiveReader {
+    /// Board `board`'s directory, if it has one.
+    fn board_dir(&self, board: &str) -> anyhow::Result<Option<(OwnedFd, String, PathBuf)>> {
+        let boards_path = self.root.join(BOARDS_DIR);
+        let boards = match open_dir_at(&self.dir, BOARDS_DIR) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(e) => {
+                return Err(e).with_context(|| format!("cannot open {}", boards_path.display()));
+            }
+        };
+        let enc = encode_name(board);
+        let board_path = boards_path.join(&enc);
+        match open_dir_at(&boards, &enc) {
+            Ok(fd) => Ok(Some((fd, enc, board_path))),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(e) => Err(e).with_context(|| {
+                format!(
+                    "cannot open {} (it must be a directory, not a symlink)",
+                    board_path.display()
+                )
+            }),
+        }
+    }
+
+    /// The metadata of version `version` of board `board`, if that version
+    /// is committed. An error means the archive holds something scry didn't
+    /// write there (metadata for another board, a symlink, ...).
+    pub fn meta(&self, board: &str, version: u64) -> anyhow::Result<Option<VersionMeta>> {
+        if version == 0 {
+            return Ok(None);
+        }
+        let Some((dir, enc, board_path)) = self.board_dir(board)? else {
+            return Ok(None);
+        };
+        read_meta(&dir, &enc, &board_path, version)
+    }
+
+    /// A committed version's metadata and one of its files; `None` if the
+    /// version isn't committed or the file is gone (pruned by hand).
+    pub fn read(
+        &self,
+        board: &str,
+        version: u64,
+        part: VersionPart,
+    ) -> anyhow::Result<Option<(VersionMeta, Vec<u8>)>> {
+        if version == 0 {
+            return Ok(None);
+        }
+        let Some((dir, enc, board_path)) = self.board_dir(board)? else {
+            return Ok(None);
+        };
+        let Some(meta) = read_meta(&dir, &enc, &board_path, version)? else {
+            return Ok(None);
+        };
+        let name = version_file(version, part.ext());
+        Ok(read_at(&dir, &name, &board_path.join(&name))?.map(|bytes| (meta, bytes)))
+    }
+}
+
+/// A version's metadata, checked against its directory (`enc`) and number;
+/// `None` if it has none (not committed, or not there).
+fn read_meta(
     dir: &OwnedFd,
     enc: &str,
     board_path: &Path,
     version: u64,
-) -> anyhow::Result<Option<LoadedVersion>> {
+) -> anyhow::Result<Option<VersionMeta>> {
     let meta_name = version_file(version, "json");
     let meta_path = board_path.join(&meta_name);
     let Some(meta) = read_at(dir, &meta_name, &meta_path)? else {
@@ -897,6 +1110,21 @@ fn read_version(
             enc
         );
     }
+    Ok(Some(meta))
+}
+
+/// A complete version: its metadata (checked against the directory and file
+/// names) and data.
+fn read_version(
+    dir: &OwnedFd,
+    enc: &str,
+    board_path: &Path,
+    version: u64,
+) -> anyhow::Result<Option<LoadedVersion>> {
+    let Some(meta) = read_meta(dir, enc, board_path, version)? else {
+        return Ok(None);
+    };
+    let meta_path = board_path.join(version_file(version, "json"));
     let svg_name = version_file(version, "svg");
     let png_name = version_file(version, "png");
     let svg = read_at(dir, &svg_name, &board_path.join(&svg_name))?;

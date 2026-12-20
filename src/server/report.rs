@@ -4,7 +4,7 @@
 
 use crate::archive::{Archive, CellStatus, OutputRef};
 use crate::display::{self, Output};
-use crate::exec::{DisplayKind, Outcome, Restart, RunOutput};
+use crate::exec::{DisplayKind, Outcome, RunOutput};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rmcp::model::{CallToolResult, ContentBlock};
@@ -16,8 +16,10 @@ use serde::Serialize;
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct PythonResult {
     pub cell: CellInfo,
-    /// The cell ran in a fresh namespace (first cell, or after a restart,
-    /// a close, or its worker dying).
+    /// The cell was the first to run in its namespace (first cell, or
+    /// after a restart, a close, or its worker dying). When the namespace
+    /// is not the one your last result ran in, `notices` starts with a
+    /// note that says why, even if a cancelled cell ran in it first.
     pub new_namespace: bool,
     pub stdout: String,
     pub stderr: String,
@@ -34,8 +36,8 @@ pub struct PythonResult {
     /// What went wrong: the traceback, or scry's explanation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Notes for the model: restarts, dropped or downscaled outputs,
-    /// archive problems.
+    /// Notes for the model: a new namespace (first, as in the text),
+    /// dropped or downscaled outputs, archive problems.
     pub notices: Vec<String>,
     pub duration_ms: u64,
 }
@@ -93,8 +95,14 @@ pub struct BoardInfo {
     pub svg_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub png_path: Option<String>,
+    /// Where the board can be viewed (its latest version), when a gallery
+    /// runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gallery: Option<String>,
+    /// Where this version can be viewed for good, when a gallery runs and
+    /// the version was archived.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permalink: Option<String>,
     pub inline: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -226,16 +234,28 @@ pub fn image_blocks(outputs: &[Output]) -> Vec<ContentBlock> {
         .collect()
 }
 
-/// Plain statement that this cell ran in a new, empty namespace, when the
-/// model might expect otherwise. Points at the archived cells, if any.
+/// Why a notebook's namespace is new.
+#[derive(Debug, Clone, Copy)]
+pub enum Reset<'a> {
+    /// A fresh interpreter replaced its dead worker, for this reason.
+    Died(&'a str),
+    /// This server created it (start, close, requested restart).
+    Fresh(super::Fresh),
+}
+
+/// Plain statement that the notebook's namespace is not the one the model
+/// last knew about, and why. `since`: the cell that started it, if that
+/// was an earlier one (whose call was cancelled, so the model never saw
+/// its result); `None` if it is this one. Points at the archived cells
+/// (`earlier` of them before this one), if any.
 pub fn namespace_notice(
     noun: &str,
     name: &str,
-    restarted: Option<&Restart>,
-    fresh: Option<super::Fresh>,
+    reset: Reset<'_>,
+    since: Option<&str>,
     earlier: u64,
     archive: Option<&Archive>,
-) -> Option<String> {
+) -> String {
     let archived = match archive {
         Some(a) if earlier > 0 => format!(
             " Its {earlier} earlier cell(s), with their code and output, are archived in {} \
@@ -250,27 +270,38 @@ pub fn namespace_notice(
     } else {
         " Its board, if it has one, is kept."
     };
-    if let Some(restart) = restarted {
-        return Some(format!(
-            "NOTE: {noun} '{name}' was restarted with a fresh Python interpreter because {}. \
-             All Python state from earlier calls (variables, functions, imports) was lost; \
-             this call ran in the new interpreter.{kept}{archived}",
-            restart.reason
-        ));
-    }
-    let why = match fresh {
-        Some(_) if earlier == 0 => return None,
-        None => return None,
-        Some(super::Fresh::Start) => {
-            "scry was restarted since its last cell, and Python state is never restored"
+    let why = match reset {
+        Reset::Died(reason) => match since {
+            None => {
+                return format!(
+                    "NOTE: {noun} '{name}' was restarted with a fresh Python interpreter \
+                     because {reason}. All Python state from earlier calls (variables, \
+                     functions, imports) was lost; this call ran in the new \
+                     interpreter.{kept}{archived}"
+                );
+            }
+            Some(_) => format!("a fresh Python interpreter replaced its worker because {reason}"),
+        },
+        Reset::Fresh(super::Fresh::Start) => {
+            "scry was restarted since its last cell, and Python state is never restored".into()
         }
-        Some(super::Fresh::Closed) => "it was closed (notebook_close) since its last cell",
-        Some(super::Fresh::Requested) => "a restart was requested (restart: true)",
+        Reset::Fresh(super::Fresh::Closed) => {
+            "it was closed (notebook_close) since its last cell".into()
+        }
+        Reset::Fresh(super::Fresh::Requested) => "a restart was requested (restart: true)".into(),
     };
-    Some(format!(
-        "NOTE: {noun} '{name}' has a new, empty Python namespace: {why}. This call ran in \
-         the new interpreter.{kept}{archived}"
-    ))
+    match since {
+        None => format!(
+            "NOTE: {noun} '{name}' has a new, empty Python namespace: {why}. This call ran in \
+             the new interpreter.{kept}{archived}"
+        ),
+        Some(first) => format!(
+            "NOTE: {noun} '{name}' has had a new Python namespace since cell {first}, whose \
+             result was never returned (its call was cancelled): {why}. Python state from \
+             cells before {first} (variables, functions, imports) is gone; whatever {first} \
+             and later cells did is kept, so this namespace is not empty.{kept}{archived}"
+        ),
+    }
 }
 
 /// A tool error with one text block.

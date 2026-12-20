@@ -73,8 +73,13 @@ The archive (`src/archive.rs`, `--state-dir`; `serve` defaults to
 `$XDG_STATE_HOME/scry/<socket-stem>-<hash8>`, `stdio` to none) writes every published board
 version and every cell through to disk and loads it at startup. Amy: "the gallery can view,
 and the mcp can recall, but we don't try to bring an interpreter back exactly". Never replay
-or restore Python state; a notebook's first result in a new namespace says so and names its
-cell log. Retention is "keep everything" with manual pruning. The state dir gets the socket
+or restore Python state; a notebook's first answered result in a namespace the model hasn't
+seen says so and names its cell log. Namespaces are executor state (`Executor::namespace`: a
+process-unique id, restart reason, first delivered cell), not part of one `RunOutput`, so a
+change seen only by a cancelled call (the server `settle`s it before logging) is reported by
+the next answered call; the server tracks what it has told the model (`NotebookState::told`),
+and a notice counts as told only when `execute` hands its result to a live, uncancelled
+request (`Ack`, committed under the lease), not when the cell finishes. Retention is "keep everything" with manual pruning. The state dir gets the socket
 path rules (`socket::open_private_dir`) and an flock on `STATE/lock` (a second process exits
 with an error). Board/notebook names go on disk through `archive::encode_name` (injective;
 the real name lives in the metadata). Writes are temp+fsync+rename+dir fsync, and a
@@ -89,22 +94,40 @@ copy until exec, so in-process tests that reopen an archive retry briefly
 
 Both listeners run on `src/http_serve.rs`, our own accept loop (not `axum::serve`): every
 connection task lives in a `JoinSet`, so `stop()` really closes keep-alive and SSE connections
-and `Drop` aborts them. Both verbs stop through one `cli::Runtime::shutdown` (gallery, then
-`Executor::shutdown`, then in-flight tool calls) on success, error and signals; keep `?` out
+and `Drop` aborts them. Both verbs stop through one `cli::Runtime::shutdown` (the gallery and
+`Executor::shutdown` concurrently, then in-flight tool calls; keep them concurrent so Python
+doesn't wait out the gallery's grace) on success, error and signals; keep `?` out
 of the span between `Runtime::start` and it. Cell calls (both tools) hold a per-notebook lease
 (`server::BoardOps`, holders counted under its mutex) from binding and create to publish (and
-the cell log append), every post-execution response goes through `CellReport`, and every
-response for a numbered cell goes through `ScryServer::conclude`, which logs it.
+the cell log append); the lease moves into every blocking archive write
+(`server::archive_write`) and comes back when it's done, so a dropped call can't release its
+notebook mid-write. Once a cell is numbered, the rest of the call (`ScryServer::run_numbered`)
+runs in a task of its own (tracked by `in_flight`) that owns the lease: a dropped call fires
+its `stop` token, which cancels the cell like a client cancellation, and the task still
+publishes what it saved and logs the cell. Stopping a worker for `notebook_close` or
+`restart: true` runs the same way (`drop_notebook_for`), so the reason for the next namespace
+is recorded even if the call is dropped mid-teardown. Every post-execution response goes through
+`CellReport`, and every response for a numbered cell goes through `ScryServer::conclude`,
+which logs it.
 
 The gallery (`--gallery tcp:HOST:PORT|unix:PATH`, `src/gallery.rs`) has its own listener and
 router, with `GalleryLimits` (connections, SSE streams, header timeout). Its state is
-`board::BoardsView`, a read-only view of the board store with no path to the executor. It
-allows GET/HEAD only, checks `Host` against loopback names plus the bind host with the same
+`board::BoardsView`, a read-only view of the board store with no path to the executor, plus
+(with an archive) an `archive::ArchiveReader`, which can only read committed board versions
+by name (through `encode_name`, never a path from user input). It
+allows GET/HEAD only, checks `Host` against loopback names, the bind host, `--gallery-host`
+names and the `--gallery-url` host with the same
 `src/authority.rs` rules as MCP (one Host, u16 port, absolute-form must match), and sends a CSP
 on every response. Pages load `/gallery/app.js` and `/gallery/style.css`, so keep inline script
 and inline event handlers out of them. Raw SVG gets `SVG_CSP` (sandbox). Handlers copy what
 they need out of the board store (`svg`/`png` are `Arc`s) and build pages after releasing its
-lock.
+lock. Permalinks (`/gallery/board/{name}/v/{n}`, `/png`, `/svg`) are served from the archive in
+`spawn_blocking`; their pages load no script (a version never changes). `--gallery-url` makes
+`GalleryLocation::Public`, so tool results link through it (`Gallery:` for the live board,
+`Permalink:` for the archived version just saved). It must be at path `/`: pages use
+root-relative links. Behind `tailscale serve` use a TCP loopback gallery: a TCP target passes
+the browser's Host through; a `unix:` target would be dialed by root-run tailscaled, which the
+socket's peer-uid check refuses (README "Sharing the gallery over Tailscale").
 
 The server negotiates both the 2025-11-25 `initialize` handshake and the 2026-07-28 stateless
 `server/discover` lifecycle; don't pin a protocol version in `get_info()`.
@@ -133,7 +156,9 @@ the worker's process group. Only the task driving a cell ever signals or reaps i
 keeps signals from reaching a reaped (and possibly reused) pid. Workers are forked from one long-lived thread
 (`src/exec/spawner.rs`) because PDEATHSIG follows the forking *thread*. A requester that gives up
 (shutdown, spawn timeout) drops its `Pending`: a queued job is skipped, and a child forked for
-nobody is SIGKILLed with its group, then reaped.
+nobody is SIGKILLed with its group, then reaped. Until a forked child is a `Worker`, `Forked`
+owns it with the spawn claim: a setup failure kills the group and reaps it (or records it
+lingering) before the claim ends, so the name is never freed while a process may remain.
 
 Integration tests that run Python must use the real binary as the worker:
 `WorkerConfig::new(env!("CARGO_BIN_EXE_scry-mcp"))` (see tests/common). In a test,
@@ -157,7 +182,13 @@ replaces the notebook namespace's `__import__` with an allowlist check that dele
 real importer, and stubs out open/exec/eval/compile/input/breakpoint. Nothing process-wide is
 touched, so libraries import normally. The tool description and server instructions state the
 posture, computed from config, and `python`/`whiteboard` are annotated destructive and
-open-world exactly when the sandbox is off. Cells get `--exec-timeout` seconds (default 30;
+open-world whatever the sandbox says (it is advisory: allowed libraries can write files and
+reach the network). Cells get `--exec-timeout` seconds (default 30;
 `python` may pass `timeout_s` up to 3600) before SIGINT. `--max-workers` (default 16) caps
-notebooks; `notebook_close` frees a slot.
+notebooks; `notebook_close` frees a slot (`Executor::drop_notebook` returns `Dropped`; a
+lingering worker keeps the slot, and the result says so).
 
+
+Linux-only for now, by implementation rather than by design (Amy: "leave space for macos").
+OS-specific calls live in the files `docs/porting.md` lists; keep new ones there, behind the
+functions those files already expose.

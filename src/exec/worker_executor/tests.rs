@@ -92,10 +92,12 @@ async fn a_dropped_notebook_keeps_its_slot_until_its_worker_is_reaped() {
     ex.create("a").await.unwrap();
     let pid = ex.worker_pid("a").await.unwrap();
 
-    assert!(
+    assert_eq!(
         bounded("drop_notebook", T, ex.drop_notebook("a"))
             .await
-            .unwrap()
+            .unwrap(),
+        Dropped::Lingering,
+        "the caller is told the slot isn't free yet"
     );
     assert!(
         eventually(T, || is_zombie(pid)).await,
@@ -389,4 +391,235 @@ async fn a_failed_spawn_releases_the_name_before_create_returns() {
         "a failed spawn left its name reserved: {:?}",
         ex.notebooks()
     );
+}
+
+/// A worker whose setup fails after it was forked (here its pidfd, failed by
+/// a test hook) is killed with its process group, and its notebook's name
+/// stays reserved, closing, until the worker is confirmed reaped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_failing_setup_after_the_fork_keeps_its_name_until_reaped() {
+    let _serial = SPAWNER.lock().await;
+    let files = PidFiles(vec![temp_path("leader"), temp_path("child")]);
+    let (leader_file, child_file) = (&files.0[0], &files.0[1]);
+    let script = Script::new(
+        "setup-fails.sh",
+        &format!(
+            "#!/bin/sh\n\
+             echo $$ > {l}.tmp && mv {l}.tmp {l}\n\
+             sleep 1000 &\n\
+             echo $! > {c}.tmp && mv {c}.tmp {c}\n\
+             exec sleep 1000\n",
+            l = leader_file.display(),
+            c = child_file.display()
+        ),
+    );
+    // Held after the fork until the worker has started a group member.
+    let (mut config, gate, _release) = gated(&script, SpawnHold::AfterSpawn);
+    let (stall, stalled) = watch::channel(true);
+    config.hooks.stall_reap = Some(stalled);
+    // Long enough to look at the teardown while it waits.
+    config.hooks.reap_timeout = Some(Duration::from_secs(3));
+    config.hooks.fail_setup_after_spawn = true;
+    let ex = Arc::new(WorkerExecutor::new(config));
+    let create = {
+        let ex = ex.clone();
+        tokio::spawn(async move { ex.create("a").await })
+    };
+    assert!(eventually(T, || gate.reached()).await, "the spawn is held");
+    assert!(
+        eventually(T, || child_file.exists()).await,
+        "the forked worker started a process in its group"
+    );
+    let leader = read_pid(leader_file);
+    let grandchild = read_pid(child_file);
+    gate.release();
+
+    assert!(
+        eventually(T, || is_zombie(leader)).await,
+        "the worker was SIGKILLed and is not reaped"
+    );
+    // While its teardown waits to reap it, the spawn claim is still held.
+    let spawning = ex.tasks.is_spawning("a");
+    assert!(
+        !create.is_finished(),
+        "the create finished before the check; the reap timeout is too short"
+    );
+    assert!(
+        spawning,
+        "the spawn claim ended before the worker was settled"
+    );
+    let err = bounded("the create", T, create).await.unwrap().unwrap_err();
+    assert!(
+        matches!(&err, ExecError::Spawn { message, .. } if message.contains("injected")),
+        "{err:?}"
+    );
+    assert_eq!(
+        ex.notebooks(),
+        ["a"],
+        "the name stays reserved while the worker isn't confirmed reaped"
+    );
+    let again = ex.create("a").await.unwrap_err();
+    assert!(matches!(again, ExecError::Closing(_)), "{again:?}");
+    let run = ex.run("a", RunRequest::new("1", T)).await.unwrap_err();
+    assert!(matches!(run, ExecError::Closing(_)), "{run:?}");
+    assert!(
+        eventually(T, || pid_not_running(grandchild)).await,
+        "the worker's process group was killed"
+    );
+    assert!(is_zombie(leader), "still SIGKILLed and not reaped");
+    assert!(!ex.tasks.is_spawning("a"), "settled as lingering: {err:?}");
+
+    stall.send_replace(false);
+    assert!(
+        eventually(T, || ex.notebooks().is_empty()).await,
+        "the name is released once the worker is reaped"
+    );
+    assert!(!pid_exists(leader), "the worker was reaped");
+    let report = bounded("shutdown", T, ex.shutdown(Duration::from_secs(5))).await;
+    assert!(
+        report.closed.is_empty() && report.abandoned.is_empty() && report.unfinished.is_empty(),
+        "{report:?}"
+    );
+}
+
+// --- late children with no runtime to reap them on (N2) ------------------------
+
+/// A `sleep 1000` in its own process group, as a stand-in for a worker
+/// forked for a requester that gave up, with a claim on `notebook`.
+fn late_child(
+    rt: &tokio::runtime::Runtime,
+    notebook: &str,
+) -> (Arc<Tasks>, Arc<SpawnClaim>, Child, u32) {
+    let tasks = Arc::new(Tasks::default());
+    let claim = Arc::new(tasks.claim_spawn(notebook));
+    let child = rt.block_on(async {
+        tokio::process::Command::new("sleep")
+            .arg("1000")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sleep")
+    });
+    let pid = child.id().expect("pid");
+    (tasks, claim, child, pid)
+}
+
+/// Killed, it no longer runs (it may stay a zombie: nobody can reap it).
+fn assert_killed(pid: u32) {
+    let end = std::time::Instant::now() + T;
+    while !is_zombie(pid) && pid_exists(pid) {
+        assert!(std::time::Instant::now() < end, "{pid} was never killed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// With no runtime to reap a late child on, its claim must not end with
+/// the child unaccounted for: it is recorded as lingering, so the name
+/// stays reserved (and shutdown reports it abandoned).
+#[test]
+fn a_late_child_with_no_runtime_lingers() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (tasks, claim, child, pid) = late_child(&rt, "late");
+    kill_late_child(child, None, claim);
+    assert!(!tasks.is_spawning("late"), "the claim ended");
+    assert!(
+        tasks.has_lingering("late"),
+        "the claim ended with the child not confirmed reaped and not recorded as lingering"
+    );
+    assert_killed(pid);
+}
+
+/// The same with a runtime that has shut down: spawning the reap on it
+/// drops the task unrun.
+#[test]
+fn a_late_child_on_a_shut_down_runtime_lingers() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (tasks, claim, child, pid) = late_child(&rt, "late");
+    let dead = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let handle = dead.handle().clone();
+    drop(dead);
+    kill_late_child(child, Some(&handle), claim);
+    assert!(!tasks.is_spawning("late"), "the claim ended");
+    assert!(
+        tasks.has_lingering("late"),
+        "the claim ended with the child not confirmed reaped and not recorded as lingering"
+    );
+    assert_killed(pid);
+}
+
+/// A run that restarts a dead notebook and is cancelled while the
+/// replacement worker starts gives the startup up at once, rather than
+/// holding the notebook (and whoever waits to settle it) until the startup
+/// timeout. The notebook stays dead for the same reason, so the next run
+/// restarts it and says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_run_gives_up_its_replacement_workers_startup() {
+    let first = temp_path("first");
+    let go = temp_path("go");
+    let fake = Script::fake_worker(
+        "slow-restart",
+        &format!(
+            "if not os.path.exists('{first}'):\n    open('{first}', 'w').close()\n    \
+             ready()\n    serve_runs()\nwhile not os.path.exists('{go}'):\n    \
+             time.sleep(0.02)\nready()\nserve_runs()",
+            first = first.display(),
+            go = go.display(),
+        ),
+    );
+    let mut config = fake.config();
+    let startup_timeout = Duration::from_secs(30);
+    config.startup_timeout = startup_timeout;
+    let hooks = config.hooks.clone();
+    let ex = Arc::new(WorkerExecutor::new(config));
+    ex.create("a").await.unwrap();
+    let pid = ex.worker_pid("a").await.unwrap();
+    // SAFETY: our own unreaped child; the pid can't have been reused.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+    assert!(
+        eventually(T, || is_zombie(pid)).await,
+        "the worker died idle"
+    );
+
+    let run = {
+        let ex = ex.clone();
+        tokio::spawn(async move { ex.run("a", RunRequest::new("x = 1", T)).await })
+    };
+    assert!(
+        eventually(T, || count(&hooks.spawned) == 2).await,
+        "the replacement worker was forked"
+    );
+    run.abort();
+    assert!(run.await.unwrap_err().is_cancelled());
+    let started = Instant::now();
+    bounded("settle", Duration::from_secs(5), ex.settle("a")).await;
+    assert!(
+        started.elapsed() < startup_timeout / 2,
+        "{:?}",
+        started.elapsed()
+    );
+    let ns = ex.namespace("a").unwrap();
+    assert!(ns.restart_reason.is_none(), "no new namespace: {ns:?}");
+
+    std::fs::write(&go, "").unwrap();
+    let out = bounded("run", T, ex.run("a", RunRequest::new("x = 1", T)))
+        .await
+        .unwrap();
+    let reason = out.restarted.expect("the next run restarted it").reason;
+    assert!(reason.contains("exited while idle"), "{reason}");
+    assert_eq!(count(&hooks.spawned), 3);
+    let report = bounded("shutdown", T, ex.shutdown(Duration::from_secs(5))).await;
+    assert_eq!(report.closed, ["a"], "{report:?}");
+    assert!(report.abandoned.is_empty(), "{report:?}");
+    assert!(report.unfinished.is_empty(), "{report:?}");
+    let _ = std::fs::remove_file(&first);
+    let _ = std::fs::remove_file(&go);
 }

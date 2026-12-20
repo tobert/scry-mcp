@@ -6,7 +6,8 @@
 //! in for them. The whole module is `cfg(test)`, so
 //! the shipped binary and the integration tests (which link the crate
 //! built without `cfg(test)`) carry none of it; the tests that use it are
-//! unit tests in `worker_executor/tests.rs`.
+//! unit tests in `worker_executor/tests.rs`. [`Gate`] is also used by the
+//! board-lease tests in `server.rs`.
 
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Condvar, Mutex};
@@ -26,6 +27,9 @@ pub struct Hooks {
     pub queued: Arc<AtomicUsize>,
     /// How many of this executor's spawn jobs forked a process.
     pub spawned: Arc<AtomicUsize>,
+    /// Fail the requester's setup of a worker it was just handed (where it
+    /// opens the worker's pidfd), as an exhausted fd table would.
+    pub fail_setup_after_spawn: bool,
 }
 
 impl Hooks {
