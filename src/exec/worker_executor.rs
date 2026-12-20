@@ -1046,7 +1046,7 @@ impl Drop for TaskGuard {
 }
 
 /// `None` until `shutdown()`; then the instant by which running cells must
-/// be killed if they haven't stopped.
+/// be killed if they haven't stopped (the earliest any call asked for).
 type ShutdownRx = watch::Receiver<Option<tokio::time::Instant>>;
 
 /// Resolves once `shutdown()` has been called, with its kill-by instant.
@@ -1055,6 +1055,25 @@ type ShutdownRx = watch::Receiver<Option<tokio::time::Instant>>;
 async fn shutting_down(rx: &mut ShutdownRx) -> tokio::time::Instant {
     loop {
         if let Some(kill_by) = *rx.borrow_and_update() {
+            return kill_by;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Resolves once `shutdown()` asks for a kill-by earlier than `seen` (any,
+/// if `None`), with that kill-by: a later, shorter shutdown tightens one
+/// already under way.
+async fn shutdown_tightened(
+    rx: &mut ShutdownRx,
+    seen: Option<tokio::time::Instant>,
+) -> tokio::time::Instant {
+    loop {
+        if let Some(kill_by) = *rx.borrow_and_update()
+            && seen.is_none_or(|seen| kill_by < seen)
+        {
             return kill_by;
         }
         if rx.changed().await.is_err() {
@@ -1816,7 +1835,7 @@ async fn drive_cell(
     };
 
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut shutdown_seen = false;
+    let mut kill_by_seen: Option<tokio::time::Instant> = None;
     let mut sent = 0;
     let mut out_buf = vec![0u8; 64 * 1024];
     let mut err_buf = vec![0u8; 64 * 1024];
@@ -1835,7 +1854,7 @@ async fn drive_cell(
             _ = tokio::time::sleep_until(deadline), if grace_deadline.is_none() => Step::Interrupt(InterruptCause::Deadline(timeout)),
             _ = interrupt.notified() => Step::Interrupt(InterruptCause::Request),
             _ = ticket.cancel.notified() => Step::Interrupt(InterruptCause::Cancelled),
-            kill_by = shutting_down(shutdown), if !shutdown_seen => Step::Shutdown(kill_by),
+            kill_by = shutdown_tightened(shutdown, kill_by_seen) => Step::Shutdown(kill_by),
             // write() and read() are cancel-safe: if another branch wins,
             // nothing was written or read.
             n = worker.proto.write(&frame[sent..]), if sent < frame.len() => Step::Sent(n),
@@ -1885,10 +1904,11 @@ async fn drive_cell(
             }
             Step::Interrupt(cause) => sigint(cause, &mut grace_deadline),
             Step::Shutdown(kill_by) => {
-                shutdown_seen = true;
+                kill_by_seen = Some(kill_by);
                 sigint(InterruptCause::Shutdown, &mut grace_deadline);
                 // Shutdown is bounded: the grace period ends by its kill-by
-                // time, whichever cause started it.
+                // time (the earliest asked for so far), whichever cause
+                // started it.
                 grace_deadline = grace_deadline.map(|g| g.min(kill_by));
             }
             Step::GraceOver => {
@@ -2116,11 +2136,14 @@ impl Executor for WorkerExecutor {
             // the rest for killing and reaping. Queued calls and starting
             // workers give up.
             let kill_by = tokio::time::Instant::now() + within / 2;
-            self.shutdown.send_if_modified(|state| {
-                // A second shutdown keeps the first one's (earlier) kill-by.
-                let first = state.is_none();
-                state.get_or_insert(kill_by);
-                first
+            self.shutdown.send_if_modified(|state| match state {
+                // A shutdown under way keeps its kill-by unless this one's
+                // is earlier: a shorter second shutdown tightens it.
+                Some(earlier) if *earlier <= kill_by => false,
+                _ => {
+                    *state = Some(kill_by);
+                    true
+                }
             });
             if tokio::time::timeout_at(deadline, self.tasks.idle())
                 .await
