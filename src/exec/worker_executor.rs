@@ -1081,6 +1081,20 @@ async fn shutting_down(rx: &mut ShutdownRx) -> tokio::time::Instant {
     }
 }
 
+/// Resolves once the run holding `ticket` is cancelled; never, for `None`
+/// (a startup no run is waiting for).
+async fn ticket_cancelled(ticket: Option<&Ticket>) {
+    let Some(ticket) = ticket else {
+        return std::future::pending().await;
+    };
+    // The flag is set before the notification; a notification this future
+    // took but didn't finish with is passed on (tokio's Notify), and the
+    // flag is checked again on every call.
+    while !ticket.cancelled.load(Ordering::SeqCst) {
+        ticket.cancel.notified().await;
+    }
+}
+
 /// Resolves once `shutdown()` asks for a kill-by earlier than `seen` (any,
 /// if `None`), with that kill-by: a later, shorter shutdown tightens one
 /// already under way.
@@ -1264,6 +1278,22 @@ async fn spawn_worker(
     spec: &NotebookSpec,
     shutdown: &mut ShutdownRx,
 ) -> Result<Worker, ExecError> {
+    let worker = spawn_worker_for(config, tasks, notebook, spec, shutdown, None).await?;
+    Ok(worker.expect("only a ticket cancels a startup"))
+}
+
+/// [`spawn_worker`] on behalf of the run holding `ticket` (a restart):
+/// `Ok(None)` if that run is cancelled first. The startup is given up at
+/// once, as for shutdown: a spawn still pending is abandoned, a worker
+/// already forked is killed and reaped.
+async fn spawn_worker_for(
+    config: &WorkerConfig,
+    tasks: &Arc<Tasks>,
+    notebook: &str,
+    spec: &NotebookSpec,
+    shutdown: &mut ShutdownRx,
+    ticket: Option<&Ticket>,
+) -> Result<Option<Worker>, ExecError> {
     let spawn_err = |message: String| ExecError::Spawn {
         notebook: notebook.to_string(),
         message,
@@ -1357,6 +1387,10 @@ async fn spawn_worker(
     let spawned = tokio::select! {
         biased;
         _ = shutting_down(shutdown) => return Err(ExecError::ShuttingDown),
+        _ = ticket_cancelled(ticket) => {
+            tracing::info!(notebook, "abandoned a pending worker spawn: its run was cancelled");
+            return Ok(None);
+        }
         r = tokio::time::timeout(config.startup_timeout, pending.child()) => r,
     };
     drop(pending);
@@ -1437,7 +1471,7 @@ async fn spawn_worker(
             &mut err,
             config,
             notebook,
-            shutdown,
+            GiveUp { shutdown, ticket },
         ),
     )
     .await
@@ -1451,12 +1485,20 @@ async fn spawn_worker(
                     tracing::warn!(notebook, "worker {name} during startup: {}", text.render());
                 }
             }
-            return Ok(worker);
+            return Ok(Some(worker));
         }
         Ok(Err(StartupError::Shutdown)) => {
             let reap = worker.kill_and_reap().await;
             tracing::info!(notebook, "abandoned a starting worker for shutdown; {reap}");
             return Err(ExecError::ShuttingDown);
+        }
+        Ok(Err(StartupError::Cancelled)) => {
+            let reap = worker.kill_and_reap().await;
+            tracing::info!(
+                notebook,
+                "abandoned a starting worker: its run was cancelled; {reap}"
+            );
+            return Ok(None);
         }
         Ok(Err(StartupError::Failed(message))) => message,
         Err(_) => format!(
@@ -1477,6 +1519,8 @@ async fn spawn_worker(
 enum StartupError {
     Failed(String),
     Shutdown,
+    /// The run it was started for was cancelled.
+    Cancelled,
 }
 
 impl From<String> for StartupError {
@@ -1494,11 +1538,19 @@ impl From<&str> for StartupError {
 /// One wakeup of the startup loop.
 enum Boot {
     Shutdown,
+    Cancelled,
     Event(Option<Event>),
     Exited(io::Result<()>),
     Sent(io::Result<usize>),
     Stdout(io::Result<usize>),
     Stderr(io::Result<usize>),
+}
+
+/// What makes a starting worker be given up: shutdown, and for a restart,
+/// the cancellation of the run it is started for.
+struct GiveUp<'a> {
+    shutdown: &'a mut ShutdownRx,
+    ticket: Option<&'a Ticket>,
 }
 
 /// Send `init` and wait for `Ready`, draining both output pipes meanwhile.
@@ -1509,8 +1561,9 @@ async fn await_ready(
     err: &mut CaptureBuf,
     config: &WorkerConfig,
     notebook: &str,
-    shutdown: &mut ShutdownRx,
+    give_up: GiveUp<'_>,
 ) -> Result<(), StartupError> {
+    let GiveUp { shutdown, ticket } = give_up;
     let mut sent = 0;
     let mut out_buf = vec![0u8; 16 * 1024];
     let mut err_buf = vec![0u8; 16 * 1024];
@@ -1519,6 +1572,7 @@ async fn await_ready(
         let step = tokio::select! {
             biased;
             _ = shutting_down(shutdown) => Boot::Shutdown,
+            _ = ticket_cancelled(ticket) => Boot::Cancelled,
             ev = worker.events.recv() => Boot::Event(ev),
             r = worker.exit.readable() => Boot::Exited(r.map(drop)),
             // write() is cancel-safe: if another branch wins, nothing was written.
@@ -1537,6 +1591,7 @@ async fn await_ready(
         };
         match step {
             Boot::Shutdown => return Err(StartupError::Shutdown),
+            Boot::Cancelled => return Err(StartupError::Cancelled),
             Boot::Sent(Ok(0)) => return Err("the protocol socket accepted no bytes".into()),
             Boot::Sent(Ok(n)) => sent += n,
             Boot::Sent(Err(e)) => {
@@ -1737,8 +1792,21 @@ async fn run_on(
                 reason: reason.clone(),
             };
             tracing::warn!(notebook, "restarting dead notebook: {reason}");
-            let worker =
-                spawn_worker(&config, &tasks, &notebook, &slot.spec, &mut shutdown).await?;
+            // Watches this run's ticket: a cancelled run gives the startup
+            // up rather than hold the notebook until it is done. The
+            // notebook stays dead for the same reason; nothing ran.
+            let Some(worker) = spawn_worker_for(
+                &config,
+                &tasks,
+                &notebook,
+                &slot.spec,
+                &mut shutdown,
+                Some(&ticket),
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
             *state = SlotState::Live(Box::new(worker));
             *slot.namespace.lock().unwrap() = new_namespace(Some(reason.clone()));
             Some(Restart { reason })
