@@ -161,18 +161,63 @@ fn open_config() -> WorkerConfig {
 
 /// Whether the built-in `loadout` starts here; if not, print a loud skip.
 async fn loadout_works(loadout: &str, test: &str) -> bool {
-    let set = LoadoutSet::builtin();
-    let spec = Arc::new(set.get(loadout).unwrap().spec());
-    match WorkerExecutor::new(open_config()).probe(spec).await {
-        Ok(_) => true,
-        Err(why) => {
+    loadout_works_in(&LoadoutSet::builtin(), loadout, test).await
+}
+
+/// Whether `loadout` of `set` starts here. If it doesn't only because a
+/// package it preloads isn't installed (an optional dependency), print a
+/// loud skip; any other startup failure (a broken prelude, a bad preload)
+/// is a bug in the loadout, and fails the test.
+async fn loadout_works_in(set: &LoadoutSet, loadout: &str, test: &str) -> bool {
+    let l = set.get(loadout).unwrap();
+    let spec = Arc::new(l.spec());
+    let why = match WorkerExecutor::new(open_config()).probe(spec).await {
+        Ok(_) => return true,
+        Err(why) => why,
+    };
+    // Exactly what importing a missing preloaded package raises, during
+    // the preload step (not from the prelude or a later import).
+    let missing = l.preload.iter().find(|p| {
+        why.contains("preloading the loadout's modules")
+            && why.contains(&format!(
+                "ModuleNotFoundError: No module named '{}'",
+                p.top_level()
+            ))
+    });
+    match missing {
+        Some(p) => {
             eprintln!(
-                "\n*** SKIPPED {test}: the built-in loadout '{loadout}' doesn't start on this \
-                 machine: {why}\n"
+                "\n*** SKIPPED {test}: the loadout '{loadout}' needs '{}', which isn't \
+                 installed on this machine: {why}\n",
+                p.top_level()
             );
             false
         }
+        None => panic!(
+            "{test}: the loadout '{loadout}' failed to start, and not for a missing \
+             dependency: {why}"
+        ),
     }
+}
+
+/// A loadout that can't start only because one of its preloaded packages
+/// isn't installed is skipped; one that fails any other way (a broken
+/// prelude, a bad preload binding) fails the test.
+#[tokio::test]
+async fn loadout_works_skips_only_a_missing_dependency() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = user_loadouts();
+    let set = LoadoutSet::discover(None, None, &[dir.path().to_path_buf()]).unwrap();
+    assert!(
+        !loadout_works_in(&set, "broken", "this test").await,
+        "a missing preloaded package is a skip"
+    );
+    let failed =
+        tokio::spawn(async move { loadout_works_in(&set, "badprelude", "this test").await }).await;
+    assert!(
+        failed.as_ref().is_err_and(|e| e.is_panic()),
+        "a broken prelude fails, not skips: {failed:?}"
+    );
 }
 
 /// A user loadout dir with: `mini` (json preloaded as `j`, nothing else
