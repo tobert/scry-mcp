@@ -681,7 +681,7 @@ where
 #[tokio::test]
 async fn stdio_unix_gallery_is_cleaned_up_on_signals() {
     let _wd = Watchdog::new(WATCHDOG);
-    for sig in [libc::SIGTERM, libc::SIGINT] {
+    for (sig, sig_name) in [(libc::SIGTERM, "SIGTERM"), (libc::SIGINT, "SIGINT")] {
         let dir = private_dir();
         let gsock = dir.path().join("gallery.sock");
         let mut cmd = Command::new(BIN);
@@ -689,10 +689,11 @@ async fn stdio_unix_gallery_is_cleaned_up_on_signals() {
             .arg("--gallery")
             .arg(format!("unix:{}", gsock.display()))
             .env("RUST_LOG", "scry_mcp=info");
-        let (transport, _stderr) = TokioChildProcess::builder(cmd)
-            .stderr(Stdio::inherit())
+        let (transport, stderr) = TokioChildProcess::builder(cmd)
+            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn scry-mcp stdio");
+        let log = collect(stderr.expect("piped stderr"));
         let pid = transport.id().expect("child pid");
         let client = client_config(ProtocolVersion::V_2025_11_25)
             .serve(transport)
@@ -714,11 +715,17 @@ async fn stdio_unix_gallery_is_cleaned_up_on_signals() {
             "signal {sig}: the gallery socket was removed"
         );
         drop(client);
+        let log = finished(log).await;
+        assert!(log.contains(&format!("{sig_name}, shutting down")), "{log}");
+        assert!(log.contains("removed socket"), "{log}");
+        assert!(!log.contains("ERROR"), "{log}");
     }
 }
 
 /// The session failing before it starts (stdin closed at once, so no
-/// initialize) is also a way out that must remove the gallery socket.
+/// initialize) is also a way out that must remove the gallery socket. A
+/// client that hangs up without initializing is an error, logged as one
+/// and in the exit status: the operator should see why no session ran.
 #[tokio::test]
 async fn stdio_unix_gallery_is_cleaned_up_when_the_session_fails() {
     let _wd = Watchdog::new(WATCHDOG);
@@ -732,10 +739,11 @@ async fn stdio_unix_gallery_is_cleaned_up_when_the_session_fails() {
         .env("RUST_LOG", "scry_mcp=info")
         .stdin(Stdio::from(stdin_r))
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .expect("spawn scry-mcp stdio");
+    let log = collect(child.stderr.take().expect("piped stderr"));
     assert!(
         eventually_async(SERVE_DEADLINE, || http_answers(&gsock)).await,
         "the stdio gallery never answered"
@@ -747,4 +755,39 @@ async fn stdio_unix_gallery_is_cleaned_up_when_the_session_fails() {
         .unwrap();
     assert!(!status.success(), "no session is an error: {status}");
     assert!(!gsock.exists(), "the gallery socket was removed");
+    let log = finished(log).await;
+    assert!(
+        log.contains(
+            "ERROR scry_mcp::cli: MCP serve error: ConnectionClosed(\"initialize request\")"
+        ),
+        "{log}"
+    );
+    assert!(log.contains("removed socket"), "{log}");
+    assert!(
+        log.contains("Error: connection closed: initialize request"),
+        "{log}"
+    );
+}
+
+/// Read a child's stderr to the end in the background, so its log is
+/// asserted on rather than spilled into the test output.
+fn collect(mut stderr: tokio::process::ChildStderr) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut log = String::new();
+        stderr
+            .read_to_string(&mut log)
+            .await
+            .expect("read the child's stderr");
+        log
+    })
+}
+
+/// The whole log, once the child (and every process sharing its stderr)
+/// has closed it.
+async fn finished(log: tokio::task::JoinHandle<String>) -> String {
+    tokio::time::timeout(SERVE_DEADLINE, log)
+        .await
+        .expect("the child's stderr closes")
+        .unwrap()
 }
