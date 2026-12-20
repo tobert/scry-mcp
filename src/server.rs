@@ -20,7 +20,7 @@ use crate::board::{
     AppState, Board, BoardEvent, BoardEventType, SharedState, Snapshot, validate_board_name,
 };
 use crate::display::{self, Budget, Output, Usage};
-use crate::exec::{ExecError, Executor, Namespace, RunRequest, SANDBOX_BLOCKED_BUILTINS};
+use crate::exec::{Dropped, ExecError, Executor, Namespace, RunRequest, SANDBOX_BLOCKED_BUILTINS};
 use crate::loadout::{LoadoutSet, Status};
 use crate::render;
 use base64::Engine;
@@ -359,6 +359,22 @@ struct NamespaceReport {
     restart_reason: Option<String>,
     /// For the model, if its namespace isn't the one it last knew.
     notice: Option<String>,
+    /// To commit if the result reaches the model.
+    ack: Option<Ack>,
+}
+
+/// A namespace a result described, to mark as told once the result is
+/// delivered ([`ScryServer::acknowledge`]).
+#[derive(Debug, Clone, Copy)]
+struct Ack(u64);
+
+/// What the numbered part of a cell call hands back to the call: the
+/// result, the acknowledgement to commit if it is delivered, and the
+/// call's lease, held until then.
+struct Finished {
+    result: CallToolResult,
+    ack: Option<Ack>,
+    lease: Option<BoardOpGuard>,
 }
 
 /// One lock per notebook (board) name, held for a whole tool call. An
@@ -747,6 +763,34 @@ impl ScryServer {
         (state.history.last_cell, before)
     }
 
+    /// Stop `notebook`'s worker because of `why` (a close, or a requested
+    /// restart), and record `why` for the next namespace. Runs as a task
+    /// of its own that owns the call's lease: the executor's teardown goes
+    /// on if the call is dropped, and so does the record of why, before
+    /// the next call on the notebook gets in. The lease comes back if the
+    /// call is still there.
+    async fn drop_notebook_for(
+        &self,
+        notebook: &str,
+        why: Fresh,
+        lease: BoardOpGuard,
+    ) -> (Result<Dropped, ExecError>, BoardOpGuard) {
+        let server = self.clone();
+        let name = notebook.to_string();
+        let task = self.in_flight.spawn(async move {
+            let dropped = server.executor.drop_notebook(&name).await;
+            if dropped.is_ok() {
+                server.mark_fresh(&name, why);
+            }
+            (dropped, lease)
+        });
+        match task.await {
+            Ok(r) => r,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => panic!("a notebook's teardown task was cancelled: {e}"),
+        }
+    }
+
     /// The notebook's namespace is gone, because of `why`; the next one
     /// this server creates is new for that reason.
     fn mark_fresh(&self, notebook: &str, why: Fresh) {
@@ -760,9 +804,12 @@ impl ScryServer {
 
     /// Where cell `cell_id` ran, from the executor's namespace `ns` as it
     /// is after the cell's run (or, for a cancelled cell, after it
-    /// settled). `answered`: the result goes back to the model (not
-    /// cancelled), so a notice in it counts as told. `earlier` is how many
-    /// cells the notebook had before this one.
+    /// settled). `answered`: the result is meant for the model (the cell
+    /// wasn't cancelled), so it gets the notice and an acknowledgement to
+    /// commit ([`Self::acknowledge`]) if it is delivered. Nothing here marks
+    /// the model as told: the call may still be dropped or cancelled before
+    /// its result goes back. `earlier` is how many cells the notebook had
+    /// before this one.
     fn observe_namespace(
         &self,
         noun: &str,
@@ -788,6 +835,7 @@ impl ScryServer {
             state.ran_in = Some(ns.id);
         }
         let mut notice = None;
+        let mut ack = None;
         if answered {
             if state.told != Some(ns.id) && (ns.restart_reason.is_some() || state.ran_before) {
                 let reset = match &ns.restart_reason {
@@ -804,7 +852,7 @@ impl ScryServer {
                     self.options.archive.as_deref(),
                 ));
             }
-            state.told = Some(ns.id);
+            ack = Some(Ack(ns.id));
         }
         NamespaceReport {
             new_namespace,
@@ -814,7 +862,21 @@ impl ScryServer {
                 None
             },
             notice,
+            ack,
         }
+    }
+
+    /// The model has the result that described namespace `ack`: later
+    /// results in it need no notice. Called by [`Self::execute`] only when
+    /// it hands a result to a live (not cancelled) request, under the
+    /// call's lease, so no other cell on the notebook can come between.
+    fn acknowledge(&self, notebook: &str, Ack(id): Ack) {
+        self.notebooks
+            .lock()
+            .unwrap()
+            .entry(notebook.to_string())
+            .or_default()
+            .told = Some(id);
     }
 
     /// Append `entry` to the cell log (if this instance archives), and put
@@ -832,7 +894,7 @@ impl ScryServer {
         lease: Option<BoardOpGuard>,
         mut entry: CellEntry,
         mut result: CallToolResult,
-    ) -> CallToolResult {
+    ) -> (CallToolResult, Option<BoardOpGuard>) {
         entry.finished_at = Utc::now();
         let mut meta = MetaObject::new();
         meta.0.insert(
@@ -847,17 +909,20 @@ impl ScryServer {
         );
         result.meta = Some(meta);
         let Some(archive) = self.options.archive.clone() else {
-            return result;
+            return (result, lease);
         };
         let id = entry.id.clone();
-        let failure = match lease {
+        let (failure, lease) = match lease {
             Some(lease) => match archive_write(lease, move || archive.append_cell(&entry)).await {
-                Ok(_) => return result,
-                Err((e, _)) => e,
+                Ok((_, lease)) => return (result, Some(lease)),
+                Err(failed) => failed,
             },
-            None => "the notebook's lease was lost when an earlier archive write for this cell \
-                     never ran, so the entry could not be appended in order"
-                .to_string(),
+            None => (
+                "the notebook's lease was lost when an earlier archive write for this cell \
+                 never ran, so the entry could not be appended in order"
+                    .to_string(),
+                None,
+            ),
         };
         tracing::error!(cell = %id, "cell log entry NOT saved: {failure}");
         result.is_error = Some(true);
@@ -874,7 +939,7 @@ impl ScryServer {
             notices.push(msg.clone().into());
         }
         result.content.push(ContentBlock::text(msg));
-        result
+        (result, lease)
     }
 
     /// The tool calls in progress, across every clone.
@@ -1113,7 +1178,7 @@ impl ScryServer {
         // The lease moves into each blocking archive write and comes back
         // (`archive_write`), so a call dropped mid-write keeps the notebook
         // until the write is done.
-        let board_op = tokio::select! {
+        let mut board_op = tokio::select! {
             biased;
             _ = ct.cancelled() => return cancelled_before_running(noun, &name),
             guard = self.board_ops.lock(&name) => guard,
@@ -1155,12 +1220,17 @@ impl ScryServer {
         }
         let mut lead = Vec::new();
         if call.restart {
-            if bound.is_some()
-                && let Err(e) = self.executor.drop_notebook(&name).await
-            {
-                return error_result(format!("could not restart {noun} '{name}': {e}"));
+            if bound.is_some() {
+                let (dropped, lease) = self
+                    .drop_notebook_for(&name, Fresh::Requested, board_op)
+                    .await;
+                board_op = lease;
+                if let Err(e) = dropped {
+                    return error_result(format!("could not restart {noun} '{name}': {e}"));
+                }
+            } else {
+                self.mark_fresh(&name, Fresh::Requested);
             }
-            self.mark_fresh(&name, Fresh::Requested);
             lead.push(match &bound {
                 Some(old) if *old != loadout => format!(
                     "Restarted as requested: a fresh namespace on loadout '{loadout}' (it was \
@@ -1230,6 +1300,7 @@ impl ScryServer {
         // notebook is free again.
         let stop = ct.child_token();
         let _stop_when_dropped = stop.clone().drop_guard();
+        let name = call.notebook.clone();
         let numbered = Numbered {
             call,
             loadout,
@@ -1243,17 +1314,31 @@ impl ScryServer {
         let task = self
             .in_flight
             .spawn(async move { server.run_numbered(numbered).await });
-        match task.await {
-            Ok(r) => r,
+        let finished = match task.await {
+            Ok(f) => f,
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
             Err(e) => panic!("a cell's task was cancelled: {e}"),
+        };
+        // The result reaches a live request only from here: acknowledge
+        // what it told the model now, and only now, then let the next call
+        // on the notebook in. If this call was dropped instead, the task's
+        // `Finished` (and the lease in it) is dropped without this; if it
+        // was cancelled, the client won't read the result.
+        if let Some(ack) = finished.ack
+            && !ct.is_cancelled()
+        {
+            self.acknowledge(&name, ack);
         }
+        drop(finished.lease);
+        finished.result
     }
 
     /// The numbered part of [`Self::execute`]: run the cell, then publish,
     /// archive and log what it did. Runs detached (see `execute`), so it
-    /// always finishes once started.
-    async fn run_numbered(&self, numbered: Numbered) -> CallToolResult {
+    /// always finishes once started. Returns the lease rather than
+    /// releasing it, with what the result told the model, so `execute`
+    /// can acknowledge that only if it delivers the result.
+    async fn run_numbered(&self, numbered: Numbered) -> Finished {
         let Numbered {
             call,
             loadout,
@@ -1333,7 +1418,8 @@ impl ScryServer {
                 entry.error = Some(format!("{msg} Its output was not captured."));
                 entry.duration_ms = wall_ms(entry.started_at);
                 let r = unrun(tool, &entry, &format!("Cell: {cell_id}\n\n{msg}"));
-                return self.conclude(Some(board_op), entry, r).await;
+                let (result, lease) = self.conclude(Some(board_op), entry, r).await;
+                return Finished { result, ack: None, lease };
             }
             r = self.executor.run(&name, request) => r,
         };
@@ -1363,13 +1449,19 @@ impl ScryServer {
                 if let (Some(notice), Some(sc)) = (ns.notice, r.structured_content.as_mut()) {
                     sc["notices"] = serde_json::json!([notice]);
                 }
-                return self.conclude(Some(board_op), entry, r).await;
+                let (result, lease) = self.conclude(Some(board_op), entry, r).await;
+                return Finished {
+                    result,
+                    ack: ns.ack,
+                    lease,
+                };
             }
         };
         entry.status = CellStatus::of(&result.outcome);
         entry.set_output(&result.stdout, &result.stderr);
         entry.duration_ms = result.elapsed.as_millis() as u64;
         let notice = ns.notice;
+        let ns_ack = ns.ack;
 
         // What the cell displayed: validated, rendered, archived.
         let (outputs, outputs_archive_error, mut lease) = self
@@ -1506,7 +1598,12 @@ impl ScryServer {
         if outputs_archive_error.is_some() {
             response.is_error = Some(true);
         }
-        self.conclude(lease, entry, response).await
+        let (result, lease) = self.conclude(lease, entry, response).await;
+        Finished {
+            result,
+            ack: ns_ack,
+            lease,
+        }
     }
 
     /// Render, archive and publish the cell's SVG as a board. `lease` (the
@@ -1790,7 +1887,7 @@ impl ScryServer {
     // `ct` is the client's cancellation of the call.
     async fn close_notebook(&self, name: String, ct: &CancellationToken) -> CallToolResult {
         let _in_flight = self.in_flight.token();
-        let _op = tokio::select! {
+        let op = tokio::select! {
             biased;
             _ = ct.cancelled() => return error_result(format!(
                 "Cancelled by the client before notebook '{name}' was closed. Nothing changed."
@@ -1812,11 +1909,11 @@ impl ScryServer {
             }
             return error_result(msg);
         };
-        let dropped = match self.executor.drop_notebook(&name).await {
+        let (dropped, _op) = self.drop_notebook_for(&name, Fresh::Closed, op).await;
+        let dropped = match dropped {
             Ok(d) => d,
             Err(e) => return error_result(format!("could not close notebook '{name}': {e}")),
         };
-        self.mark_fresh(&name, Fresh::Closed);
         let kept = match self.archive() {
             Some(a) => format!(
                 "Its archive is kept: cell log {}, outputs in {}.",
@@ -1831,11 +1928,11 @@ impl ScryServer {
             ""
         };
         let stopped = match dropped {
-            crate::exec::Dropped::Released => {
+            Dropped::Released => {
                 tracing::info!(notebook = %name, "notebook closed");
                 "its worker was stopped and its slot freed; its Python state is gone. ".to_string()
             }
-            crate::exec::Dropped::Lingering => {
+            Dropped::Lingering => {
                 tracing::warn!(notebook = %name, "notebook closed; its worker lingers");
                 format!(
                     "its worker was killed (SIGKILL) and its Python state is gone, but the \
@@ -1846,7 +1943,7 @@ impl ScryServer {
             }
             // Gone between the check above and the drop (another close,
             // or shutdown): nothing of it is left.
-            crate::exec::Dropped::Absent => {
+            Dropped::Absent => {
                 "its worker was already gone; its Python state is gone. ".to_string()
             }
         };
@@ -2286,6 +2383,40 @@ mod tests {
         assert!(ops.locks.lock().unwrap().is_empty());
     }
 
+    /// The task awaiting `archive_write` is aborted mid-write: the lease
+    /// went into the write, so the notebook stays leased until the write
+    /// finishes, and is free once it has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_aborted_archive_write_keeps_its_lease_until_the_write_is_done() {
+        let ops = Arc::new(BoardOps::default());
+        let gate = Arc::new(Gate::default());
+        let _release = ReleaseOnDrop(gate.clone());
+        let lease = ops.lock("x").await;
+        let writer = {
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                let _ = archive_write(lease, move || {
+                    gate.pass();
+                    Ok(())
+                })
+                .await;
+            })
+        };
+        wait_reached(&gate).await;
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+
+        let mut next = Box::pin(ops.lock("x"));
+        assert!(
+            futures_poll_once(&mut next).await.is_none(),
+            "the notebook is free while its write is still going"
+        );
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(10), next)
+            .await
+            .expect("the notebook is free once the write is done");
+    }
+
     thread_local! {
         /// Marks the thread whose guard cleanup the hook should pause.
         static PAUSE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2690,6 +2821,125 @@ mod tests {
         assert_eq!(log[0]["board_version"]["version"], 1, "{}", log[0]);
     }
 
+    /// A server (no archive) whose calls drawing `label` wait at
+    /// [`HookPoint::Archived`] (version saved, not yet published) until
+    /// `release` gets a permit; `reached` is notified when one gets there.
+    fn server_holding_at_archived(
+        label: &'static str,
+    ) -> (
+        ScryServer,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Semaphore>,
+    ) {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let hook: Hook = {
+            let (reached, release) = (reached.clone(), release.clone());
+            Arc::new(move |point, _, code: &str| {
+                let hold = point == HookPoint::Archived && code.contains(label);
+                let (reached, release) = (reached.clone(), release.clone());
+                Box::pin(async move {
+                    if hold {
+                        reached.notify_one();
+                        drop(release.acquire().await.unwrap());
+                    }
+                })
+            })
+        };
+        let options = ServerOptions {
+            hook: Some(hook),
+            ..ServerOptions::default()
+        };
+        let server = ScryServer::new(
+            AppState::new(None),
+            Arc::new(EchoExecutor::default()),
+            options,
+        );
+        (server, reached, release)
+    }
+
+    /// A call dropped while its numbered task is still processing its
+    /// output: the task is in the in-flight tracker, so a shutdown waiting
+    /// on the tracker waits for it (its version published, its cell
+    /// logged) rather than only for the dropped call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_in_flight_tracker_waits_for_a_dropped_calls_numbered_task() {
+        let (server, reached, release) = server_holding_at_archived("HELD");
+        let call = spawn_call(&server, drawing("HELD"));
+        tokio::time::timeout(Duration::from_secs(10), reached.notified())
+            .await
+            .expect("the cell ran and saved its version");
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+
+        let tracker = server.in_flight();
+        tracker.close();
+        let mut wait = Box::pin(tracker.wait());
+        assert!(
+            futures_poll_once(&mut wait).await.is_none(),
+            "the tracker is idle while a numbered task still runs"
+        );
+        release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect("the tracker is idle once the numbered task is done");
+        let board = server.state.boards.read().await.get("b").map(|b| b.version);
+        assert_eq!(board, Some(1), "the held version was published");
+    }
+
+    /// A reset seen only by a call whose result never reached its client
+    /// (cancelled, or dropped, after its cell ran, while its output was
+    /// being processed) is still reported by the next answered call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reset_whose_result_was_never_returned_is_reported_next() {
+        for abort in [false, true] {
+            let (server, reached, release) = server_holding_at_archived("RESET");
+            let first = spawn_call(&server, drawing("FIRST")).await.unwrap();
+            assert_eq!(first.is_error, Some(false), "{}", text_of(&first));
+
+            // restart: true starts a new namespace; its cell draws, and is
+            // held after its version is saved.
+            let ct = CancellationToken::new();
+            let reset = {
+                let (server, ct) = (server.clone(), ct.clone());
+                let call = CellCall {
+                    restart: true,
+                    ..drawing("RESET")
+                };
+                tokio::spawn(async move { server.execute(call, &ct).await })
+            };
+            tokio::time::timeout(Duration::from_secs(10), reached.notified())
+                .await
+                .expect("the reset cell ran and saved its version");
+            if abort {
+                reset.abort();
+                release.add_permits(1);
+                assert!(reset.await.unwrap_err().is_cancelled());
+            } else {
+                ct.cancel();
+                release.add_permits(1);
+                // The cell had run: its (unseen) result still comes back.
+                let r = reset.await.unwrap();
+                assert!(text_of(&r).contains("Cell: b#2"), "{}", text_of(&r));
+            }
+            assert!(
+                eventually(|| server.board_ops.locks.lock().unwrap().is_empty()).await,
+                "the reset call's work finished"
+            );
+
+            let next = spawn_call(&server, drawing("NEXT")).await.unwrap();
+            let text = text_of(&next);
+            assert!(
+                text.contains("has had a new Python namespace since cell b#2"),
+                "abort={abort}: {text}"
+            );
+            assert!(text.contains("restart: true"), "abort={abort}: {text}");
+            // Said once.
+            let after = spawn_call(&server, drawing("AFTER")).await.unwrap();
+            assert!(!text_of(&after).contains("NOTE"), "{}", text_of(&after));
+        }
+    }
+
     /// A call dropped while its cell runs: the cell is cancelled, and still
     /// logged, before the notebook is free again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2776,6 +3026,82 @@ mod tests {
         .await;
         assert!(released.is_ok(), "released once reaped");
         executor.shutdown(Duration::from_secs(5)).await;
+    }
+
+    /// A close or a restart whose call is dropped while its worker is torn
+    /// down still records why the next namespace is new: the teardown goes
+    /// on without the call, and so does the record of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_close_or_restart_dropped_during_teardown_keeps_its_reason() {
+        use crate::exec::{WorkerConfig, WorkerExecutor};
+        use std::os::unix::fs::PermissionsExt;
+        const PRELUDE: &str = include_str!("../tests/common/fake_worker_prelude.py");
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("fake-worker.py");
+        std::fs::write(&script, format!("{PRELUDE}ready()\nserve_runs()\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let python = |restart: bool| CellCall {
+            tool: Tool::Python,
+            notebook: "n".into(),
+            code: "x = 1".into(),
+            loadout: None,
+            restart,
+            timeout: Duration::from_secs(30),
+            size: None,
+            alt: String::new(),
+        };
+        for restart in [false, true] {
+            let (stall, stalled) = tokio::sync::watch::channel(false);
+            let mut config = WorkerConfig::new(&script);
+            config.hooks.stall_reap = Some(stalled);
+            config.hooks.reap_timeout = Some(Duration::from_secs(60));
+            let executor = Arc::new(WorkerExecutor::new(config));
+            let server = ScryServer::new(
+                AppState::new(None),
+                executor.clone(),
+                ServerOptions::default(),
+            );
+            let first = spawn_call(&server, python(false)).await.unwrap();
+            assert_eq!(first.is_error, Some(false), "{}", text_of(&first));
+
+            // The worker's teardown stalls (it isn't reaped); the call
+            // waiting on it is dropped meanwhile.
+            stall.send_replace(true);
+            let waiter = if restart {
+                spawn_call(&server, python(true))
+            } else {
+                let server = server.clone();
+                tokio::spawn(async move {
+                    server
+                        .close_notebook("n".into(), &CancellationToken::new())
+                        .await
+                })
+            };
+            assert!(
+                eventually(|| executor.notebook_loadout("n").is_none()).await,
+                "teardown started"
+            );
+            waiter.abort();
+            assert!(waiter.await.unwrap_err().is_cancelled());
+            stall.send_replace(false);
+            assert!(
+                eventually(|| executor.notebooks().is_empty()
+                    && server.board_ops.locks.lock().unwrap().is_empty())
+                .await,
+                "torn down"
+            );
+
+            let next = spawn_call(&server, python(false)).await.unwrap();
+            let text = text_of(&next);
+            let why = if restart {
+                "a restart was requested (restart: true)"
+            } else {
+                "it was closed (notebook_close)"
+            };
+            assert!(text.contains(why), "restart={restart}: {text}");
+            assert!(!text.contains("scry was restarted"), "{text}");
+            executor.shutdown(Duration::from_secs(5)).await;
+        }
     }
 
     /// The last step of saving a version (syncing its directory after the

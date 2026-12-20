@@ -69,7 +69,9 @@ or restore Python state; a notebook's first answered result in a namespace the m
 seen says so and names its cell log. Namespaces are executor state (`Executor::namespace`: a
 process-unique id, restart reason, first delivered cell), not part of one `RunOutput`, so a
 change seen only by a cancelled call (the server `settle`s it before logging) is reported by
-the next answered call; the server tracks what it has told the model (`NotebookState::told`). Retention is "keep everything" with manual pruning. The state dir gets the socket
+the next answered call; the server tracks what it has told the model (`NotebookState::told`),
+and a notice counts as told only when `execute` hands its result to a live, uncancelled
+request (`Ack`, committed under the lease), not when the cell finishes. Retention is "keep everything" with manual pruning. The state dir gets the socket
 path rules (`socket::open_private_dir`) and an flock on `STATE/lock` (a second process exits
 with an error). Board/notebook names go on disk through `archive::encode_name` (injective;
 the real name lives in the metadata). Writes are temp+fsync+rename+dir fsync, and a
@@ -94,7 +96,9 @@ the cell log append); the lease moves into every blocking archive write
 notebook mid-write. Once a cell is numbered, the rest of the call (`ScryServer::run_numbered`)
 runs in a task of its own (tracked by `in_flight`) that owns the lease: a dropped call fires
 its `stop` token, which cancels the cell like a client cancellation, and the task still
-publishes what it saved and logs the cell. Every post-execution response goes through
+publishes what it saved and logs the cell. Stopping a worker for `notebook_close` or
+`restart: true` runs the same way (`drop_notebook_for`), so the reason for the next namespace
+is recorded even if the call is dropped mid-teardown. Every post-execution response goes through
 `CellReport`, and every response for a numbered cell goes through `ScryServer::conclude`,
 which logs it.
 

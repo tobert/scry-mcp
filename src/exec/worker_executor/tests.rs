@@ -555,3 +555,71 @@ fn a_late_child_on_a_shut_down_runtime_lingers() {
     );
     assert_killed(pid);
 }
+
+/// A run that restarts a dead notebook and is cancelled while the
+/// replacement worker starts gives the startup up at once, rather than
+/// holding the notebook (and whoever waits to settle it) until the startup
+/// timeout. The notebook stays dead for the same reason, so the next run
+/// restarts it and says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_run_gives_up_its_replacement_workers_startup() {
+    let first = temp_path("first");
+    let go = temp_path("go");
+    let fake = Script::fake_worker(
+        "slow-restart",
+        &format!(
+            "if not os.path.exists('{first}'):\n    open('{first}', 'w').close()\n    \
+             ready()\n    serve_runs()\nwhile not os.path.exists('{go}'):\n    \
+             time.sleep(0.02)\nready()\nserve_runs()",
+            first = first.display(),
+            go = go.display(),
+        ),
+    );
+    let mut config = fake.config();
+    let startup_timeout = Duration::from_secs(30);
+    config.startup_timeout = startup_timeout;
+    let hooks = config.hooks.clone();
+    let ex = Arc::new(WorkerExecutor::new(config));
+    ex.create("a").await.unwrap();
+    let pid = ex.worker_pid("a").await.unwrap();
+    // SAFETY: our own unreaped child; the pid can't have been reused.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+    assert!(
+        eventually(T, || is_zombie(pid)).await,
+        "the worker died idle"
+    );
+
+    let run = {
+        let ex = ex.clone();
+        tokio::spawn(async move { ex.run("a", RunRequest::new("x = 1", T)).await })
+    };
+    assert!(
+        eventually(T, || count(&hooks.spawned) == 2).await,
+        "the replacement worker was forked"
+    );
+    run.abort();
+    assert!(run.await.unwrap_err().is_cancelled());
+    let started = Instant::now();
+    bounded("settle", Duration::from_secs(5), ex.settle("a")).await;
+    assert!(
+        started.elapsed() < startup_timeout / 2,
+        "{:?}",
+        started.elapsed()
+    );
+    let ns = ex.namespace("a").unwrap();
+    assert!(ns.restart_reason.is_none(), "no new namespace: {ns:?}");
+
+    std::fs::write(&go, "").unwrap();
+    let out = bounded("run", T, ex.run("a", RunRequest::new("x = 1", T)))
+        .await
+        .unwrap();
+    let reason = out.restarted.expect("the next run restarted it").reason;
+    assert!(reason.contains("exited while idle"), "{reason}");
+    assert_eq!(count(&hooks.spawned), 3);
+    let report = bounded("shutdown", T, ex.shutdown(Duration::from_secs(5))).await;
+    assert_eq!(report.closed, ["a"], "{report:?}");
+    assert!(report.abandoned.is_empty(), "{report:?}");
+    assert!(report.unfinished.is_empty(), "{report:?}");
+    let _ = std::fs::remove_file(&first);
+    let _ = std::fs::remove_file(&go);
+}
