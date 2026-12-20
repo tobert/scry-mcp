@@ -441,6 +441,30 @@ async fn a_refused_post_is_answered_while_its_body_is_still_coming() {
 
 // --- socket lifecycle and safety -------------------------------------------------
 
+/// Leave a stale socket file at `path`: bound, never listened on, closed.
+/// (Not a bound-and-dropped listener: a process another test forks in the
+/// meantime holds a copy of every descriptor until it execs, so a dropped
+/// listener can still accept, and serve rightly refuses to replace it.)
+fn stale_socket(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    assert!(bytes.len() < addr.sun_path.len(), "{}", path.display());
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (d, s) in addr.sun_path.iter_mut().zip(bytes) {
+        *d = *s as libc::c_char;
+    }
+    unsafe {
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+        let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        let bound = libc::bind(fd, (&raw const addr).cast(), len);
+        let err = std::io::Error::last_os_error();
+        libc::close(fd);
+        assert_eq!(bound, 0, "bind {}: {err}", path.display());
+    }
+}
+
 fn serve_cmd(socket: &Path) -> Command {
     let mut cmd = Command::new(BIN);
     cmd.arg("serve").arg("--socket").arg(socket);
@@ -517,7 +541,7 @@ async fn held_lock_blocks_a_second_server() {
     use std::os::fd::AsRawFd;
     let dir = private_dir();
     let socket = dir.path().join("mcp.sock");
-    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    stale_socket(&socket);
     let lock = std::fs::File::create(dir.path().join("mcp.sock.lock")).unwrap();
     assert_eq!(
         unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
@@ -544,7 +568,7 @@ async fn racing_servers_on_a_stale_socket_cannot_both_bind() {
     let _wd = Watchdog::new(WATCHDOG);
     let dir = private_dir();
     let socket = dir.path().join("mcp.sock");
-    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    stale_socket(&socket);
 
     let spawn = || {
         let mut cmd = serve_cmd(&socket);
@@ -621,8 +645,7 @@ async fn stale_socket_is_replaced() {
     let _wd = Watchdog::new(WATCHDOG);
     let dir = private_dir();
     let socket = dir.path().join("mcp.sock");
-    // Bind and drop: the file stays, nothing listens.
-    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    stale_socket(&socket);
     assert!(
         std::fs::symlink_metadata(&socket)
             .unwrap()
