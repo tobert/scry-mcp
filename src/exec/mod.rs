@@ -9,7 +9,7 @@
 //! The server process never initializes Python itself.
 
 #[cfg(test)]
-mod hooks;
+pub(crate) mod hooks;
 pub mod protocol;
 mod spawner;
 mod worker_executor;

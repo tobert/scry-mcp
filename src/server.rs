@@ -164,6 +164,10 @@ struct BoardOps {
     /// mutex is released, so a test can pause one cleanup there.
     #[cfg(test)]
     after_cleanup: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Tests only: an output-file write passes this gate once its files are
+    /// written, still holding its lease.
+    #[cfg(test)]
+    files_written: Option<Arc<crate::exec::hooks::Gate>>,
 }
 
 struct BoardLock {
@@ -688,6 +692,8 @@ async fn write_output_files(
     let png_file = dir.join(format!("{safe_name}.png"));
     let svg_file = dir.join(format!("{safe_name}.svg"));
     let (png, svg) = (rendered.png.clone(), rendered.svg.clone());
+    #[cfg(test)]
+    let gate = lease.ops.files_written.clone();
     let written = tokio::task::spawn_blocking(move || {
         let _lease = lease;
         let write = |path: PathBuf, bytes: &[u8]| match std::fs::write(&path, bytes) {
@@ -697,7 +703,12 @@ async fn write_output_files(
                 None
             }
         };
-        (write(png_file, &png), write(svg_file, svg.as_bytes()))
+        let written = (write(png_file, &png), write(svg_file, svg.as_bytes()));
+        #[cfg(test)]
+        if let Some(gate) = &gate {
+            gate.pass();
+        }
+        written
     })
     .await;
     written.unwrap_or_else(|e| {
@@ -820,6 +831,7 @@ fn failure_summary(name: &str, result: &RunOutput) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::hooks::Gate;
     use crate::exec::{Captured, InterruptCause};
 
     fn output(outcome: Outcome) -> RunOutput {
@@ -978,34 +990,31 @@ mod tests {
         );
     }
 
-    /// Opens a FIFO for reading without blocking when dropped, so a writer
-    /// stuck opening it always gets released (else the runtime can't shut
-    /// down if the test fails).
-    struct ReleaseFifo(std::path::PathBuf);
-    impl Drop for ReleaseFifo {
+    /// Opens the gate when dropped, so a failing test can't leave a
+    /// blocking-pool thread parked in it (the runtime couldn't shut down).
+    struct OpenOnDrop(Arc<Gate>);
+    impl Drop for OpenOnDrop {
         fn drop(&mut self) {
-            use std::os::unix::fs::OpenOptionsExt;
-            let _r = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&self.0);
-            std::thread::sleep(Duration::from_millis(100));
+            self.0.release();
         }
     }
 
     /// A whiteboard call dropped while its output files are being written
     /// must not release the board before the write finishes, or the next
-    /// call's write could race it. The PNG path is a FIFO, so the write
-    /// blocks until the test reads it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// call's write could race it. The write parks at a gate once both files
+    /// are written, still inside its blocking task: the board must be leased
+    /// then, whenever the lease would otherwise have gone (with the dropped
+    /// future, before the write, between the files), and free once the gate
+    /// opens. No timing: the check is one poll of a lock that is free or not.
+    #[tokio::test]
     async fn a_dropped_call_keeps_its_board_until_its_files_are_written() {
         let dir = tempfile::tempdir().unwrap();
-        let fifo = dir.path().join("b.png");
-        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-        let _release = ReleaseFifo(fifo.clone());
-
-        let ops = Arc::new(BoardOps::default());
+        let gate = Arc::new(Gate::default());
+        let _open = OpenOnDrop(gate.clone());
+        let ops = Arc::new(BoardOps {
+            files_written: Some(gate.clone()),
+            ..BoardOps::default()
+        });
         let lease = ops.lock("b").await;
         let rendered = Rendered {
             svg: "<svg/>".into(),
@@ -1019,21 +1028,29 @@ mod tests {
         ));
         assert!(
             futures_poll_once(&mut write).await.is_none(),
-            "the write blocks on the FIFO"
+            "the write can't finish before the gate opens"
         );
         drop(write);
 
-        let early = tokio::time::timeout(Duration::from_millis(300), ops.lock("b")).await;
+        let end = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !gate.reached() {
+            assert!(
+                tokio::time::Instant::now() < end,
+                "the write never reached the gate"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(std::fs::read(dir.path().join("b.png")).unwrap(), [1, 2, 3]);
+        assert_eq!(std::fs::read(dir.path().join("b.svg")).unwrap(), b"<svg/>");
+        let mut next = Box::pin(ops.lock("b"));
         assert!(
-            early.is_err(),
+            futures_poll_once(&mut next).await.is_none(),
             "the board was released while its file write was still running"
         );
 
-        let read = tokio::task::spawn_blocking(move || std::fs::read(&fifo).unwrap());
-        assert_eq!(read.await.unwrap(), vec![1, 2, 3]);
-        let next = tokio::time::timeout(Duration::from_secs(5), ops.lock("b")).await;
+        gate.release();
+        let next = tokio::time::timeout(Duration::from_secs(10), next).await;
         assert!(next.is_ok(), "the board is free once the write is done");
-        assert_eq!(std::fs::read(dir.path().join("b.svg")).unwrap(), b"<svg/>");
     }
 
     async fn futures_poll_once<F: std::future::Future + Unpin>(f: &mut F) -> Option<F::Output> {
