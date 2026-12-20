@@ -100,13 +100,22 @@ which logs it.
 
 The gallery (`--gallery tcp:HOST:PORT|unix:PATH`, `src/gallery.rs`) has its own listener and
 router, with `GalleryLimits` (connections, SSE streams, header timeout). Its state is
-`board::BoardsView`, a read-only view of the board store with no path to the executor. It
-allows GET/HEAD only, checks `Host` against loopback names plus the bind host with the same
+`board::BoardsView`, a read-only view of the board store with no path to the executor, plus
+(with an archive) an `archive::ArchiveReader`, which can only read committed board versions
+by name (through `encode_name`, never a path from user input). It
+allows GET/HEAD only, checks `Host` against loopback names, the bind host, `--gallery-host`
+names and the `--gallery-url` host with the same
 `src/authority.rs` rules as MCP (one Host, u16 port, absolute-form must match), and sends a CSP
 on every response. Pages load `/gallery/app.js` and `/gallery/style.css`, so keep inline script
 and inline event handlers out of them. Raw SVG gets `SVG_CSP` (sandbox). Handlers copy what
 they need out of the board store (`svg`/`png` are `Arc`s) and build pages after releasing its
-lock.
+lock. Permalinks (`/gallery/board/{name}/v/{n}`, `/png`, `/svg`) are served from the archive in
+`spawn_blocking`; their pages load no script (a version never changes). `--gallery-url` makes
+`GalleryLocation::Public`, so tool results link through it (`Gallery:` for the live board,
+`Permalink:` for the archived version just saved). It must be at path `/`: pages use
+root-relative links. Behind `tailscale serve` use a TCP loopback gallery: a TCP target passes
+the browser's Host through; a `unix:` target would be dialed by root-run tailscaled, which the
+socket's peer-uid check refuses (README "Sharing the gallery over Tailscale").
 
 The server negotiates both the 2025-11-25 `initialize` handshake and the 2026-07-28 stateless
 `server/discover` lifecycle; don't pin a protocol version in `get_info()`.
