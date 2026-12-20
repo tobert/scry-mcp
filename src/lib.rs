@@ -13,6 +13,7 @@ compile_error!(
      Linux-only calls. docs/porting.md maps each one to a macOS counterpart."
 );
 
+pub mod archive;
 pub mod authority;
 pub mod board;
 pub mod cli;

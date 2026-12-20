@@ -29,16 +29,35 @@ stale one is replaced, a non-socket is never touched, the given path must fit `s
 `SocketGuard` is armed right after bind from an `fstatat` that needs no new fd, and the socket
 is unlinked only if it is still our inode. The instructions and whiteboard description state the instance
 posture (`server::Instance`: shared + socket path, or private stdio), the sandbox state, and
-the retention.
+the archive (on and where, or off).
+
+The archive (`src/archive.rs`, `--state-dir`; `serve` defaults to
+`$XDG_STATE_HOME/scry/<socket-stem>-<hash8>`, `stdio` to none) writes every published board
+version and every cell through to disk and loads it at startup. Amy: "the gallery can view,
+and the mcp can recall, but we don't try to bring an interpreter back exactly". Never replay
+or restore Python state; a notebook's first result in a new namespace says so and names its
+cell log. Retention is "keep everything" with manual pruning. The state dir gets the socket
+path rules (`socket::open_private_dir`) and an flock on `STATE/lock` (a second process exits
+with an error). Board/notebook names go on disk through `archive::encode_name` (injective;
+the real name lives in the metadata). Writes are temp+fsync+rename+dir fsync, and a
+version's JSON is written last. Cell entries are a single `O_APPEND` write plus `fdatasync`.
+An archive write failure fails the tool call and says what wasn't saved. Write-through
+order: version saved, then published in memory, then the cell entry. Every cell gets an id
+`<notebook>#<n>` (text `Cell:` line plus `_meta["scry/cell"]`), numbered per notebook and
+continuing from the log. `--output-dir` is removed (a hidden flag that errors with
+directions). The flock belongs to the open file description, and a forked child holds a
+copy until exec, so in-process tests that reopen an archive retry briefly
+(`tests/archive.rs::reopen`); separate processes don't share descriptors.
 
 Both listeners run on `src/http_serve.rs`, our own accept loop (not `axum::serve`): every
 connection task lives in a `JoinSet`, so `stop()` really closes keep-alive and SSE connections
 and `Drop` aborts them. Both verbs stop through one `cli::Runtime::shutdown` (gallery, then
 `Executor::shutdown`, then in-flight tool calls) on success, error and signals; keep `?` out
 of the span between `Runtime::start` and it. Whiteboard calls hold a per-board lease
-(`server::BoardOps`, holders counted under its mutex) from create through file output; the lease
-moves into the blocking file write so a dropped call can't release the board early. Every
-post-execution response goes through `CellReport`.
+(`server::BoardOps`, holders counted under its mutex) from create to publish (and the cell log
+append); the lease moves into every blocking archive write (`server::archive_write`) and comes
+back when it's done, so a dropped call can't release its board mid-write. Every post-execution response goes through `CellReport`, and every response for a
+numbered cell goes through `ScryServer::conclude`, which logs it.
 
 The gallery (`--gallery tcp:HOST:PORT|unix:PATH`, `src/gallery.rs`) has its own listener and
 router, with `GalleryLimits` (connections, SSE streams, header timeout). Its state is

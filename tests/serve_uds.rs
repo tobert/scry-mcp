@@ -468,6 +468,7 @@ fn stale_socket(path: &Path) {
 fn serve_cmd(socket: &Path) -> Command {
     let mut cmd = Command::new(BIN);
     cmd.arg("serve").arg("--socket").arg(socket);
+    isolate_state_home(&mut cmd, socket);
     cmd
 }
 

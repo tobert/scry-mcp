@@ -385,7 +385,7 @@ async fn tool_description_and_instructions_state_the_instance_posture() {
             socket: PathBuf::from("/run/user/1000/scry/gallery.sock"),
         };
         let server = ScryServer::new(
-            AppState::new(Some(gallery), None),
+            AppState::new(Some(gallery)),
             Arc::new(executor(worker_config())),
             options,
         );
@@ -414,9 +414,10 @@ async fn tool_description_and_instructions_state_the_instance_posture() {
             "instructions name the gallery: {instructions}"
         );
         assert!(
-            instructions.contains("in memory until the server exits"),
+            instructions.contains("Archive: OFF") && instructions.contains("memory only"),
             "instructions state retention: {instructions}"
         );
+        assert!(desc.contains("Archive: OFF"), "{desc}");
         client.cancel().await.expect("cancel");
     }
 }
@@ -495,8 +496,9 @@ async fn whiteboard_reports_kill_then_restart() {
     assert!(!is_error(&result), "{result}");
     let text = result_text(&result);
     assert!(
-        text.starts_with("NOTE: board 'mule' was restarted with a fresh Python interpreter"),
-        "the restart is said first: {text}"
+        after_cell_line(&text, "mule")
+            .starts_with("NOTE: board 'mule' was restarted with a fresh Python interpreter"),
+        "the restart is said first, after the cell id: {text}"
     );
     assert!(text.contains("was lost"), "{text}");
     assert!(text.contains("--- stdout ---\nFalse"), "{text}");
@@ -604,8 +606,8 @@ async fn restart_notice_and_output_survive_svg_errors() {
         assert!(is_error(&result), "{result}");
         let text = result_text(&result);
         assert!(
-            text.starts_with("NOTE: board 'phoenix' was restarted"),
-            "the restart is said first: {text}"
+            after_cell_line(&text, "phoenix").starts_with("NOTE: board 'phoenix' was restarted"),
+            "the restart is said first, after the cell id: {text}"
         );
         assert!(text.contains("--- stdout ---\nmarker-out"), "{text}");
         assert!(text.contains(expected), "{text}");
@@ -691,14 +693,17 @@ async fn board_svg(state: &SharedState, name: &str) -> Option<(String, usize)> {
 
 /// Call A has run its cell and is about to publish; call B on the same board
 /// arrives. B must not run (let alone publish) until A has published, so the
-/// board ends with B's image, A's in history, and B's file on disk.
+/// board ends with B's image, A's in history, and the archive's versions in
+/// the same order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_later_call_never_publishes_before_an_earlier_one() {
     let _wd = Watchdog::new(WATCHDOG);
     let out = tempfile::tempdir().unwrap();
-    let state = AppState::new(None, Some(out.path().to_path_buf()));
+    let state = AppState::new(None);
+    let (archive, _) = scry_mcp::archive::Archive::open(out.path()).expect("open archive");
     let (parked, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let mut options = fast_options(30);
+    options.archive = Some(Arc::new(archive));
     options.hook = Some(park_hook(
         HookPoint::BeforePublish,
         "CALL_A",
@@ -732,10 +737,13 @@ async fn a_later_call_never_publishes_before_an_earlier_one() {
         "the later call's image is current: {svg}"
     );
     assert_eq!(history, 1, "A's image is in history");
-    let file = std::fs::read_to_string(out.path().join("order.svg")).unwrap();
+    let dir = out.path().join("boards").join("order");
+    let v1 = std::fs::read_to_string(dir.join("v000001.svg")).unwrap();
+    let v2 = std::fs::read_to_string(dir.join("v000002.svg")).unwrap();
+    assert!(v1.contains("CALL_A"), "A's image is version 1: {v1}");
     assert!(
-        file.contains("CALL_B"),
-        "the later call's file is on disk: {file}"
+        v2.contains("CALL_B"),
+        "the later call's image is version 2: {v2}"
     );
     drop(client);
 }
@@ -746,7 +754,7 @@ async fn a_later_call_never_publishes_before_an_earlier_one() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_first_use_stores_both_results() {
     let _wd = Watchdog::new(WATCHDOG);
-    let state = AppState::new(None, None);
+    let state = AppState::new(None);
     let (parked, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let mut options = fast_options(30);
     options.hook = Some(park_hook(

@@ -44,7 +44,7 @@ pub fn scry_server() -> ScryServer {
 
 pub fn scry_server_with(config: WorkerConfig, options: ServerOptions) -> ScryServer {
     ScryServer::new(
-        AppState::new(None, None),
+        AppState::new(None),
         Arc::new(WorkerExecutor::new(config)),
         options,
     )
@@ -115,6 +115,35 @@ pub fn result_text(result: &Value) -> String {
         .map(|c| c["text"].as_str().expect("text block has text"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The text after the leading `Cell: <board>#<n>` paragraph, which every
+/// result of a cell that ran starts with.
+pub fn after_cell_line<'a>(text: &'a str, board: &str) -> &'a str {
+    let (first, rest) = text
+        .split_once("\n\n")
+        .unwrap_or_else(|| panic!("no cell line paragraph: {text}"));
+    assert!(
+        first.starts_with(&format!("Cell: {board}#")),
+        "result starts with its cell id: {text}"
+    );
+    rest
+}
+
+/// The cell id a result reports (`Cell: <id>` line), checked against its
+/// `_meta`.
+pub fn cell_id(result: &Value) -> String {
+    let text = result_text(result);
+    let line = text
+        .lines()
+        .find_map(|l| l.strip_prefix("Cell: "))
+        .unwrap_or_else(|| panic!("no Cell: line: {text}"))
+        .to_string();
+    assert_eq!(
+        result["_meta"]["scry/cell"]["id"], line,
+        "_meta carries the same cell id: {result}"
+    );
+    line
 }
 
 pub fn is_error(result: &Value) -> bool {
@@ -348,7 +377,10 @@ impl ServeProcess {
     }
 
     /// Spawn `cmd` (a `serve` invocation) and wait until `socket` accepts.
+    /// Unless `cmd` sets `XDG_STATE_HOME` itself, its default archive goes
+    /// under the socket's (temporary) directory, never the real one.
     pub async fn start_cmd(mut cmd: tokio::process::Command, socket: &std::path::Path) -> Self {
+        isolate_state_home(&mut cmd, socket);
         cmd.env("RUST_LOG", "scry_mcp=info")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -437,6 +469,30 @@ impl ServeProcess {
     }
 }
 
+/// Point `cmd`'s `XDG_STATE_HOME` (where `serve` archives by default) at
+/// `<socket dir>/xdg-state` unless it sets one already, so tests never write
+/// to the real state directory.
+pub fn isolate_state_home(cmd: &mut tokio::process::Command, socket: &std::path::Path) {
+    let set = cmd
+        .as_std()
+        .get_envs()
+        .any(|(k, _)| k == std::ffi::OsStr::new("XDG_STATE_HOME"));
+    if !set {
+        cmd.env(
+            "XDG_STATE_HOME",
+            socket
+                .parent()
+                .expect("socket has a parent")
+                .join("xdg-state"),
+        );
+    }
+}
+
+/// `--state-dir` beside `socket`, for tests that look inside the archive.
+pub fn state_dir_beside(socket: &std::path::Path) -> std::path::PathBuf {
+    socket.parent().expect("socket has a parent").join("state")
+}
+
 /// Whether an HTTP request on `socket` gets any response within a second
 /// (async, so a full backlog can't block a runtime thread).
 pub async fn http_answers(socket: &std::path::Path) -> bool {
@@ -459,6 +515,15 @@ pub async fn http_answers(socket: &std::path::Path) -> bool {
 pub async fn serve_expecting_failure(
     mut cmd: tokio::process::Command,
 ) -> (std::process::ExitStatus, String) {
+    // Should it get as far as archiving, keep that out of the real state dir.
+    let state_home = private_dir();
+    let set = cmd
+        .as_std()
+        .get_envs()
+        .any(|(k, _)| k == std::ffi::OsStr::new("XDG_STATE_HOME"));
+    if !set {
+        cmd.env("XDG_STATE_HOME", state_home.path());
+    }
     cmd.env("RUST_LOG", "scry_mcp=info")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);

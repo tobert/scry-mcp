@@ -4,13 +4,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{RwLock, broadcast};
 
+/// An earlier version of a board, kept in memory (the latest
+/// [`crate::archive::MEMORY_HISTORY`]); the archive, when there is one,
+/// keeps them all.
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // fields stored for future history/undo support
 pub struct Snapshot {
     pub svg: Arc<str>,
     pub png: Arc<[u8]>,
     pub alt: String,
     pub timestamp: DateTime<Utc>,
+    pub version: u64,
 }
 
 /// A board. `svg` and `png` are shared so readers (the gallery,
@@ -25,6 +28,9 @@ pub struct Board {
     pub alt: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// The current image's version: 1 for the first published, 0 while
+    /// nothing has been. With an archive, its number on disk.
+    pub version: u64,
     pub history: Vec<Snapshot>,
 }
 
@@ -46,7 +52,6 @@ pub struct AppState {
     /// Where the gallery listens, if it runs; used to tell models where a
     /// board can be viewed.
     pub gallery: Option<GalleryLocation>,
-    pub output_dir: Option<PathBuf>,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -165,25 +170,13 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
-/// Convert a board name to a filesystem-safe filename.
-/// Keeps `[A-Za-z0-9._-]`, replaces everything else with `_`.
-pub fn sanitize_filename(name: &str) -> String {
-    name.chars()
-        .map(|c| match c {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | '-' => c,
-            _ => '_',
-        })
-        .collect()
-}
-
 impl AppState {
-    pub fn new(gallery: Option<GalleryLocation>, output_dir: Option<PathBuf>) -> SharedState {
+    pub fn new(gallery: Option<GalleryLocation>) -> SharedState {
         let (event_tx, _) = broadcast::channel(64);
         Arc::new(AppState {
             boards: RwLock::new(HashMap::new()),
             event_tx,
             gallery,
-            output_dir,
         })
     }
 
@@ -243,14 +236,5 @@ mod tests {
             !r.contains("http://localhost:"),
             "no port for a unix socket: {r}"
         );
-    }
-
-    #[test]
-    fn test_sanitize_filename() {
-        assert_eq!(sanitize_filename("hello"), "hello");
-        assert_eq!(sanitize_filename("my-board_1.0"), "my-board_1.0");
-        assert_eq!(sanitize_filename("foo bar"), "foo_bar");
-        assert_eq!(sanitize_filename("café"), "caf_");
-        assert_eq!(sanitize_filename("a@b#c!d"), "a_b_c_d");
     }
 }
