@@ -92,10 +92,12 @@ async fn a_dropped_notebook_keeps_its_slot_until_its_worker_is_reaped() {
     ex.create("a").await.unwrap();
     let pid = ex.worker_pid("a").await.unwrap();
 
-    assert!(
+    assert_eq!(
         bounded("drop_notebook", T, ex.drop_notebook("a"))
             .await
-            .unwrap()
+            .unwrap(),
+        Dropped::Lingering,
+        "the caller is told the slot isn't free yet"
     );
     assert!(
         eventually(T, || is_zombie(pid)).await,

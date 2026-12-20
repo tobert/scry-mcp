@@ -57,8 +57,8 @@
 use super::protocol::{self, CellResult, FromWorker, KIND_LOG, KIND_MSG, ToWorker};
 use super::spawner;
 use super::{
-    Captured, DisplayItem, ExecError, Executor, InterruptCause, Namespace, NotebookSpec, Outcome,
-    Restart, RunOutput, RunRequest, ShutdownReport,
+    Captured, DisplayItem, Dropped, ExecError, Executor, InterruptCause, Namespace, NotebookSpec,
+    Outcome, Restart, RunOutput, RunRequest, ShutdownReport,
 };
 use futures_core::future::BoxFuture;
 use std::collections::HashMap;
@@ -2197,7 +2197,7 @@ impl Executor for WorkerExecutor {
         }
     }
 
-    fn drop_notebook<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+    fn drop_notebook<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, Result<Dropped, ExecError>> {
         Box::pin(async move {
             let slot = {
                 let reg = self.notebooks.lock().unwrap();
@@ -2206,7 +2206,7 @@ impl Executor for WorkerExecutor {
                 }
                 match reg.slots.get(notebook) {
                     Some(slot) => slot.clone(),
-                    None => return Ok(false),
+                    None => return Ok(Dropped::Absent),
                 }
             };
             let mut gone = slot.gone.subscribe();
@@ -2227,10 +2227,15 @@ impl Executor for WorkerExecutor {
             }
             // Every dropper waits for the same teardown: until the slot is
             // released, or until its worker is left lingering.
-            if gone.wait_for(|t| *t != Teardown::Running).await.is_err() {
-                unreachable!("the slot (and its sender) outlives this borrow");
-            }
-            Ok(true)
+            let teardown = match gone.wait_for(|t| *t != Teardown::Running).await {
+                Ok(t) => *t,
+                Err(_) => unreachable!("the slot (and its sender) outlives this borrow"),
+            };
+            Ok(match teardown {
+                Teardown::Released => Dropped::Released,
+                Teardown::Lingering => Dropped::Lingering,
+                Teardown::Running => unreachable!("waited for teardown to end"),
+            })
         })
     }
 

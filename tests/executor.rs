@@ -7,7 +7,7 @@ mod common;
 
 use common::*;
 use scry_mcp::exec::{
-    ExecError, Executor, InterruptCause, Outcome, RunOutput, RunRequest, WorkerExecutor,
+    Dropped, ExecError, Executor, InterruptCause, Outcome, RunOutput, RunRequest, WorkerExecutor,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -969,8 +969,8 @@ async fn max_workers_cap_fails_creation_without_evicting() {
 
     // Dropping frees a slot and reaps the worker.
     let pid = ex.worker_pid("a").await.unwrap();
-    assert!(ex.drop_notebook("a").await.unwrap());
-    assert!(!ex.drop_notebook("a").await.unwrap());
+    assert_eq!(ex.drop_notebook("a").await.unwrap(), Dropped::Released);
+    assert_eq!(ex.drop_notebook("a").await.unwrap(), Dropped::Absent);
     assert!(!pid_exists(pid), "dropped worker reaped");
     ex.create("c").await.unwrap();
     assert_eq!(ex.notebooks(), ["b", "c"]);

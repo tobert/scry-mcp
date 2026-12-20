@@ -163,5 +163,6 @@ posture, computed from config, and `python`/`whiteboard` are annotated destructi
 open-world whatever the sandbox says (it is advisory: allowed libraries can write files and
 reach the network). Cells get `--exec-timeout` seconds (default 30;
 `python` may pass `timeout_s` up to 3600) before SIGINT. `--max-workers` (default 16) caps
-notebooks; `notebook_close` frees a slot.
+notebooks; `notebook_close` frees a slot (`Executor::drop_notebook` returns `Dropped`; a
+lingering worker keeps the slot, and the result says so).
 

@@ -361,6 +361,19 @@ impl fmt::Display for ExecError {
 
 impl std::error::Error for ExecError {}
 
+/// What [`Executor::drop_notebook`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dropped {
+    /// There was no such notebook.
+    Absent,
+    /// Its workers are confirmed reaped; its name and slot are free.
+    Released,
+    /// Its worker was SIGKILLed but isn't confirmed reaped (stuck in the
+    /// kernel past [`REAP_TIMEOUT`]): its name and slot stay reserved
+    /// ([`ExecError::Closing`]) until a background task reaps it.
+    Lingering,
+}
+
 /// What [`Executor::shutdown`] did. Each notebook is in exactly one list.
 #[derive(Debug, Clone, Default)]
 pub struct ShutdownReport {
@@ -442,7 +455,7 @@ pub trait Executor: Send + Sync {
     fn interrupt(&self, notebook: &str) -> Result<bool, ExecError>;
 
     /// Kill the notebook's worker and forget the notebook, freeing its slot.
-    /// Returns whether it existed.
+    /// Returns whether it existed, and whether its slot is free yet.
     ///
     /// The notebook is closing from the first poll: calls queued behind it
     /// fail with [`ExecError::Closing`] instead of running, and creating the
@@ -454,8 +467,8 @@ pub trait Executor: Send + Sync {
     /// had is confirmed reaped. If one is stuck in the kernel past
     /// [`REAP_TIMEOUT`] after SIGKILL, this returns anyway (logging an
     /// error), and the name stays reserved ([`ExecError::Closing`]) until a
-    /// background task reaps it.
-    fn drop_notebook<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, Result<bool, ExecError>>;
+    /// background task reaps it ([`Dropped::Lingering`]).
+    fn drop_notebook<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, Result<Dropped, ExecError>>;
 
     /// Stop everything, within `within`: refuse new calls
     /// ([`ExecError::ShuttingDown`]), skip queued ones, abandon workers that

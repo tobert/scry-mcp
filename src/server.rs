@@ -1719,13 +1719,17 @@ impl ScryServer {
         Parameters(params): Parameters<NotebookCloseParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        Ok(self.close_notebook(params.notebook, &context.ct).await)
+    }
+
+    // `ct` is the client's cancellation of the call.
+    async fn close_notebook(&self, name: String, ct: &CancellationToken) -> CallToolResult {
         let _in_flight = self.in_flight.token();
-        let name = params.notebook;
         let _op = tokio::select! {
             biased;
-            _ = context.ct.cancelled() => return Ok(error_result(format!(
+            _ = ct.cancelled() => return error_result(format!(
                 "Cancelled by the client before notebook '{name}' was closed. Nothing changed."
-            ))),
+            )),
             guard = self.board_ops.lock(&name) => guard,
         };
         let Some(loadout) = self.executor.notebook_loadout(&name) else {
@@ -1741,13 +1745,12 @@ impl ScryServer {
                     " It has {earlier} earlier cell(s), but no worker in this server process."
                 ));
             }
-            return Ok(error_result(msg));
+            return error_result(msg);
         };
-        if let Err(e) = self.executor.drop_notebook(&name).await {
-            return Ok(error_result(format!(
-                "could not close notebook '{name}': {e}"
-            )));
-        }
+        let dropped = match self.executor.drop_notebook(&name).await {
+            Ok(d) => d,
+            Err(e) => return error_result(format!("could not close notebook '{name}': {e}")),
+        };
         self.mark_fresh(&name, Fresh::Closed);
         let kept = match self.archive() {
             Some(a) => format!(
@@ -1762,12 +1765,30 @@ impl ScryServer {
         } else {
             ""
         };
-        tracing::info!(notebook = %name, "notebook closed");
-        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-            "Closed notebook '{name}' (loadout {loadout}): its worker was stopped and its slot \
-             freed; its Python state is gone. {kept}{board} The next call to '{name}' starts \
-             a fresh namespace."
-        ))]))
+        let stopped = match dropped {
+            crate::exec::Dropped::Released => {
+                tracing::info!(notebook = %name, "notebook closed");
+                "its worker was stopped and its slot freed; its Python state is gone. ".to_string()
+            }
+            crate::exec::Dropped::Lingering => {
+                tracing::warn!(notebook = %name, "notebook closed; its worker lingers");
+                format!(
+                    "its worker was killed (SIGKILL) and its Python state is gone, but the \
+                     process is not confirmed gone yet (stuck in the kernel). Its name and \
+                     worker slot stay reserved until it is: until then, calls to '{name}' fail \
+                     saying it is being dropped, and the slot doesn't count as free. "
+                )
+            }
+            // Gone between the check above and the drop (another close,
+            // or shutdown): nothing of it is left.
+            crate::exec::Dropped::Absent => {
+                "its worker was already gone; its Python state is gone. ".to_string()
+            }
+        };
+        CallToolResult::success(vec![ContentBlock::text(format!(
+            "Closed notebook '{name}' (loadout {loadout}): {stopped}{kept}{board} The next \
+             call to '{name}' starts a fresh namespace."
+        ))])
     }
 
     #[tool(
@@ -2329,9 +2350,15 @@ mod tests {
         fn drop_notebook<'a>(
             &'a self,
             notebook: &'a str,
-        ) -> BoxFuture<'a, Result<bool, ExecError>> {
+        ) -> BoxFuture<'a, Result<crate::exec::Dropped, ExecError>> {
             let existed = self.notebooks.lock().unwrap().remove(notebook).is_some();
-            Box::pin(async move { Ok(existed) })
+            Box::pin(async move {
+                Ok(if existed {
+                    crate::exec::Dropped::Released
+                } else {
+                    crate::exec::Dropped::Absent
+                })
+            })
         }
         fn shutdown(&self, _within: Duration) -> BoxFuture<'_, crate::exec::ShutdownReport> {
             Box::pin(async { crate::exec::ShutdownReport::default() })
@@ -2628,6 +2655,51 @@ mod tests {
             "{}",
             log[0]
         );
+    }
+
+    // --- notebook_close tells the truth about the slot -----------------------
+
+    /// A close whose worker the kernel won't let go of (the reap stalls):
+    /// the result must not claim the slot was freed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_a_notebook_whose_worker_lingers_says_the_slot_is_still_taken() {
+        use crate::exec::{WorkerConfig, WorkerExecutor};
+        use std::os::unix::fs::PermissionsExt;
+        const PRELUDE: &str = include_str!("../tests/common/fake_worker_prelude.py");
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("fake-worker.py");
+        std::fs::write(&script, format!("{PRELUDE}ready()\nserve_runs()\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (stall, stalled) = tokio::sync::watch::channel(true);
+        let mut config = WorkerConfig::new(&script);
+        config.hooks.stall_reap = Some(stalled);
+        config.hooks.reap_timeout = Some(Duration::from_millis(200));
+        let executor = Arc::new(WorkerExecutor::new(config));
+        let server = ScryServer::new(
+            AppState::new(None),
+            executor.clone(),
+            ServerOptions::default(),
+        );
+        executor.create("n").await.unwrap();
+
+        let r = server
+            .close_notebook("n".into(), &CancellationToken::new())
+            .await;
+        let text = text_of(&r);
+        assert!(!text.contains("slot freed"), "{text}");
+        assert!(text.contains("not confirmed"), "{text}");
+        assert!(text.contains("stay reserved"), "{text}");
+        assert_eq!(executor.notebooks(), ["n"], "the name is still reserved");
+
+        stall.send_replace(false);
+        let released = tokio::time::timeout(Duration::from_secs(10), async {
+            while !executor.notebooks().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(released.is_ok(), "released once reaped");
+        executor.shutdown(Duration::from_secs(5)).await;
     }
 
     async fn futures_poll_once<F: std::future::Future + Unpin>(f: &mut F) -> Option<F::Output> {
