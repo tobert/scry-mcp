@@ -480,6 +480,8 @@ pub trait Executor: Send + Sync {
     /// by `within / 2`), then kill and reap every worker. Only confirmed
     /// reaps are reported closed; see [`ShutdownReport`]. Call it while the
     /// runtime is still running. Idempotent: a notebook left abandoned
-    /// stays abandoned in later reports until its worker is reaped.
+    /// stays abandoned in later reports until its worker is reaped. A call
+    /// while another is under way tightens it if its own `within / 2` ends
+    /// sooner, and never loosens it.
     fn shutdown(&self, within: Duration) -> BoxFuture<'_, ShutdownReport>;
 }

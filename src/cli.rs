@@ -300,43 +300,50 @@ impl Runtime {
         self.server.clone()
     }
 
-    /// Stop the gallery (its connections closed and its socket removed),
-    /// then every worker within `within`: running cells are interrupted,
-    /// and a worker that won't stop is killed ([`Executor::shutdown`];
-    /// PR_SET_PDEATHSIG kills any stragglers when we exit). Then wait,
-    /// bounded, for tool calls still in flight. Call it while the tokio
-    /// runtime still runs, so workers are reaped rather than left to the
-    /// kernel.
+    /// Stop the gallery (its connections closed and its socket removed)
+    /// and, at the same time, every worker within `within`: running cells
+    /// are interrupted, and a worker that won't stop is killed
+    /// ([`Executor::shutdown`]; PR_SET_PDEATHSIG kills any stragglers when
+    /// we exit). Concurrently, so Python doesn't keep running while the
+    /// gallery spends its grace period on a connection that won't finish.
+    /// After the workers, wait (bounded) for tool calls still in flight.
+    /// Call it while the tokio runtime still runs, so workers are reaped
+    /// rather than left to the kernel.
     async fn shutdown(mut self, within: Duration) {
-        if let Some(gallery) = self.gallery.take() {
-            gallery.stop().await;
-        }
-        let report = self.executor.shutdown(within).await;
-        if !report.abandoned.is_empty() {
-            tracing::error!(
-                "workers SIGKILLed but not confirmed reaped (stuck in the kernel?): {}",
-                report.abandoned.join(", ")
-            );
-        }
-        if report.unfinished.is_empty() {
-            tracing::info!("stopped {} Python worker(s)", report.closed.len());
-        } else {
-            tracing::error!(
-                "workers still busy after {within:?}: {}; they die with this process",
-                report.unfinished.join(", ")
-            );
-        }
-        let in_flight = self.server.in_flight();
-        in_flight.close();
-        if tokio::time::timeout(IN_FLIGHT_GRACE, in_flight.wait())
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                "{} tool call(s) still running {IN_FLIGHT_GRACE:?} after the workers stopped",
-                in_flight.len()
-            );
-        }
+        let gallery = async {
+            if let Some(gallery) = self.gallery.take() {
+                gallery.stop().await;
+            }
+        };
+        let workers = async {
+            let report = self.executor.shutdown(within).await;
+            if !report.abandoned.is_empty() {
+                tracing::error!(
+                    "workers SIGKILLed but not confirmed reaped (stuck in the kernel?): {}",
+                    report.abandoned.join(", ")
+                );
+            }
+            if report.unfinished.is_empty() {
+                tracing::info!("stopped {} Python worker(s)", report.closed.len());
+            } else {
+                tracing::error!(
+                    "workers still busy after {within:?}: {}; they die with this process",
+                    report.unfinished.join(", ")
+                );
+            }
+            let in_flight = self.server.in_flight();
+            in_flight.close();
+            if tokio::time::timeout(IN_FLIGHT_GRACE, in_flight.wait())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    "{} tool call(s) still running {IN_FLIGHT_GRACE:?} after the workers stopped",
+                    in_flight.len()
+                );
+            }
+        };
+        tokio::join!(gallery, workers);
     }
 }
 

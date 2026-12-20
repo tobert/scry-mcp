@@ -1726,6 +1726,66 @@ async fn shutdown_stops_everything_within_its_bound() {
     assert!(ex.notebooks().is_empty());
 }
 
+/// A second, shorter shutdown tightens a first one still under way: a cell
+/// that survives SIGINT is killed within the second's bound, not the
+/// first's, and the second reports its worker closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shorter_second_shutdown_tightens_the_first() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let mut config = worker_config();
+    config.sandbox = false;
+    config.interrupt_grace = Duration::from_secs(600);
+    let ex = Arc::new(executor(config));
+    run(&ex, "busy", "pass").await;
+    let pid = ex.worker_pid("busy").await.unwrap();
+    let running = Marker::new("sd2-busy");
+    let interrupted = Marker::new("sd2-sigint");
+    // Notes the first shutdown's SIGINT, and keeps running.
+    let stubborn = format!(
+        "import signal\n\
+         signal.signal(signal.SIGINT, lambda *_: {})\n\
+         {}\n\
+         while True: pass",
+        interrupted.touch_py(),
+        running.touch_py()
+    );
+    let busy = {
+        let ex = ex.clone();
+        tokio::spawn(async move { ex.run("busy", RunRequest::new(stubborn, LONG)).await })
+    };
+    running.wait(T).await;
+
+    // Kills by 60 s from now: longer than the watchdog allows.
+    let first = {
+        let ex = ex.clone();
+        tokio::spawn(async move { ex.shutdown(Duration::from_secs(120)).await })
+    };
+    interrupted.wait(T).await;
+    let within = Duration::from_secs(4);
+    let started = Instant::now();
+    let report = bounded("second shutdown", T, ex.shutdown(within)).await;
+    let took = started.elapsed();
+    assert!(
+        took < within + SLACK,
+        "shutdown took {took:?} of {within:?}"
+    );
+    assert!(report.unfinished.is_empty(), "{report:?}");
+    assert_eq!(report.closed, ["busy"], "{report:?}");
+    assert!(!pid_exists(pid), "the worker was reaped");
+    let busy = busy.await.unwrap().unwrap();
+    assert!(
+        matches!(
+            busy.outcome,
+            Outcome::Killed {
+                cause: InterruptCause::Shutdown,
+                ..
+            }
+        ),
+        "{busy:#?}"
+    );
+    bounded("first shutdown", T, first).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_abandons_a_worker_that_is_still_starting() {
     let _wd = Watchdog::new(WATCHDOG);

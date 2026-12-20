@@ -84,8 +84,9 @@ copy until exec, so in-process tests that reopen an archive retry briefly
 
 Both listeners run on `src/http_serve.rs`, our own accept loop (not `axum::serve`): every
 connection task lives in a `JoinSet`, so `stop()` really closes keep-alive and SSE connections
-and `Drop` aborts them. Both verbs stop through one `cli::Runtime::shutdown` (gallery, then
-`Executor::shutdown`, then in-flight tool calls) on success, error and signals; keep `?` out
+and `Drop` aborts them. Both verbs stop through one `cli::Runtime::shutdown` (the gallery and
+`Executor::shutdown` concurrently, then in-flight tool calls; keep them concurrent so Python
+doesn't wait out the gallery's grace) on success, error and signals; keep `?` out
 of the span between `Runtime::start` and it. Cell calls (both tools) hold a per-notebook lease
 (`server::BoardOps`, holders counted under its mutex) from binding and create to publish (and
 the cell log append); the lease moves into every blocking archive write
@@ -166,3 +167,7 @@ reach the network). Cells get `--exec-timeout` seconds (default 30;
 notebooks; `notebook_close` frees a slot (`Executor::drop_notebook` returns `Dropped`; a
 lingering worker keeps the slot, and the result says so).
 
+
+Linux-only for now, by implementation rather than by design (Amy: "leave space for macos").
+OS-specific calls live in the files `docs/porting.md` lists; keep new ones there, behind the
+functions those files already expose.

@@ -408,7 +408,68 @@ async fn raw_http_checks_method_origin_and_host() {
     assert_eq!(elsewhere.status, 404, "MCP lives only at /mcp");
 }
 
+/// A refused request still gets its 403 when the client is still sending
+/// the body as the server answers: the server reads and discards the rest
+/// before closing. A body larger than the socket buffers makes that
+/// certain; `raw_http_checks_method_origin_and_host` used to hit it at
+/// random under load, when its small body (a write of its own) arrived
+/// after the server had answered and closed.
+#[tokio::test]
+async fn a_refused_post_is_answered_while_its_body_is_still_coming() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    let _serve = ServeProcess::start(&socket, &[]).await;
+    // 8 MiB, sent with the head in one write.
+    let big = 8 << 20;
+    let mut request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\n\
+         Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+         Content-Length: {big}\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    request.resize(request.len() + big, b' ');
+    let mut s = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let io = async {
+        s.write_all(&request).await?;
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await?;
+        Ok::<_, std::io::Error>(raw)
+    };
+    let raw = tokio::time::timeout(SERVE_DEADLINE, io)
+        .await
+        .expect("timed out")
+        .expect("the client could send its whole request and read the answer");
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 403 "), "{text}");
+}
+
 // --- socket lifecycle and safety -------------------------------------------------
+
+/// Leave a stale socket file at `path`: bound, never listened on, closed.
+/// (Not a bound-and-dropped listener: a process another test forks in the
+/// meantime holds a copy of every descriptor until it execs, so a dropped
+/// listener can still accept, and serve rightly refuses to replace it.)
+fn stale_socket(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    assert!(bytes.len() < addr.sun_path.len(), "{}", path.display());
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (d, s) in addr.sun_path.iter_mut().zip(bytes) {
+        *d = *s as libc::c_char;
+    }
+    unsafe {
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+        let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        let bound = libc::bind(fd, (&raw const addr).cast(), len);
+        let err = std::io::Error::last_os_error();
+        libc::close(fd);
+        assert_eq!(bound, 0, "bind {}: {err}", path.display());
+    }
+}
 
 fn serve_cmd(socket: &Path) -> Command {
     let mut cmd = scry_command();
@@ -487,7 +548,7 @@ async fn held_lock_blocks_a_second_server() {
     use std::os::fd::AsRawFd;
     let dir = private_dir();
     let socket = dir.path().join("mcp.sock");
-    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    stale_socket(&socket);
     let lock = std::fs::File::create(dir.path().join("mcp.sock.lock")).unwrap();
     assert_eq!(
         unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
@@ -514,7 +575,7 @@ async fn racing_servers_on_a_stale_socket_cannot_both_bind() {
     let _wd = Watchdog::new(WATCHDOG);
     let dir = private_dir();
     let socket = dir.path().join("mcp.sock");
-    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    stale_socket(&socket);
 
     let spawn = || {
         let mut cmd = serve_cmd(&socket);
@@ -591,8 +652,7 @@ async fn stale_socket_is_replaced() {
     let _wd = Watchdog::new(WATCHDOG);
     let dir = private_dir();
     let socket = dir.path().join("mcp.sock");
-    // Bind and drop: the file stays, nothing listens.
-    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    stale_socket(&socket);
     assert!(
         std::fs::symlink_metadata(&socket)
             .unwrap()

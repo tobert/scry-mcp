@@ -6,7 +6,8 @@
 //! in for them. The whole module is `cfg(test)`, so
 //! the shipped binary and the integration tests (which link the crate
 //! built without `cfg(test)`) carry none of it; the tests that use it are
-//! unit tests in `worker_executor/tests.rs`.
+//! unit tests in `worker_executor/tests.rs`. [`Gate`] is also used by the
+//! board-lease tests in `server.rs`.
 
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Condvar, Mutex};

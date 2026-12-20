@@ -481,3 +481,77 @@ async fn a_worker_failing_setup_after_the_fork_keeps_its_name_until_reaped() {
         "{report:?}"
     );
 }
+
+// --- late children with no runtime to reap them on (N2) ------------------------
+
+/// A `sleep 1000` in its own process group, as a stand-in for a worker
+/// forked for a requester that gave up, with a claim on `notebook`.
+fn late_child(
+    rt: &tokio::runtime::Runtime,
+    notebook: &str,
+) -> (Arc<Tasks>, Arc<SpawnClaim>, Child, u32) {
+    let tasks = Arc::new(Tasks::default());
+    let claim = Arc::new(tasks.claim_spawn(notebook));
+    let child = rt.block_on(async {
+        tokio::process::Command::new("sleep")
+            .arg("1000")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sleep")
+    });
+    let pid = child.id().expect("pid");
+    (tasks, claim, child, pid)
+}
+
+/// Killed, it no longer runs (it may stay a zombie: nobody can reap it).
+fn assert_killed(pid: u32) {
+    let end = std::time::Instant::now() + T;
+    while !is_zombie(pid) && pid_exists(pid) {
+        assert!(std::time::Instant::now() < end, "{pid} was never killed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// With no runtime to reap a late child on, its claim must not end with
+/// the child unaccounted for: it is recorded as lingering, so the name
+/// stays reserved (and shutdown reports it abandoned).
+#[test]
+fn a_late_child_with_no_runtime_lingers() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (tasks, claim, child, pid) = late_child(&rt, "late");
+    kill_late_child(child, None, claim);
+    assert!(!tasks.is_spawning("late"), "the claim ended");
+    assert!(
+        tasks.has_lingering("late"),
+        "the claim ended with the child not confirmed reaped and not recorded as lingering"
+    );
+    assert_killed(pid);
+}
+
+/// The same with a runtime that has shut down: spawning the reap on it
+/// drops the task unrun.
+#[test]
+fn a_late_child_on_a_shut_down_runtime_lingers() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (tasks, claim, child, pid) = late_child(&rt, "late");
+    let dead = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let handle = dead.handle().clone();
+    drop(dead);
+    kill_late_child(child, Some(&handle), claim);
+    assert!(!tasks.is_spawning("late"), "the claim ended");
+    assert!(
+        tasks.has_lingering("late"),
+        "the claim ended with the child not confirmed reaped and not recorded as lingering"
+    );
+    assert_killed(pid);
+}
