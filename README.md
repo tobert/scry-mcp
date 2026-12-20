@@ -574,12 +574,14 @@ between calls. The board's last rendered image is kept either way. When a client
 cancels a call, that call's cell gets the same treatment: it is skipped if it was
 still queued, and otherwise interrupted, then killed if it ignores the interrupt.
 A call cancelled while its board's worker is still starting doesn't run; the
-worker finishes starting and the next call uses it. A cancelled cell is
+worker finishes starting and the next call uses it. (A replacement for a dead
+worker, started for the cancelled call, is given up instead; the next call
+starts another and says why the first one died.) A cancelled cell is
 logged once it has been skipped, interrupted or killed, and a call that is
 dropped (its client went away) is treated as cancelled. If the namespace
 changed during a call whose result was never returned (a cancelled cell
-started a new one, or ran in a replacement for a dead worker), the next
-result still says so, and since which cell; an interrupted cell keeps what it
+started a new one, or ran in a replacement for a dead worker, or the call was
+cancelled or dropped after its cell ran), the next result still says so, and since which cell; an interrupted cell keeps what it
 did, so that namespace isn't called empty.
 
 An interrupted cell's result says an interrupt was requested and whether the
