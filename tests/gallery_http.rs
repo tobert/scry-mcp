@@ -19,7 +19,7 @@ use tokio::process::Command;
 const SCRIPTED_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><script>alert(document.cookie)</script><rect width="4" height="4"/></svg>"#;
 
 fn state_with_board(location: GalleryLocation) -> SharedState {
-    let state = AppState::new(Some(location), None);
+    let state = AppState::new(Some(location));
     let now = Utc::now();
     state.boards.try_write().unwrap().insert(
         "demo board".into(),
@@ -32,6 +32,7 @@ fn state_with_board(location: GalleryLocation) -> SharedState {
             alt: String::new(),
             created_at: now,
             updated_at: now,
+            version: 1,
             history: Vec::new(),
         },
     );

@@ -13,6 +13,7 @@ compile_error!(
      pipe2 and sigqueue."
 );
 
+pub mod archive;
 pub mod authority;
 pub mod board;
 pub mod cli;

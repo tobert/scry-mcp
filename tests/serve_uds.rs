@@ -407,6 +407,7 @@ async fn raw_http_checks_method_origin_and_host() {
 fn serve_cmd(socket: &Path) -> Command {
     let mut cmd = Command::new(BIN);
     cmd.arg("serve").arg("--socket").arg(socket);
+    isolate_state_home(&mut cmd, socket);
     cmd
 }
 

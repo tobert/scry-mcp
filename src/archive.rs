@@ -1,0 +1,1217 @@
+//! The archive: every published board version and every cell, kept on disk
+//! in the state dir so they outlive the process.
+//!
+//! Scry archives, agents recall, scry never restores: after a restart the
+//! board store is loaded from here (the gallery and `whiteboard_list` show
+//! archived boards at once), but no Python state comes back. A notebook's
+//! first result in a new interpreter says so and names its cell log.
+//!
+//! Layout of a state dir:
+//!
+//! ```text
+//! <state>/
+//!   format                     "scry-archive 1"
+//!   lock                       flocked for the process lifetime
+//!   boards/<enc(board)>/
+//!     v000001.svg              the published SVG (with <desc> if alt was given)
+//!     v000001.png              its rendering
+//!     v000001.json             metadata; written last, so it commits the version
+//!   notebooks/<enc(notebook)>/
+//!     cells.jsonl              one JSON object per cell, appended
+//! ```
+//!
+//! Durability: files are written to a temporary name, fsynced, and renamed
+//! into place, then the directory is fsynced. A board version's SVG and PNG
+//! are durable before its metadata is written, and a version without
+//! metadata is not loaded. Each cell entry is one `write` of one line on an
+//! `O_APPEND` descriptor, then `fdatasync`; a failed write is truncated
+//! away. A torn last line found at startup (a crash mid-append) is logged
+//! as an error and moved aside into `cells.jsonl.torn-<offset>-<time>`; earlier
+//! entries are untouched. Anything else unreadable stops startup with an
+//! error naming the file: scry won't append to a log it can't read.
+//!
+//! Names on disk ([`encode_name`]) are an injective encoding of the board
+//! or notebook name; the real name is kept in the metadata and checked
+//! against the directory name on load.
+//!
+//! Nothing is ever deleted. To prune, stop scry and delete files yourself.
+
+use crate::board::{Board, Snapshot};
+use crate::exec::{Captured, Outcome};
+use crate::socket::{self, CreateMissing};
+use anyhow::{Context, bail};
+use chrono::{DateTime, Utc};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// The marker file naming the archive format.
+pub const FORMAT_FILE: &str = "format";
+/// Its contents for this version of the layout.
+pub const FORMAT: &str = "scry-archive 1\n";
+/// The lock file, flocked for the process lifetime.
+pub const LOCK_FILE: &str = "lock";
+pub const BOARDS_DIR: &str = "boards";
+pub const NOTEBOOKS_DIR: &str = "notebooks";
+/// A notebook's cell log, in `notebooks/<enc>/`.
+pub const CELL_LOG: &str = "cells.jsonl";
+/// Temporary files start with this; encoded names never do.
+const TMP_PREFIX: &str = ".tmp.";
+/// Earlier versions kept in memory per board (the gallery's history). The
+/// archive keeps them all.
+pub const MEMORY_HISTORY: usize = 50;
+/// Longest encoded name kept whole; longer ones are cut and hashed.
+const MAX_ENCODED: usize = 200;
+/// How much of a cut encoded name is kept before the hash.
+const CUT_ENCODED: usize = 150;
+
+/// The default state dir for `serve` on `socket` (its canonical path):
+/// `$XDG_STATE_HOME/scry/<socket-stem>-<hash8>`, with `$HOME/.local/state`
+/// for an unset or empty `XDG_STATE_HOME` (the XDG default). `hash8` is
+/// the first 8 hex digits of the SHA-256 of the socket path, so sockets
+/// with the same name in different directories get different archives.
+pub fn default_state_dir(
+    xdg_state_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    socket: &Path,
+) -> anyhow::Result<PathBuf> {
+    let base = match xdg_state_home.filter(|d| !d.is_empty()) {
+        Some(dir) => {
+            let dir = Path::new(dir);
+            if !dir.is_absolute() {
+                bail!(
+                    "XDG_STATE_HOME is a relative path ({}); it must be absolute. Pass \
+                     --state-dir PATH instead.",
+                    dir.display()
+                );
+            }
+            dir.to_path_buf()
+        }
+        None => {
+            let Some(home) = home.filter(|h| !h.is_empty()) else {
+                bail!(
+                    "neither XDG_STATE_HOME nor HOME is set, so there is no default state \
+                     dir ($XDG_STATE_HOME/scry/...). Pass --state-dir PATH."
+                );
+            };
+            let home = Path::new(home);
+            if !home.is_absolute() {
+                bail!(
+                    "HOME is a relative path ({}); it must be absolute. Pass --state-dir \
+                     PATH instead.",
+                    home.display()
+                );
+            }
+            home.join(".local").join("state")
+        }
+    };
+    let Some(stem) = socket.file_stem() else {
+        bail!("socket path {} has no file name", socket.display());
+    };
+    let digest = Sha256::digest(socket.as_os_str().as_bytes());
+    let mut dir_name = stem.to_os_string();
+    dir_name.push(format!("-{}", hex(&digest[..4])));
+    Ok(base.join("scry").join(dir_name))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The on-disk name for a board or notebook name. Injective: bytes outside
+/// `[A-Za-z0-9_.-]` (and a leading `.`) become `%XX`, so `%` itself is
+/// always encoded and decoding is unambiguous. An encoding longer than 200
+/// bytes is cut to its first 150 (never inside a `%XX`) followed by `~` and
+/// 32 hex digits of the name's SHA-256; `~` is always encoded otherwise, so
+/// the two forms never meet. The real name is kept in the metadata.
+pub fn encode_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    // Where each encoded atom ends, to cut between atoms.
+    let mut boundaries = Vec::with_capacity(name.len());
+    for (i, b) in name.bytes().enumerate() {
+        match b {
+            b'.' if i == 0 => out.push_str("%2E"),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+        boundaries.push(out.len());
+    }
+    if out.len() <= MAX_ENCODED {
+        return out;
+    }
+    let cut = boundaries
+        .iter()
+        .copied()
+        .take_while(|&end| end <= CUT_ENCODED)
+        .last()
+        .unwrap_or(0);
+    let digest = Sha256::digest(name.as_bytes());
+    format!("{}~{}", &out[..cut], hex(&digest[..16]))
+}
+
+/// The metadata of one board version, `v<N>.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VersionMeta {
+    pub board: String,
+    pub version: u64,
+    pub width: u32,
+    pub height: u32,
+    pub alt: String,
+    /// When the board was first created.
+    pub board_created_at: DateTime<Utc>,
+    pub published_at: DateTime<Utc>,
+    /// The notebook and cell that produced it.
+    pub notebook: String,
+    pub cell: u64,
+}
+
+/// A board version as published, to write.
+pub struct NewVersion<'a> {
+    pub board: &'a str,
+    pub svg: &'a str,
+    pub png: &'a [u8],
+    pub alt: &'a str,
+    pub width: u32,
+    pub height: u32,
+    pub board_created_at: DateTime<Utc>,
+    pub published_at: DateTime<Utc>,
+    pub notebook: &'a str,
+    pub cell: u64,
+}
+
+/// Where a saved version's files are.
+#[derive(Debug, Clone)]
+pub struct SavedVersion {
+    pub version: u64,
+    pub svg: PathBuf,
+    pub png: PathBuf,
+    pub meta: PathBuf,
+}
+
+/// How a cell ended, as logged. The first six are the executor's outcomes.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CellStatus {
+    Ok,
+    /// The cell raised.
+    Error,
+    /// Interrupted (SIGINT) and stopped within the grace period; the
+    /// namespace survived.
+    Interrupted,
+    /// Interrupted, didn't stop, worker killed; the namespace is gone.
+    Killed,
+    /// Killed while still being sent to a worker that had stopped reading:
+    /// the cell never started.
+    NotDelivered,
+    /// The worker exited on its own; the namespace is gone.
+    Crashed,
+    /// The worker broke the protocol and was killed; the cell may have run.
+    WorkerFailed,
+    /// The executor refused or couldn't start the cell (e.g. the worker
+    /// couldn't be restarted). Nothing ran.
+    NotRun,
+    /// The client cancelled the call after the cell was handed to the
+    /// executor. If it had started it was interrupted; its output was not
+    /// captured.
+    Cancelled,
+}
+
+impl CellStatus {
+    pub fn of(outcome: &Outcome) -> Self {
+        match outcome {
+            Outcome::Ok => CellStatus::Ok,
+            Outcome::Error { .. } => CellStatus::Error,
+            Outcome::Interrupted { .. } => CellStatus::Interrupted,
+            Outcome::Killed {
+                delivered: true, ..
+            } => CellStatus::Killed,
+            Outcome::Killed {
+                delivered: false, ..
+            } => CellStatus::NotDelivered,
+            Outcome::Crashed { .. } => CellStatus::Crashed,
+        }
+    }
+}
+
+/// A board version a cell produced.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BoardRef {
+    pub board: String,
+    pub version: u64,
+}
+
+/// One line of a cell log.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CellEntry {
+    /// Numbered from 1 per notebook, continuing across restarts.
+    pub cell: u64,
+    /// `<notebook>#<cell>`, as shown in tool results.
+    pub id: String,
+    pub notebook: String,
+    pub code: String,
+    pub status: CellStatus,
+    /// What went wrong, for anything but `ok`: the traceback, or the
+    /// executor's explanation.
+    pub error: Option<String>,
+    /// The cell ran but its SVG was rejected (malformed XML, render error).
+    pub svg_error: Option<String>,
+    /// Something this cell produced could not be archived.
+    pub archive_error: Option<String>,
+    pub stdout: String,
+    pub stdout_truncated_bytes: u64,
+    pub stderr: String,
+    pub stderr_truncated_bytes: u64,
+    /// The board version this cell published, if any.
+    pub board_version: Option<BoardRef>,
+    /// This cell ran in a namespace with no earlier cells in it: the
+    /// notebook's first cell in this server process, or the first after its
+    /// worker died. Cells from here on rebuild state from scratch.
+    pub new_namespace: bool,
+    /// Why the previous worker died, if this cell's run restarted it.
+    pub restart_reason: Option<String>,
+    pub sandbox: bool,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+    pub duration_ms: u64,
+}
+
+impl CellEntry {
+    pub fn set_output(&mut self, stdout: &Captured, stderr: &Captured) {
+        self.stdout = stdout.text.clone();
+        self.stdout_truncated_bytes = stdout.truncated_bytes;
+        self.stderr = stderr.text.clone();
+        self.stderr_truncated_bytes = stderr.truncated_bytes;
+    }
+}
+
+/// What the archive held for a notebook at startup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NotebookHistory {
+    /// Entries in its cell log.
+    pub cells: u64,
+    /// The highest cell number logged (cells continue from here).
+    pub last_cell: u64,
+}
+
+/// What [`Archive::open`] loaded.
+#[derive(Default)]
+pub struct Loaded {
+    /// Every board with at least one complete version: the latest as
+    /// current, up to [`MEMORY_HISTORY`] earlier ones as history.
+    pub boards: Vec<Board>,
+    pub notebooks: HashMap<String, NotebookHistory>,
+}
+
+/// An open, locked state dir. Writes are blocking: call them from
+/// `spawn_blocking`.
+pub struct Archive {
+    root: PathBuf,
+    /// The state dir, opened for reading (so it can be fsynced).
+    dir: OwnedFd,
+    /// Per board (by encoded name): the highest version number with any file
+    /// on disk. New versions take the next one, so nothing is overwritten.
+    versions: Mutex<HashMap<String, u64>>,
+    _lock: File,
+    /// Tests only: what the first write to reach a point does there.
+    #[cfg(test)]
+    pub(crate) hold: Mutex<Option<(ArchiveHold, Held)>>,
+}
+
+/// What a write does at its [`ArchiveHold`]. Tests only.
+#[cfg(test)]
+pub(crate) enum Held {
+    /// Block until the gate opens.
+    Gate(Arc<crate::exec::hooks::Gate>),
+    /// Panic, as a bug in the writer would.
+    Panic,
+}
+
+/// Where [`Archive::hold`] stops a write. Tests only.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArchiveHold {
+    /// A board version's number is reserved; none of its files is written.
+    SaveVersion,
+    /// The cell log is open; the entry is not yet written.
+    AppendCell,
+}
+
+impl std::fmt::Debug for Archive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Archive").field("root", &self.root).finish()
+    }
+}
+
+/// `O_RDONLY | O_DIRECTORY` open of `name` in `dir`, never following a
+/// symlink.
+fn open_dir_at(dir: &OwnedFd, name: &str) -> rustix::io::Result<OwnedFd> {
+    rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+/// Open subdirectory `name` of `dir`, creating it (0700, then fsyncing
+/// `dir`) if it is missing.
+fn ensure_dir_at(dir: &OwnedFd, name: &str, path: &Path) -> anyhow::Result<OwnedFd> {
+    match open_dir_at(dir, name) {
+        Ok(fd) => Ok(fd),
+        Err(rustix::io::Errno::NOENT) => {
+            match rustix::fs::mkdirat(dir, name, Mode::from_raw_mode(0o700)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("cannot create {}", path.display()));
+                }
+            }
+            rustix::fs::fsync(dir)
+                .with_context(|| format!("cannot fsync the parent of {}", path.display()))?;
+            open_dir_at(dir, name).with_context(|| format!("cannot open {}", path.display()))
+        }
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "cannot open {} (it must be a directory, not a symlink)",
+                path.display()
+            )
+        }),
+    }
+}
+
+/// The names in `dir`, without `.` and `..`.
+fn list_dir(dir: &OwnedFd, path: &Path) -> anyhow::Result<Vec<String>> {
+    let entries = rustix::fs::Dir::read_from(dir)
+        .with_context(|| format!("cannot list {}", path.display()))?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("cannot list {}", path.display()))?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        let Ok(name) = std::str::from_utf8(name) else {
+            tracing::warn!(
+                "ignoring {}/{}: not a name scry writes",
+                path.display(),
+                String::from_utf8_lossy(name)
+            );
+            continue;
+        };
+        names.push(name.to_string());
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Read regular file `name` in `dir`; `None` if it doesn't exist.
+fn read_at(dir: &OwnedFd, name: &str, path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    let fd = match rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("cannot open {}", path.display())),
+    };
+    let st = rustix::fs::fstat(&fd).with_context(|| format!("cannot stat {}", path.display()))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        bail!("{} is not a regular file", path.display());
+    }
+    let mut bytes = Vec::with_capacity(st.st_size as usize);
+    File::from(fd)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    Ok(Some(bytes))
+}
+
+/// Write `bytes` to `name` in `dir` atomically: a temporary file, fsynced,
+/// then renamed over `name`. The caller fsyncs `dir` to make the rename
+/// durable.
+fn write_atomic(dir: &OwnedFd, name: &str, bytes: &[u8], path: &Path) -> anyhow::Result<()> {
+    let tmp = format!("{TMP_PREFIX}{name}");
+    let fd = rustix::fs::openat(
+        dir,
+        tmp.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .with_context(|| format!("cannot create a temporary file for {}", path.display()))?;
+    let mut file = File::from(fd);
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    drop(file);
+    rustix::fs::renameat(dir, tmp.as_str(), dir, name)
+        .with_context(|| format!("cannot move {} into place", path.display()))?;
+    Ok(())
+}
+
+fn fsync_dir(dir: &OwnedFd, path: &Path) -> anyhow::Result<()> {
+    rustix::fs::fsync(dir).with_context(|| format!("cannot fsync directory {}", path.display()))
+}
+
+/// `v000001.svg` → `(1, "svg")`.
+fn parse_version_file(name: &str) -> Option<(u64, &str)> {
+    let rest = name.strip_prefix('v')?;
+    let (num, ext) = rest.split_once('.')?;
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((num.parse().ok()?, ext))
+}
+
+fn version_file(version: u64, ext: &str) -> String {
+    format!("v{version:06}.{ext}")
+}
+
+impl Archive {
+    /// Open the state dir at `path` (created 0700, parents too, if missing),
+    /// lock it, and load what it holds. The path gets the same checks as a
+    /// socket directory: no symlinks or `..`, every ancestor root's or ours
+    /// and not writable by others (unless sticky), the dir itself ours and
+    /// private. A second process on the same dir gets an error naming it.
+    /// An existing directory must be empty or a scry archive.
+    pub fn open(path: &Path) -> anyhow::Result<(Archive, Loaded)> {
+        let root = std::path::absolute(path)
+            .with_context(|| format!("cannot resolve state dir {}", path.display()))?;
+        let pinned = socket::open_private_dir(&root, "state dir", CreateMissing::All)?;
+        let dir = open_dir_at(&pinned, ".")
+            .with_context(|| format!("cannot open state dir {}", root.display()))?;
+        drop(pinned);
+
+        // Refuse a foreign directory before creating anything in it. The
+        // lock file and a partial `format` (a first start that died before
+        // its rename) are ours, not foreign: a racing first start must reach
+        // the lock and get the clear "is using" error.
+        let format_path = root.join(FORMAT_FILE);
+        let partial_format = format!("{TMP_PREFIX}{FORMAT_FILE}");
+        if read_at(&dir, FORMAT_FILE, &format_path)?.is_none() {
+            let foreign: Vec<_> = list_dir(&dir, &root)?
+                .into_iter()
+                .filter(|n| n != LOCK_FILE && *n != partial_format)
+                .collect();
+            if !foreign.is_empty() {
+                bail!(
+                    "state dir {} is not empty and is not a scry archive (it has no {FORMAT_FILE} \
+                     file; it has {}). Use a new or empty directory for --state-dir.",
+                    root.display(),
+                    foreign.join(", ")
+                );
+            }
+        }
+        let lock_path = root.join(LOCK_FILE);
+        let lock =
+            socket::lock_file_at(&dir, OsStr::new(LOCK_FILE), &lock_path, "state dir", || {
+                format!(
+                    "another scry-mcp process is using the state dir {} (its lock {} is held). \
+                     Stop it, or give this one a different --state-dir.",
+                    root.display(),
+                    lock_path.display()
+                )
+            })?;
+        // Under the lock, look again: another process may have set it up
+        // between our check and our lock.
+        match read_at(&dir, FORMAT_FILE, &format_path)? {
+            Some(bytes) if bytes == FORMAT.as_bytes() => {}
+            Some(bytes) => bail!(
+                "state dir {} holds an archive in a format this scry doesn't know ({}: {:?}); \
+                 refusing to touch it",
+                root.display(),
+                format_path.display(),
+                String::from_utf8_lossy(&bytes)
+            ),
+            None => {
+                if list_dir(&dir, &root)?.contains(&partial_format) {
+                    remove_partial(&dir, &partial_format, &root)?;
+                }
+                write_atomic(&dir, FORMAT_FILE, FORMAT.as_bytes(), &format_path)?;
+                fsync_dir(&dir, &root)?;
+                tracing::info!("created a new archive in {}", root.display());
+            }
+        }
+        // Leftovers at the top level are partial writes too.
+        for name in list_dir(&dir, &root)? {
+            if name.starts_with(TMP_PREFIX) {
+                remove_partial(&dir, &name, &root)?;
+            }
+        }
+        let archive = Archive {
+            root,
+            dir,
+            versions: Mutex::new(HashMap::new()),
+            _lock: lock,
+            #[cfg(test)]
+            hold: Mutex::new(None),
+        };
+        let boards = archive.load_boards()?;
+        let notebooks = archive.load_notebooks()?;
+        Ok((archive, Loaded { boards, notebooks }))
+    }
+
+    /// Tests only: the first write to reach `at` does what the hold says.
+    #[cfg(test)]
+    fn hold(&self, at: ArchiveHold) {
+        let held = {
+            let mut hold = self.hold.lock().unwrap();
+            match &*hold {
+                Some((point, _)) if *point == at => hold.take().map(|(_, held)| held),
+                _ => None,
+            }
+        };
+        match held {
+            Some(Held::Gate(gate)) => gate.pass(),
+            Some(Held::Panic) => panic!("test hold: the archive writer panics at {at:?}"),
+            None => {}
+        }
+    }
+
+    /// The state dir.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Where notebook `name`'s cell log is (or will be).
+    pub fn cell_log_path(&self, notebook: &str) -> PathBuf {
+        self.root
+            .join(NOTEBOOKS_DIR)
+            .join(encode_name(notebook))
+            .join(CELL_LOG)
+    }
+
+    /// Where board `name`'s versions are (or will be).
+    pub fn board_dir_path(&self, board: &str) -> PathBuf {
+        self.root.join(BOARDS_DIR).join(encode_name(board))
+    }
+
+    /// Durably save a new version of a board; returns its number and paths.
+    /// The SVG and PNG are durable before the metadata that commits them is
+    /// written.
+    pub fn save_board_version(&self, v: &NewVersion<'_>) -> anyhow::Result<SavedVersion> {
+        let enc = encode_name(v.board);
+        let boards_path = self.root.join(BOARDS_DIR);
+        let board_path = boards_path.join(&enc);
+        let boards = ensure_dir_at(&self.dir, BOARDS_DIR, &boards_path)?;
+        let dir = ensure_dir_at(&boards, &enc, &board_path)?;
+        // Reserve the number first: a failed write leaves files we must
+        // never overwrite or mistake for this version.
+        let version = {
+            let mut versions = self.versions.lock().unwrap();
+            let v = versions.entry(enc.clone()).or_insert(0);
+            *v += 1;
+            *v
+        };
+        #[cfg(test)]
+        self.hold(ArchiveHold::SaveVersion);
+        let (svg_name, png_name, meta_name) = (
+            version_file(version, "svg"),
+            version_file(version, "png"),
+            version_file(version, "json"),
+        );
+        let saved = SavedVersion {
+            version,
+            svg: board_path.join(&svg_name),
+            png: board_path.join(&png_name),
+            meta: board_path.join(&meta_name),
+        };
+        write_atomic(&dir, &svg_name, v.svg.as_bytes(), &saved.svg)?;
+        write_atomic(&dir, &png_name, v.png, &saved.png)?;
+        fsync_dir(&dir, &board_path)?;
+        let meta = VersionMeta {
+            board: v.board.to_string(),
+            version,
+            width: v.width,
+            height: v.height,
+            alt: v.alt.to_string(),
+            board_created_at: v.board_created_at,
+            published_at: v.published_at,
+            notebook: v.notebook.to_string(),
+            cell: v.cell,
+        };
+        let mut json = serde_json::to_vec_pretty(&meta).expect("version metadata serializes");
+        json.push(b'\n');
+        write_atomic(&dir, &meta_name, &json, &saved.meta)?;
+        fsync_dir(&dir, &board_path)?;
+        Ok(saved)
+    }
+
+    /// Durably append `entry` to its notebook's cell log: one `write` of one
+    /// line on an `O_APPEND` descriptor, then `fdatasync`. If either fails,
+    /// the log is truncated back to where it was. Returns the log's path.
+    pub fn append_cell(&self, entry: &CellEntry) -> anyhow::Result<PathBuf> {
+        let enc = encode_name(&entry.notebook);
+        let notebooks_path = self.root.join(NOTEBOOKS_DIR);
+        let nb_path = notebooks_path.join(&enc);
+        let log_path = nb_path.join(CELL_LOG);
+        let notebooks = ensure_dir_at(&self.dir, NOTEBOOKS_DIR, &notebooks_path)?;
+        let dir = ensure_dir_at(&notebooks, &enc, &nb_path)?;
+        let flags = OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = match rustix::fs::openat(&dir, CELL_LOG, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => {
+                let fd = rustix::fs::openat(
+                    &dir,
+                    CELL_LOG,
+                    flags | OFlags::CREATE | OFlags::EXCL,
+                    Mode::from_raw_mode(0o600),
+                )
+                .with_context(|| format!("cannot create {}", log_path.display()))?;
+                // The new name is durable before any entry is written to
+                // it, whatever happens to this append.
+                fsync_dir(&dir, &nb_path)?;
+                fd
+            }
+            Err(e) => return Err(e).with_context(|| format!("cannot open {}", log_path.display())),
+        };
+        let st = rustix::fs::fstat(&fd)
+            .with_context(|| format!("cannot stat {}", log_path.display()))?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            bail!("{} is not a regular file", log_path.display());
+        }
+        let before = st.st_size as u64;
+        let mut line = serde_json::to_vec(entry).expect("cell entries serialize");
+        line.push(b'\n');
+        let mut file = File::from(fd);
+        #[cfg(test)]
+        self.hold(ArchiveHold::AppendCell);
+        if let Err(e) = file.write_all(&line).and_then(|()| file.sync_data()) {
+            // Don't leave a partial line for the next entry to run into.
+            let undo = rustix::fs::ftruncate(&file, before).and_then(|()| rustix::fs::fsync(&file));
+            return Err(e).with_context(|| {
+                format!(
+                    "cannot append cell {} to {}{}",
+                    entry.id,
+                    log_path.display(),
+                    match undo {
+                        Ok(()) => String::new(),
+                        Err(u) => format!(
+                            " (and truncating the partial line away failed too: {u}; the \
+                             next start will set it aside)"
+                        ),
+                    }
+                )
+            });
+        }
+        Ok(log_path)
+    }
+
+    fn load_boards(&self) -> anyhow::Result<Vec<Board>> {
+        let boards_path = self.root.join(BOARDS_DIR);
+        let boards_dir = ensure_dir_at(&self.dir, BOARDS_DIR, &boards_path)?;
+        let mut boards = Vec::new();
+        let mut versions = self.versions.lock().unwrap();
+        for enc in list_dir(&boards_dir, &boards_path)? {
+            let board_path = boards_path.join(&enc);
+            let dir = open_dir_at(&boards_dir, &enc).with_context(|| {
+                format!(
+                    "cannot open {} (entries in {} must be directories)",
+                    board_path.display(),
+                    boards_path.display()
+                )
+            })?;
+            // version -> extensions present
+            let mut files: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+            for name in list_dir(&dir, &board_path)? {
+                if name.starts_with(TMP_PREFIX) {
+                    remove_partial(&dir, &name, &board_path)?;
+                    continue;
+                }
+                match parse_version_file(&name) {
+                    Some((n, ext)) => files.entry(n).or_default().push(ext.to_string()),
+                    None => tracing::warn!(
+                        "ignoring {}: not a file scry writes",
+                        board_path.join(&name).display()
+                    ),
+                }
+            }
+            let max_file = files.keys().next_back().copied().unwrap_or(0);
+            versions.insert(enc.clone(), max_file);
+            if let Some(board) = load_board(&dir, &enc, &board_path, &files)? {
+                boards.push(board);
+            }
+        }
+        boards.sort_by_key(|b| b.created_at);
+        Ok(boards)
+    }
+
+    fn load_notebooks(&self) -> anyhow::Result<HashMap<String, NotebookHistory>> {
+        let notebooks_path = self.root.join(NOTEBOOKS_DIR);
+        let notebooks_dir = ensure_dir_at(&self.dir, NOTEBOOKS_DIR, &notebooks_path)?;
+        let mut out = HashMap::new();
+        for enc in list_dir(&notebooks_dir, &notebooks_path)? {
+            let nb_path = notebooks_path.join(&enc);
+            let dir = open_dir_at(&notebooks_dir, &enc).with_context(|| {
+                format!(
+                    "cannot open {} (entries in {} must be directories)",
+                    nb_path.display(),
+                    notebooks_path.display()
+                )
+            })?;
+            for name in list_dir(&dir, &nb_path)? {
+                if name.starts_with(TMP_PREFIX) {
+                    remove_partial(&dir, &name, &nb_path)?;
+                }
+            }
+            if let Some((name, history)) = scan_cell_log(&dir, &enc, &nb_path)? {
+                out.insert(name, history);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A leftover temporary file is a write that never completed (it was never
+/// renamed into place): remove it, loudly.
+fn remove_partial(dir: &OwnedFd, name: &str, dir_path: &Path) -> anyhow::Result<()> {
+    let path = dir_path.join(name);
+    tracing::warn!(
+        "removing {}: an incomplete write from an earlier run",
+        path.display()
+    );
+    rustix::fs::unlinkat(dir, name, AtFlags::empty())
+        .with_context(|| format!("cannot remove {}", path.display()))
+}
+
+/// A version read back: its metadata, SVG and PNG.
+type LoadedVersion = (VersionMeta, Arc<str>, Arc<[u8]>);
+
+/// A complete version: its metadata (checked against the directory and file
+/// names) and data.
+fn read_version(
+    dir: &OwnedFd,
+    enc: &str,
+    board_path: &Path,
+    version: u64,
+) -> anyhow::Result<Option<LoadedVersion>> {
+    let meta_name = version_file(version, "json");
+    let meta_path = board_path.join(&meta_name);
+    let Some(meta) = read_at(dir, &meta_name, &meta_path)? else {
+        return Ok(None);
+    };
+    // Written atomically: if it doesn't parse, something other than scry
+    // changed it.
+    let meta: VersionMeta = serde_json::from_slice(&meta).with_context(|| {
+        format!(
+            "{} is not valid board version metadata; refusing to guess. Fix or remove it.",
+            meta_path.display()
+        )
+    })?;
+    if meta.version != version {
+        bail!(
+            "{} says it is version {}; refusing to guess which is right",
+            meta_path.display(),
+            meta.version
+        );
+    }
+    if encode_name(&meta.board) != enc {
+        bail!(
+            "{} names board {:?}, which belongs in {}, not {}; refusing to load two \
+             directories for one board",
+            meta_path.display(),
+            meta.board,
+            encode_name(&meta.board),
+            enc
+        );
+    }
+    let svg_name = version_file(version, "svg");
+    let png_name = version_file(version, "png");
+    let svg = read_at(dir, &svg_name, &board_path.join(&svg_name))?;
+    let png = read_at(dir, &png_name, &board_path.join(&png_name))?;
+    let (Some(svg), Some(png)) = (svg, png) else {
+        tracing::warn!(
+            "skipping {}: its SVG or PNG is missing (pruned by hand?)",
+            meta_path.display()
+        );
+        return Ok(None);
+    };
+    let svg = String::from_utf8(svg)
+        .with_context(|| format!("{} is not UTF-8", board_path.join(&svg_name).display()))?;
+    Ok(Some((meta, Arc::from(svg), Arc::from(png))))
+}
+
+fn load_board(
+    dir: &OwnedFd,
+    enc: &str,
+    board_path: &Path,
+    files: &BTreeMap<u64, Vec<String>>,
+) -> anyhow::Result<Option<Board>> {
+    let mut found = Vec::new();
+    for (&version, exts) in files.iter().rev() {
+        if !exts.iter().any(|e| e == "json") {
+            tracing::warn!(
+                "{}: version {version} has no metadata (an interrupted write); not loading it",
+                board_path.display()
+            );
+            continue;
+        }
+        if let Some(v) = read_version(dir, enc, board_path, version)? {
+            found.push(v);
+            if found.len() > MEMORY_HISTORY {
+                break;
+            }
+        }
+    }
+    let mut found = found.into_iter();
+    let Some((latest, svg, png)) = found.next() else {
+        return Ok(None);
+    };
+    let mut history: Vec<Snapshot> = found
+        .map(|(meta, svg, png)| Snapshot {
+            svg,
+            png,
+            alt: meta.alt,
+            timestamp: meta.published_at,
+            version: meta.version,
+        })
+        .collect();
+    history.reverse();
+    Ok(Some(Board {
+        name: latest.board,
+        width: latest.width,
+        height: latest.height,
+        svg,
+        png,
+        alt: latest.alt,
+        created_at: latest.board_created_at,
+        updated_at: latest.published_at,
+        version: latest.version,
+        history,
+    }))
+}
+
+/// Read a cell log: every complete line must be a cell entry for the same
+/// notebook (the one `enc` encodes), numbered in increasing order. A torn
+/// last line (no newline: a crash mid-append) is completed if it is a whole
+/// entry, and otherwise moved aside to `cells.jsonl.torn-<offset>` and
+/// truncated away, with an error logged either way.
+fn scan_cell_log(
+    dir: &OwnedFd,
+    enc: &str,
+    nb_path: &Path,
+) -> anyhow::Result<Option<(String, NotebookHistory)>> {
+    let log_path = nb_path.join(CELL_LOG);
+    let fd = match rustix::fs::openat(
+        dir,
+        CELL_LOG,
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("cannot open {}", log_path.display())),
+    };
+    let st =
+        rustix::fs::fstat(&fd).with_context(|| format!("cannot stat {}", log_path.display()))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        bail!("{} is not a regular file", log_path.display());
+    }
+    let mut file = File::from(fd);
+    let mut reader = BufReader::new(&mut file);
+    let mut history = NotebookHistory::default();
+    let mut name: Option<String> = None;
+    let mut offset: u64 = 0;
+    let mut line_no = 0u64;
+    let mut line = Vec::new();
+    let mut torn: Option<Vec<u8>> = None;
+    loop {
+        line.clear();
+        let n = reader
+            .read_until(b'\n', &mut line)
+            .with_context(|| format!("cannot read {}", log_path.display()))?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        if line.last() != Some(&b'\n') {
+            torn = Some(std::mem::take(&mut line));
+            break;
+        }
+        let entry =
+            parse_entry(&line[..line.len() - 1], enc, &mut name, &history).with_context(|| {
+                format!(
+                    "{} line {line_no} (byte {offset}): scry won't append to a log it can't \
+                     read. Fix or move the file, then start scry again",
+                    log_path.display()
+                )
+            })?;
+        history.cells += 1;
+        history.last_cell = entry;
+        offset += n as u64;
+    }
+    drop(reader);
+    if let Some(tail) = torn {
+        let mut tail_name = name.clone();
+        match parse_entry(&tail, enc, &mut tail_name, &history) {
+            Ok(cell) => {
+                // A whole entry whose newline didn't make it: complete it.
+                tracing::error!(
+                    "{} ended without a newline after cell {cell} (a crash mid-append); \
+                     completing the line",
+                    log_path.display()
+                );
+                file.seek(SeekFrom::End(0))
+                    .and_then(|_| file.write_all(b"\n"))
+                    .and_then(|()| file.sync_data())
+                    .with_context(|| format!("cannot repair {}", log_path.display()))?;
+                name = tail_name;
+                history.cells += 1;
+                history.last_cell = cell;
+            }
+            Err(why) => {
+                // Unique, so an earlier set-aside fragment is never replaced.
+                let stamp = Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
+                let aside = format!("{CELL_LOG}.torn-{offset}-{stamp}");
+                let aside_path = nb_path.join(&aside);
+                tracing::error!(
+                    "{} ends with a torn line at byte {offset} ({} bytes, {why:#}): a crash \
+                     mid-append. Moving it to {} and truncating the log there; the {} entries \
+                     before it are intact.",
+                    log_path.display(),
+                    tail.len(),
+                    aside_path.display(),
+                    history.cells
+                );
+                write_atomic(dir, &aside, &tail, &aside_path)?;
+                fsync_dir(dir, nb_path)?;
+                rustix::fs::ftruncate(&file, offset)
+                    .and_then(|()| rustix::fs::fsync(&file))
+                    .with_context(|| format!("cannot truncate {}", log_path.display()))?;
+            }
+        }
+    }
+    Ok(name.map(|n| (n, history)))
+}
+
+/// Parse and check one log line; returns its cell number.
+fn parse_entry(
+    line: &[u8],
+    enc: &str,
+    name: &mut Option<String>,
+    history: &NotebookHistory,
+) -> anyhow::Result<u64> {
+    let entry: CellEntry = serde_json::from_slice(line).context("not a valid cell entry")?;
+    if encode_name(&entry.notebook) != enc {
+        bail!(
+            "the entry is for notebook {:?}, whose log belongs in {}",
+            entry.notebook,
+            encode_name(&entry.notebook)
+        );
+    }
+    if let Some(n) = name
+        && *n != entry.notebook
+    {
+        bail!(
+            "the entry is for notebook {:?}, earlier ones for {n:?}",
+            entry.notebook
+        );
+    }
+    if entry.cell <= history.last_cell {
+        bail!(
+            "cell {} comes after cell {}; cell numbers must increase",
+            entry.cell,
+            history.last_cell
+        );
+    }
+    *name = Some(entry.notebook);
+    Ok(entry.cell)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn default_state_dir_uses_xdg_state_home_and_a_path_hash() {
+        let a = default_state_dir(
+            Some(OsStr::new("/st")),
+            Some(OsStr::new("/home/u")),
+            Path::new("/run/user/1/scry/mcp.sock"),
+        )
+        .unwrap();
+        let name = a.file_name().unwrap().to_str().unwrap();
+        assert_eq!(a.parent().unwrap(), Path::new("/st/scry"));
+        assert!(name.starts_with("mcp-"), "{name}");
+        assert_eq!(name.len(), "mcp-".len() + 8, "{name}");
+        assert!(name[4..].bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+        // Same stem, other directory: another archive.
+        let b = default_state_dir(
+            Some(OsStr::new("/st")),
+            None,
+            Path::new("/run/user/1/other/mcp.sock"),
+        )
+        .unwrap();
+        assert_ne!(a, b);
+        assert!(b.file_name().unwrap().to_str().unwrap().starts_with("mcp-"));
+    }
+
+    #[test]
+    fn default_state_dir_falls_back_to_home_per_xdg_and_errors_without_it() {
+        for unset in [None, Some(OsStr::new(""))] {
+            let d = default_state_dir(
+                unset,
+                Some(OsStr::new("/home/u")),
+                Path::new("/r/team.sock"),
+            )
+            .unwrap();
+            assert!(
+                d.starts_with("/home/u/.local/state/scry/"),
+                "{}",
+                d.display()
+            );
+            assert!(
+                d.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("team-"),
+                "{}",
+                d.display()
+            );
+            let err = default_state_dir(unset, None, Path::new("/r/team.sock"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("--state-dir"), "{err}");
+            let err = default_state_dir(unset, Some(OsStr::new("")), Path::new("/r/t.sock"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("HOME"), "{err}");
+        }
+        let err = default_state_dir(Some(OsStr::new("rel")), None, Path::new("/r/t.sock"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("relative"), "{err}");
+    }
+
+    fn decode(enc: &str) -> String {
+        let b = enc.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' {
+                out.push(u8::from_str_radix(&enc[i + 1..i + 3], 16).unwrap());
+                i += 3;
+            } else {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn names_that_used_to_collide_stay_distinct() {
+        // The old sanitize_filename mapped all of these to "a_b".
+        let names = [
+            "a b", "a_b", "a?b", "a@b", "a%5Fb", "a%b", "a~b", "a\u{e9}b",
+        ];
+        let encoded: Vec<_> = names.iter().map(|n| encode_name(n)).collect();
+        let mut unique = encoded.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len(), "{encoded:?}");
+        for (n, e) in names.iter().zip(&encoded) {
+            assert_eq!(&decode(e), n, "round trip of {n:?} via {e}");
+            assert!(
+                e.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"%_.-".contains(&b)),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn weird_names_round_trip_and_are_safe_path_components() {
+        for n in [
+            "hello",
+            "my-board_1.0",
+            "x.",
+            "a..b",
+            "spaces in it",
+            "日本語のボード",
+            "emoji 🎨",
+            "back\\slash",
+            "tab\there",
+            "%41",
+        ] {
+            let e = encode_name(n);
+            assert_eq!(decode(&e), n, "{e}");
+            assert!(!e.starts_with('.'), "{e}");
+            assert!(!e.contains('/'), "{e}");
+            assert!(e.len() <= 255, "{e}");
+        }
+        // A leading dot is encoded: no hidden files, no "." or "..".
+        assert_eq!(encode_name(".x"), "%2Ex");
+        assert_eq!(encode_name("x.y"), "x.y");
+    }
+
+    #[test]
+    fn long_names_get_a_hash_and_stay_distinct() {
+        let a = "界".repeat(42); // 126 bytes, 378 encoded
+        let b = format!("{}x", "界".repeat(42));
+        let (ea, eb) = (encode_name(&a), encode_name(&b));
+        assert_ne!(ea, eb);
+        for e in [&ea, &eb] {
+            assert!(e.len() <= MAX_ENCODED, "{e}");
+            let (prefix, hash) = e.split_once('~').expect("long form has ~");
+            assert_eq!(hash.len(), 32);
+            assert!(prefix.len() <= CUT_ENCODED);
+            // Never cut inside a %XX.
+            for (i, _) in prefix.match_indices('%') {
+                assert!(i + 3 <= prefix.len(), "cut inside %XX: {prefix}");
+            }
+        }
+        // A short name can't produce the long form.
+        assert!(!encode_name("a~b").contains('~'));
+    }
+
+    #[test]
+    fn version_file_names() {
+        assert_eq!(version_file(7, "svg"), "v000007.svg");
+        assert_eq!(parse_version_file("v000007.svg"), Some((7, "svg")));
+        assert_eq!(
+            parse_version_file("v1234567.json"),
+            Some((1_234_567, "json"))
+        );
+        assert_eq!(parse_version_file("vx.svg"), None);
+        assert_eq!(parse_version_file("v.svg"), None);
+        assert_eq!(parse_version_file("notes.txt"), None);
+    }
+
+    #[test]
+    fn statuses_follow_the_executor() {
+        use crate::exec::InterruptCause;
+        use std::time::Duration;
+        let killed = |delivered| Outcome::Killed {
+            cause: InterruptCause::Request,
+            grace: Duration::from_secs(1),
+            delivered,
+        };
+        assert_eq!(CellStatus::of(&Outcome::Ok), CellStatus::Ok);
+        assert_eq!(
+            CellStatus::of(&Outcome::Error {
+                traceback: "x".into()
+            }),
+            CellStatus::Error
+        );
+        assert_eq!(CellStatus::of(&killed(true)), CellStatus::Killed);
+        assert_eq!(CellStatus::of(&killed(false)), CellStatus::NotDelivered);
+        assert_eq!(
+            CellStatus::of(&Outcome::Crashed { status: "x".into() }),
+            CellStatus::Crashed
+        );
+        assert_eq!(
+            serde_json::to_value(CellStatus::NotDelivered).unwrap(),
+            "not_delivered"
+        );
+    }
+}

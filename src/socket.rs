@@ -183,7 +183,7 @@ pub async fn bind_private(path: &Path, what: &str) -> anyhow::Result<PrivateSock
         );
     }
 
-    let dir = open_socket_dir(parent, what)?;
+    let dir = open_private_dir(parent, what, CreateMissing::Last)?;
     let lock = lock_in(&dir, &name, &path, what)?;
     clear_stale(&dir, &name, &path, what).await?;
 
@@ -275,9 +275,30 @@ fn lock_in(dir: &OwnedFd, name: &OsStr, path: &Path, what: &str) -> anyhow::Resu
     let mut lock_path = path.as_os_str().to_owned();
     lock_path.push(".lock");
     let lock_path = PathBuf::from(lock_path);
+    lock_file_at(dir, &lock_name, &lock_path, what, || {
+        format!(
+            "another scry-mcp process is already serving (or starting on) {}: its lock \
+             {} is held. Stop it, or use a different path for the {what}.",
+            path.display(),
+            lock_path.display()
+        )
+    })
+}
+
+/// Open (creating 0600) the regular file `lock_name` in `dir` and take an
+/// exclusive, non-blocking `flock` on it, held as long as the returned file
+/// is open. `lock_path` names it in errors; `held` is the error when another
+/// process holds it.
+pub fn lock_file_at(
+    dir: &OwnedFd,
+    lock_name: &OsStr,
+    lock_path: &Path,
+    what: &str,
+    held: impl FnOnce() -> String,
+) -> anyhow::Result<fs::File> {
     let fd = rustix::fs::openat(
         dir,
-        lock_name.as_os_str(),
+        lock_name,
         OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o600),
     )
@@ -292,21 +313,27 @@ fn lock_in(dir: &OwnedFd, name: &OsStr, path: &Path, what: &str) -> anyhow::Resu
     }
     match rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(fs::File::from(fd)),
-        Err(rustix::io::Errno::WOULDBLOCK) => bail!(
-            "another scry-mcp process is already serving (or starting on) {}: its lock \
-             {} is held. Stop it, or use a different path for the {what}.",
-            path.display(),
-            lock_path.display()
-        ),
+        Err(rustix::io::Errno::WOULDBLOCK) => bail!("{}", held()),
         Err(e) => Err(e).with_context(|| format!("cannot lock {}", lock_path.display())),
     }
 }
 
+/// Which missing directories [`open_private_dir`] may create (0700).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateMissing {
+    /// Only the last one; its parent must exist (socket directories).
+    Last,
+    /// Any missing ones, like `mkdir -p` (the XDG state directory, whose
+    /// parents may not exist yet on a fresh account).
+    All,
+}
+
 /// Walk `dir` from `/` without following symlinks, checking every directory
-/// on the way ([`check_ancestor`]); create the last one 0700 if it is
-/// missing; check it is ours and private ([`check_parent_dir`]). Returns an
-/// `O_PATH` descriptor of it.
-fn open_socket_dir(dir: &Path, what: &str) -> anyhow::Result<OwnedFd> {
+/// on the way ([`check_ancestor`]); create missing ones 0700 as `create`
+/// allows; check the last is ours and private ([`check_parent_dir`]).
+/// Returns an `O_PATH` descriptor of it. `what` names the user of the
+/// directory in errors ("MCP socket", "state dir").
+pub fn open_private_dir(dir: &Path, what: &str, create: CreateMissing) -> anyhow::Result<OwnedFd> {
     let mut components = Vec::new();
     for c in dir.components() {
         match c {
@@ -326,25 +353,51 @@ fn open_socket_dir(dir: &Path, what: &str) -> anyhow::Result<OwnedFd> {
         rustix::fs::open("/", flags | OFlags::DIRECTORY, Mode::empty()).context("cannot open /")?;
     let st = rustix::fs::fstat(&fd).context("cannot stat /")?;
     if components.is_empty() {
-        // The socket goes directly in `/`: it is the socket's directory.
-        check_parent_dir(&here, true, st.st_uid, st.st_mode, euid())?;
+        // The directory is `/` itself: it gets the private-directory rules,
+        // not only the ancestor ones.
+        check_parent_dir(&here, true, st.st_uid, st.st_mode, euid(), what)?;
         return Ok(fd);
     }
-    let mut shared_sticky = check_ancestor(&here, st.st_uid, st.st_mode, euid(), false)?;
+    let mut shared_sticky = check_ancestor(&here, st.st_uid, st.st_mode, euid(), false, what)?;
     let last = components.len() - 1;
     for (i, name) in components.into_iter().enumerate() {
         here.push(name);
-        let is_socket_dir = i == last;
+        let is_last = i == last;
         let next = match rustix::fs::openat(&fd, name, flags, Mode::empty()) {
             Ok(next) => next,
-            Err(rustix::io::Errno::NOENT) if is_socket_dir => {
-                rustix::fs::mkdirat(&fd, name, Mode::from_raw_mode(0o700)).with_context(|| {
-                    format!(
-                        "cannot create the {what} directory {} (its parent must exist)",
-                        here.display()
-                    )
-                })?;
-                tracing::info!("created {} (mode 0700) for the {what}", here.display());
+            Err(rustix::io::Errno::NOENT) if is_last || create == CreateMissing::All => {
+                match rustix::fs::mkdirat(&fd, name, Mode::from_raw_mode(0o700)) {
+                    Ok(()) => {
+                        tracing::info!("created {} (mode 0700) for the {what}", here.display());
+                        // Make the new entry durable: what is written inside
+                        // must not vanish with its directory after a crash.
+                        let parent = here.parent().unwrap_or(Path::new("/"));
+                        rustix::fs::openat(
+                            &fd,
+                            ".",
+                            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                            Mode::empty(),
+                        )
+                        .and_then(rustix::fs::fsync)
+                        .with_context(|| format!("cannot fsync {}", parent.display()))?;
+                    }
+                    // Someone (another scry starting) made it first: the
+                    // checks below apply to it all the same.
+                    Err(rustix::io::Errno::EXIST) => {}
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "cannot create the {what} directory {}{}",
+                                here.display(),
+                                if create == CreateMissing::Last {
+                                    " (its parent must exist)"
+                                } else {
+                                    ""
+                                }
+                            )
+                        });
+                    }
+                }
                 rustix::fs::openat(&fd, name, flags, Mode::empty())
                     .with_context(|| format!("cannot open {}", here.display()))?
             }
@@ -367,30 +420,32 @@ fn open_socket_dir(dir: &Path, what: &str) -> anyhow::Result<OwnedFd> {
             ),
             _ => bail!("{} is not a directory", here.display()),
         }
-        if is_socket_dir {
-            check_parent_dir(&here, true, st.st_uid, st.st_mode, euid())?;
+        if is_last {
+            check_parent_dir(&here, true, st.st_uid, st.st_mode, euid(), what)?;
         } else {
-            shared_sticky = check_ancestor(&here, st.st_uid, st.st_mode, euid(), shared_sticky)?;
+            shared_sticky =
+                check_ancestor(&here, st.st_uid, st.st_mode, euid(), shared_sticky, what)?;
         }
         fd = next;
     }
     Ok(fd)
 }
 
-/// The rules for a directory on the way to a socket's directory, as a pure
-/// function so they can be tested without chown. `in_shared_sticky`: its
-/// parent is sticky and writable by others. Returns whether `dir` itself is
-/// a shared sticky directory.
+/// The rules for a directory on the way to a private directory (a socket's,
+/// or the state dir), as a pure function so they can be tested without
+/// chown. `in_shared_sticky`: its parent is sticky and writable by others.
+/// Returns whether `dir` itself is a shared sticky directory.
 pub fn check_ancestor(
     dir: &Path,
     owner: u32,
     mode: u32,
     euid: u32,
     in_shared_sticky: bool,
+    what: &str,
 ) -> anyhow::Result<bool> {
     if owner != 0 && owner != euid {
         bail!(
-            "refusing the socket path: {} is owned by uid {owner}, who could rename or \
+            "refusing the {what} path: {} is owned by uid {owner}, who could rename or \
              replace what is beneath it. Every directory on the path must be owned by root \
              or by this user (euid {euid}).",
             dir.display()
@@ -398,7 +453,7 @@ pub fn check_ancestor(
     }
     if in_shared_sticky && owner != euid {
         bail!(
-            "refusing the socket path: {} is inside a shared sticky directory but is owned \
+            "refusing the {what} path: {} is inside a shared sticky directory but is owned \
              by uid {owner}, not by this user (euid {euid}). Use a directory of your own.",
             dir.display()
         );
@@ -407,7 +462,7 @@ pub fn check_ancestor(
     let sticky = mode & 0o1000 != 0;
     if shared && !sticky {
         bail!(
-            "refusing the socket path: {} is writable by group or others (mode {:04o}) and \
+            "refusing the {what} path: {} is writable by group or others (mode {:04o}) and \
              not sticky, so another user could replace what is beneath it.",
             dir.display(),
             mode & 0o7777
@@ -416,30 +471,32 @@ pub fn check_ancestor(
     Ok(shared && sticky)
 }
 
-/// The ownership and mode rules for a socket's own directory, as a pure
-/// function so they can be tested without chown.
+/// The ownership and mode rules for a private directory (a socket's own
+/// directory, or the state dir), as a pure function so they can be tested
+/// without chown.
 pub fn check_parent_dir(
     dir: &Path,
     is_dir: bool,
     owner: u32,
     mode: u32,
     euid: u32,
+    what: &str,
 ) -> anyhow::Result<()> {
     if !is_dir {
         bail!("{} is not a directory", dir.display());
     }
     if owner != euid {
         bail!(
-            "refusing to put a socket in {}: it is owned by uid {owner}, not by this \
+            "refusing to use {} for the {what}: it is owned by uid {owner}, not by this \
              process (euid {euid}). Use a directory you own, mode 0700.",
             dir.display()
         );
     }
     if mode & 0o022 != 0 {
         bail!(
-            "refusing to put a socket in {}: it is writable by group or others (mode {:04o}), \
-             so another user could replace the socket. Use a directory only you can write \
-             to (chmod 0700).",
+            "refusing to use {} for the {what}: it is writable by group or others (mode \
+             {:04o}), so another user could replace what is in it. Use a directory only you \
+             can write to (chmod 0700).",
             dir.display(),
             mode & 0o7777
         );
@@ -618,50 +675,51 @@ mod tests {
     fn ancestor_rules() {
         let d = Path::new("/x");
         // root- or self-owned, not writable by others: fine, not shared.
-        assert!(!check_ancestor(d, 0, 0o40755, 1000, false).unwrap());
-        assert!(!check_ancestor(d, 1000, 0o40700, 1000, false).unwrap());
+        assert!(!check_ancestor(d, 0, 0o40755, 1000, false, "test").unwrap());
+        assert!(!check_ancestor(d, 1000, 0o40700, 1000, false, "test").unwrap());
         // Another user's directory could have its children renamed.
-        let err = check_ancestor(d, 1001, 0o40755, 1000, false).unwrap_err();
+        let err = check_ancestor(d, 1001, 0o40755, 1000, false, "test").unwrap_err();
         assert!(err.to_string().contains("owned by uid 1001"), "{err}");
         // Writable by others and not sticky: anyone could replace children.
-        let err = check_ancestor(d, 0, 0o40777, 1000, false).unwrap_err();
+        let err = check_ancestor(d, 0, 0o40777, 1000, false, "test").unwrap_err();
         assert!(err.to_string().contains("not sticky"), "{err}");
-        let err = check_ancestor(d, 1000, 0o40770, 1000, false).unwrap_err();
+        let err = check_ancestor(d, 1000, 0o40770, 1000, false, "test").unwrap_err();
         assert!(err.to_string().contains("mode 0770"), "{err}");
         // Sticky and shared (/tmp): allowed, and reported as shared...
-        assert!(check_ancestor(d, 0, 0o41777, 1000, false).unwrap());
+        assert!(check_ancestor(d, 0, 0o41777, 1000, false, "test").unwrap());
         // ...so what we use inside it must be ours, not even root's.
-        assert!(check_ancestor(d, 1000, 0o40700, 1000, true).is_ok());
-        let err = check_ancestor(d, 0, 0o40755, 1000, true).unwrap_err();
+        assert!(check_ancestor(d, 1000, 0o40700, 1000, true, "test").is_ok());
+        let err = check_ancestor(d, 0, 0o40755, 1000, true, "test").unwrap_err();
         assert!(err.to_string().contains("shared sticky"), "{err}");
     }
 
     #[test]
     fn parent_dir_rules() {
         let d = Path::new("/x");
-        assert!(check_parent_dir(d, true, 1000, 0o40700, 1000).is_ok());
-        assert!(check_parent_dir(d, true, 1000, 0o40755, 1000).is_ok());
-        let err = check_parent_dir(d, true, 0, 0o40700, 1000).unwrap_err();
+        assert!(check_parent_dir(d, true, 1000, 0o40700, 1000, "test").is_ok());
+        assert!(check_parent_dir(d, true, 1000, 0o40755, 1000, "test").is_ok());
+        let err = check_parent_dir(d, true, 0, 0o40700, 1000, "test").unwrap_err();
         assert!(err.to_string().contains("owned by uid 0"), "{err}");
-        let err = check_parent_dir(d, true, 1000, 0o40775, 1000).unwrap_err();
+        let err = check_parent_dir(d, true, 1000, 0o40775, 1000, "test").unwrap_err();
         assert!(err.to_string().contains("writable by group"), "{err}");
-        let err = check_parent_dir(d, true, 1000, 0o41777, 1000).unwrap_err();
+        let err = check_parent_dir(d, true, 1000, 0o41777, 1000, "test").unwrap_err();
         assert!(err.to_string().contains("mode 1777"), "{err}");
-        assert!(check_parent_dir(d, false, 1000, 0o700, 1000).is_err());
+        assert!(check_parent_dir(d, false, 1000, 0o700, 1000, "test").is_err());
     }
 
     /// A socket directly under `/` makes `/` the socket's directory, so it
     /// must pass the socket-directory rules, not only the ancestor ones.
     #[test]
     fn root_as_the_socket_directory_gets_the_socket_directory_rules() {
-        let got = open_socket_dir(Path::new("/"), "test socket");
+        let got = open_private_dir(Path::new("/"), "test socket", CreateMissing::Last);
         if euid() == 0 {
             // root owns / and it isn't group/world-writable on a sane system.
             assert!(got.is_ok(), "{:?}", got.err());
         } else {
             let err = got.expect_err("/ is root's, not ours: refused");
             assert!(
-                err.to_string().contains("refusing to put a socket in /"),
+                err.to_string()
+                    .contains("refusing to use / for the test socket"),
                 "{err}"
             );
         }
