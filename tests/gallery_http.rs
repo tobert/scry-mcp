@@ -722,6 +722,89 @@ async fn stdio_unix_gallery_is_cleaned_up_on_signals() {
     }
 }
 
+/// On a signal, `stdio` stops its Python workers at once, not after the
+/// gallery has spent its grace period on a connection that won't finish
+/// (here, a large response its client never reads): a running cell is
+/// interrupted, and every worker is gone while the gallery is still
+/// waiting.
+#[tokio::test]
+async fn stdio_signal_stops_workers_without_waiting_for_the_gallery() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let gsock = dir.path().join("gallery.sock");
+    let mut cmd = Command::new(BIN);
+    cmd.args(["stdio", "--no-sandbox", "--exec-timeout", "600"])
+        .arg("--gallery")
+        .arg(format!("unix:{}", gsock.display()))
+        .env("RUST_LOG", "scry_mcp=info");
+    let (transport, stderr) = TokioChildProcess::builder(cmd)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn scry-mcp stdio");
+    let log = collect(stderr.expect("piped stderr"));
+    let pid = transport.id().expect("child pid");
+    let client = client_config(ProtocolVersion::V_2025_11_25)
+        .serve(transport)
+        .await
+        .expect("initialize");
+    // A board whose SVG is far larger than the socket buffers.
+    let big = r#"svg('<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><!--' + 'x' * (8 << 20) + '--></svg>')"#;
+    let made = to_json(
+        &client
+            .call_tool(whiteboard_call("big", big))
+            .await
+            .expect("tools/call"),
+    );
+    assert!(!is_error(&made), "{made}");
+    let running = Marker::new("stdio-sig-busy");
+    let peer = client.peer().clone();
+    let spin = format!("{}\nwhile True: pass", running.touch_py());
+    let busy = tokio::spawn(async move { peer.call_tool(whiteboard_call("busy", &spin)).await });
+    running.wait(Duration::from_secs(10)).await;
+    let workers = children_of(pid);
+    assert_eq!(workers.len(), 2, "a worker per board: {workers:?}");
+
+    // Its SVG, never read past the status line: the gallery's connection
+    // stays mid-response until it is aborted.
+    let mut stuck = tokio::net::UnixStream::connect(&gsock).await.unwrap();
+    stuck
+        .write_all(b"GET /gallery/board/big/svg HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut first = [0u8; 12];
+    stuck.read_exact(&mut first).await.unwrap();
+    assert_eq!(&first, b"HTTP/1.1 200");
+
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    for &worker in &workers {
+        assert!(
+            eventually(Duration::from_secs(10), || pid_not_running(worker)).await,
+            "worker {worker} was never stopped"
+        );
+    }
+    assert!(
+        gsock.exists(),
+        "the worker was stopped only after the gallery had finished stopping"
+    );
+    assert!(
+        eventually(Duration::from_secs(10), || pid_not_running(pid)).await,
+        "stdio didn't exit"
+    );
+    let log = finished(log).await;
+    let workers_stopped = log.find("stopped 2 Python worker(s)").expect(&log);
+    let gallery_stopped = log.find("gallery.sock (path /gallery/; no browser URL) stopped");
+    let gallery_stopped = gallery_stopped.expect(&log);
+    assert!(workers_stopped < gallery_stopped, "{log}");
+    assert!(
+        log.contains("closed 1 connection(s) that didn't finish"),
+        "{log}"
+    );
+    let _ = busy.await;
+    drop(stuck);
+    drop(client);
+}
+
 /// The session failing before it starts (stdin closed at once, so no
 /// initialize) is also a way out that must remove the gallery socket. A
 /// client that hangs up without initializing is an error, logged as one
