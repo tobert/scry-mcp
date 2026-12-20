@@ -546,11 +546,16 @@ container for real isolation.
   (for `svg`: `import math` and `from collections import Counter` work;
   `import os` fails with an `ImportError` naming the allowlist). `open`, `exec`, `eval`, `compile`, `input`
   and `breakpoint` raise `PermissionError`. The import check applies only to the
-  notebook's own code, so libraries keep importing what they need internally.
+  notebook's own code, so libraries keep importing what they need internally,
+  and allowed libraries can still write files and reach the network (numpy
+  and pandas file and URL I/O, for example).
 - **Off** (`--no-sandbox`): normal Python in every loadout. Any installed
   module can be imported, and files, network, and subprocesses are
-  available. The `python` and `whiteboard` tools are then annotated
-  `destructiveHint` and `openWorldHint`.
+  available.
+
+Either way the `python` and `whiteboard` tools are annotated
+`destructiveHint` and `openWorldHint`: the sandbox doesn't stop a cell from
+changing files or contacting other systems.
 
 The tool description and server instructions state which mode is active, so
 models aren't told something untrue.

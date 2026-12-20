@@ -244,7 +244,10 @@ fn sandbox_posture(sandboxed: bool, loadouts: &LoadoutSet, default: &str) -> Str
         format!(
             "Python sandbox: ON (advisory, not a security boundary). `import` accepts only the \
              notebook's loadout allowlist (the default loadout {default} allows: {allow}). {} \
-             are disabled. Loadouts with unrestricted imports are refused.",
+             are disabled. Loadouts with unrestricted imports are refused. Allowed modules \
+             can still write files and reach the network (numpy and pandas file and URL I/O, \
+             for example), with the server's user privileges, so treat a cell as able to \
+             change files and contact other systems.",
             SANDBOX_BLOCKED_BUILTINS
                 .iter()
                 .map(|b| format!("{b}()"))
@@ -541,13 +544,15 @@ impl ScryServer {
         );
         let timeout = options.exec_timeout.as_secs();
         let mut tool_router = Self::tool_router();
-        // Unsandboxed Python can do anything the server's user can.
+        // Destructive and open-world whatever the sandbox says: it is
+        // advisory, and allowed libraries can still write files and reach
+        // the network (numpy/pandas file and URL I/O, io in `plot`).
         let effects = |title: &str| {
             ToolAnnotations::with_title(title)
                 .read_only(false)
-                .destructive(!sandboxed)
+                .destructive(true)
                 .idempotent(false)
-                .open_world(!sandboxed)
+                .open_world(true)
         };
 
         let wb = &mut tool_router

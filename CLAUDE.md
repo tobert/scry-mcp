@@ -160,7 +160,8 @@ replaces the notebook namespace's `__import__` with an allowlist check that dele
 real importer, and stubs out open/exec/eval/compile/input/breakpoint. Nothing process-wide is
 touched, so libraries import normally. The tool description and server instructions state the
 posture, computed from config, and `python`/`whiteboard` are annotated destructive and
-open-world exactly when the sandbox is off. Cells get `--exec-timeout` seconds (default 30;
+open-world whatever the sandbox says (it is advisory: allowed libraries can write files and
+reach the network). Cells get `--exec-timeout` seconds (default 30;
 `python` may pass `timeout_s` up to 3600) before SIGINT. `--max-workers` (default 16) caps
 notebooks; `notebook_close` frees a slot.
 

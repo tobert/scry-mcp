@@ -1214,16 +1214,25 @@ async fn tools_carry_annotations_titles_and_the_loadout_enum() {
             assert!(t.title.is_some(), "{cell_tool}");
             assert_eq!(a.read_only_hint, Some(false), "{cell_tool}");
             assert_eq!(a.idempotent_hint, Some(false), "{cell_tool}");
+            // The sandbox is advisory: allowed libraries can still write
+            // files and reach the network, so these hold either way.
             assert_eq!(
                 a.destructive_hint,
-                Some(!sandbox),
+                Some(true),
                 "{cell_tool} sandbox={sandbox}"
             );
             assert_eq!(
                 a.open_world_hint,
-                Some(!sandbox),
+                Some(true),
                 "{cell_tool} sandbox={sandbox}"
             );
+            if sandbox {
+                let desc = t.description.as_deref().unwrap();
+                assert!(
+                    desc.contains("can still write files and reach the network"),
+                    "{cell_tool}: {desc}"
+                );
+            }
         }
         let close = rig.tool("notebook_close").annotations.clone().unwrap();
         assert_eq!(
