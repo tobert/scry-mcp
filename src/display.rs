@@ -6,7 +6,9 @@
 //!
 //! - SVG is checked to be well-formed XML. An item that offers SVG but no
 //!   PNG/JPEG gets a PNG rendering (scry's renderer, off the async threads).
-//! - PNG and JPEG are checked to decode, and measured.
+//! - PNG and JPEG are decoded in full (within resource limits) and
+//!   measured; one that doesn't decode is archived but never shown, and
+//!   doesn't keep its item's SVG from being rendered instead.
 //! - Every representation gets a file name in the notebook's archive
 //!   (`<cell>-<k>.<ext>`; a rendering is `<cell>-<k>.svg.png`).
 //! - At most one image per item is shown inline: the item's own PNG/JPEG,
@@ -159,6 +161,26 @@ pub fn image_dimensions(bytes: &[u8], mime: &str) -> Result<(u32, u32), String> 
         .map_err(|e| e.to_string())
 }
 
+/// Largest width or height of a displayed raster scry decodes.
+const MAX_DECODE_SIDE: u32 = 32768;
+
+/// Decode a displayed PNG or JPEG fully (reading its header isn't enough:
+/// the pixel data can be truncated or corrupt), within resource limits.
+/// Returns its size.
+pub fn decode_image(bytes: &[u8], mime: &str) -> Result<(u32, u32), String> {
+    let format = match mime {
+        "image/png" => image::ImageFormat::Png,
+        _ => image::ImageFormat::Jpeg,
+    };
+    let mut limits = image::Limits::default(); // 512 MiB of allocations
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| e.to_string())?;
+    Ok((img.width(), img.height()))
+}
+
 /// Turn a cell's display items into outputs: validate, measure, render
 /// SVG-only items, name files, and choose what each item shows. Blocking
 /// (renders SVG): call from `spawn_blocking`.
@@ -167,14 +189,25 @@ pub fn prepare(cell: u64, items: Vec<DisplayItem>) -> Vec<Output> {
     for (i, item) in items.into_iter().enumerate() {
         let index = i + 1;
         let first = outputs.len();
-        // An item with a usable raster shows that; its SVG is only archived.
-        let has_raster = item.data.iter().any(|d| {
-            matches!(d.mime.as_str(), "image/png" | "image/jpeg")
-                && d.bytes
-                    .as_deref()
-                    .is_some_and(|b| image_dimensions(b, &d.mime).is_ok())
-        });
-        for d in item.data {
+        // Every raster decoded once, here: an item with a usable one shows
+        // that, and its SVG is only archived.
+        let decoded: Vec<Option<Result<(u32, u32), String>>> = item
+            .data
+            .iter()
+            .map(|d| {
+                matches!(d.mime.as_str(), "image/png" | "image/jpeg").then(|| {
+                    // The same bytes `data` gets below.
+                    let bytes = match (&d.text, &d.bytes) {
+                        (Some(t), _) => t.as_bytes(),
+                        (None, Some(b)) => b.as_slice(),
+                        (None, None) => &[],
+                    };
+                    decode_image(bytes, &d.mime)
+                })
+            })
+            .collect();
+        let has_raster = decoded.iter().any(|d| matches!(d, Some(Ok(_))));
+        for (d, decoded) in item.data.into_iter().zip(decoded) {
             let data = match (d.text, d.bytes) {
                 (Some(t), _) => t.into_bytes(),
                 (None, Some(b)) => b,
@@ -196,7 +229,7 @@ pub fn prepare(cell: u64, items: Vec<DisplayItem>) -> Vec<Output> {
                 valid: true,
             };
             match out.mime.as_str() {
-                "image/png" | "image/jpeg" => match image_dimensions(&out.data, &out.mime) {
+                "image/png" | "image/jpeg" => match decoded.expect("rasters were decoded") {
                     Ok((w, h)) => (out.width, out.height) = (Some(w), Some(h)),
                     Err(e) => {
                         out.valid = false;
@@ -500,6 +533,47 @@ mod tests {
         assert!(out.iter().all(|o| !o.rendered));
         let shown: Vec<_> = out.iter().filter(|o| o.inline).map(|o| &o.mime).collect();
         assert_eq!(shown, ["image/png"]);
+    }
+
+    /// A PNG whose header is fine but whose pixel data is cut short: its
+    /// size can be read, but it doesn't decode. It must not be shown, nor
+    /// stop the item's SVG from being rendered and shown instead.
+    #[test]
+    fn a_raster_that_does_not_decode_falls_back_to_the_svg() {
+        let good = png(64, 64, true);
+        let cut = good[..good.len() / 2].to_vec();
+        assert!(
+            image_dimensions(&cut, "image/png").is_ok(),
+            "the header survives"
+        );
+        let out = prepare(
+            1,
+            vec![item(
+                DisplayKind::Result,
+                vec![
+                    MimeData::text("image/svg+xml", SVG),
+                    MimeData::bytes("image/png", cut),
+                ],
+            )],
+        );
+        let shown: Vec<_> = out
+            .iter()
+            .filter(|o| o.inline)
+            .map(|o| (o.mime.as_str(), o.rendered))
+            .collect();
+        assert_eq!(shown, [("image/png", true)], "{out:#?}");
+        let bad = out
+            .iter()
+            .find(|o| o.mime == "image/png" && !o.rendered)
+            .unwrap();
+        assert!(!bad.inline);
+        assert!(
+            bad.note
+                .as_deref()
+                .unwrap()
+                .contains("Not a valid image/png"),
+            "{bad:?}"
+        );
     }
 
     #[test]
