@@ -609,7 +609,10 @@ async fn reap_late(
 /// Kill a child forked for a requester that gave up: SIGKILL it and its
 /// process group while it is still our unreaped child (so neither its pid
 /// nor its pgid can name anyone else), then reap it on `runtime`, holding
-/// `claim` until it is reaped or recorded as lingering.
+/// `claim` until it is reaped or recorded as lingering. With no runtime to
+/// reap it on (or one already shut down, which drops the task unrun), it is
+/// recorded as lingering at once: the name stays reserved, and `shutdown()`
+/// reports it abandoned.
 pub(super) fn kill_late_child(
     mut child: Child,
     runtime: Option<&tokio::runtime::Handle>,
@@ -622,32 +625,65 @@ pub(super) fn kill_late_child(
         tracing::error!(pid, "SIGKILL to a late-forked worker failed: {e}");
     }
     killpg(pid, libc::SIGKILL);
-    let Some(runtime) = runtime else {
-        tracing::warn!(
-            pid,
-            "no runtime to reap a late-forked worker on; tokio's orphan reaper will"
-        );
-        return; // kill_on_drop hands the child to the orphan reaper
+    let late = LateChild {
+        child: Some(child),
+        claim,
+        pid,
     };
-    runtime.spawn(async move {
-        let mut child = Some(child);
+    match runtime {
+        Some(runtime) => drop(runtime.spawn(late.reap())),
+        None => drop(late),
+    }
+}
+
+/// A SIGKILLed late-forked worker and its spawn claim, until it is reaped
+/// or recorded as lingering. Dropped before that (never run, or cut off
+/// while waiting), it is recorded as lingering and the claim ends.
+struct LateChild {
+    /// `None` once settled.
+    child: Option<Child>,
+    claim: Arc<SpawnClaim>,
+    pid: u32,
+}
+
+impl LateChild {
+    async fn reap(mut self) {
         let reap = reap_killed(
-            &mut child,
+            &mut self.child,
             &mut Stall::default(),
             REAP_TIMEOUT,
-            &claim.tasks,
-            &claim.notebook,
-            pid,
+            &self.claim.tasks,
+            &self.claim.notebook,
+            self.pid,
         )
         .await;
+        // Settled (reaped or lingering).
+        self.child = None;
         tracing::info!(
-            notebook = claim.notebook,
-            pid,
+            notebook = self.claim.notebook,
+            pid = self.pid,
             "killed a worker whose requester gave up: {reap}"
         );
-        // Settled (reaped or lingering): the job is done.
-        drop(claim);
-    });
+    }
+}
+
+impl Drop for LateChild {
+    fn drop(&mut self) {
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        tracing::error!(
+            notebook = self.claim.notebook,
+            pid = self.pid,
+            "no runtime to reap a SIGKILLed late-forked worker on (none, or shutting \
+             down); it can't be confirmed reaped and its notebook's name stays reserved \
+             (tokio's orphan reaper may still reap it)"
+        );
+        self.claim.tasks.linger(&self.claim.notebook);
+        // kill_on_drop: SIGKILLs it again (still our unreaped child) and
+        // hands it to tokio's orphan reaper.
+        drop(child);
+    }
 }
 
 pub(super) fn killpg(pgid: u32, sig: libc::c_int) {
