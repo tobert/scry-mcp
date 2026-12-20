@@ -2369,6 +2369,40 @@ mod tests {
         assert!(ops.locks.lock().unwrap().is_empty());
     }
 
+    /// The task awaiting `archive_write` is aborted mid-write: the lease
+    /// went into the write, so the notebook stays leased until the write
+    /// finishes, and is free once it has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_aborted_archive_write_keeps_its_lease_until_the_write_is_done() {
+        let ops = Arc::new(BoardOps::default());
+        let gate = Arc::new(Gate::default());
+        let _release = ReleaseOnDrop(gate.clone());
+        let lease = ops.lock("x").await;
+        let writer = {
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                let _ = archive_write(lease, move || {
+                    gate.pass();
+                    Ok(())
+                })
+                .await;
+            })
+        };
+        wait_reached(&gate).await;
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+
+        let mut next = Box::pin(ops.lock("x"));
+        assert!(
+            futures_poll_once(&mut next).await.is_none(),
+            "the notebook is free while its write is still going"
+        );
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(10), next)
+            .await
+            .expect("the notebook is free once the write is done");
+    }
+
     thread_local! {
         /// Marks the thread whose guard cleanup the hook should pause.
         static PAUSE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2808,6 +2842,35 @@ mod tests {
             options,
         );
         (server, reached, release)
+    }
+
+    /// A call dropped while its numbered task is still processing its
+    /// output: the task is in the in-flight tracker, so a shutdown waiting
+    /// on the tracker waits for it (its version published, its cell
+    /// logged) rather than only for the dropped call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_in_flight_tracker_waits_for_a_dropped_calls_numbered_task() {
+        let (server, reached, release) = server_holding_at_archived("HELD");
+        let call = spawn_call(&server, drawing("HELD"));
+        tokio::time::timeout(Duration::from_secs(10), reached.notified())
+            .await
+            .expect("the cell ran and saved its version");
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+
+        let tracker = server.in_flight();
+        tracker.close();
+        let mut wait = Box::pin(tracker.wait());
+        assert!(
+            futures_poll_once(&mut wait).await.is_none(),
+            "the tracker is idle while a numbered task still runs"
+        );
+        release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect("the tracker is idle once the numbered task is done");
+        let board = server.state.boards.read().await.get("b").map(|b| b.version);
+        assert_eq!(board, Some(1), "the held version was published");
     }
 
     /// A reset seen only by a call whose result never reached its client
