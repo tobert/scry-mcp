@@ -1,3 +1,4 @@
+use crate::archive::ArchiveReader;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -64,6 +65,11 @@ pub enum GalleryLocation {
     Http { authority: String },
     /// HTTP over a Unix socket: there is no browser URL.
     Unix { socket: PathBuf },
+    /// Reached through a proxy (e.g. `tailscale serve`) at a public URL
+    /// (`--gallery-url`): links use `base` (`scheme://host[:port]`, no
+    /// trailing slash). `listener` says where the gallery itself listens,
+    /// for logs and instructions.
+    Public { base: String, listener: String },
 }
 
 impl GalleryLocation {
@@ -75,14 +81,27 @@ impl GalleryLocation {
                 "HTTP on unix socket {} (path /gallery/; no browser URL)",
                 socket.display()
             ),
+            GalleryLocation::Public { base, listener } => {
+                format!("{base}/gallery/ (proxied to {listener})")
+            }
         }
     }
 
-    /// Where board `name` can be viewed.
+    /// Where board `name` can be viewed; it shows the latest version.
     pub fn board_ref(&self, name: &str) -> String {
-        let path = format!("/gallery/board/{}", url_encode(name));
+        self.link(&format!("/gallery/board/{}", url_encode(name)))
+    }
+
+    /// Where version `version` of board `name` can be viewed, for good:
+    /// archived versions never change.
+    pub fn version_ref(&self, name: &str, version: u64) -> String {
+        self.link(&format!("/gallery/board/{}/v/{version}", url_encode(name)))
+    }
+
+    fn link(&self, path: &str) -> String {
         match self {
             GalleryLocation::Http { authority } => format!("http://{authority}{path}"),
+            GalleryLocation::Public { base, .. } => format!("{base}{path}"),
             GalleryLocation::Unix { socket } => format!(
                 "{path} on unix socket {} (no browser URL; e.g. curl --unix-socket {} \
                  http://localhost{path})",
@@ -99,13 +118,27 @@ impl GalleryLocation {
 #[derive(Clone)]
 pub struct BoardsView {
     state: SharedState,
+    archive: Option<ArchiveReader>,
 }
 
 impl BoardsView {
     pub fn new(state: &SharedState) -> Self {
         Self {
             state: state.clone(),
+            archive: None,
         }
+    }
+
+    /// Also read archived versions (the gallery's permalinks) from
+    /// `archive`, which can only read.
+    pub fn with_archive(mut self, archive: ArchiveReader) -> Self {
+        self.archive = Some(archive);
+        self
+    }
+
+    /// The archive's read-only view, if there is an archive.
+    pub fn archive(&self) -> Option<&ArchiveReader> {
+        self.archive.as_ref()
     }
 
     /// Run `f` with a shared borrow of every board, under the store's read
@@ -184,6 +217,12 @@ impl AppState {
     pub fn board_url(&self, name: &str) -> Option<String> {
         Some(self.gallery.as_ref()?.board_ref(name))
     }
+
+    /// Where version `version` of board `name` can be viewed in the
+    /// gallery, if one runs. Only archived versions are served there.
+    pub fn version_url(&self, name: &str, version: u64) -> Option<String> {
+        Some(self.gallery.as_ref()?.version_ref(name, version))
+    }
 }
 
 #[cfg(test)]
@@ -236,5 +275,52 @@ mod tests {
             !r.contains("http://localhost:"),
             "no port for a unix socket: {r}"
         );
+    }
+
+    #[test]
+    fn a_public_url_replaces_the_listener_in_links() {
+        let public = GalleryLocation::Public {
+            base: "https://box.tailnet.ts.net:8443".into(),
+            listener: "HTTP on unix socket /run/user/1/scry/gallery.sock".into(),
+        };
+        assert_eq!(
+            public.board_ref("a b"),
+            "https://box.tailnet.ts.net:8443/gallery/board/a%20b"
+        );
+        assert_eq!(
+            public.version_ref("a b", 7),
+            "https://box.tailnet.ts.net:8443/gallery/board/a%20b/v/7"
+        );
+        let d = public.describe();
+        assert!(
+            d.starts_with("https://box.tailnet.ts.net:8443/gallery/"),
+            "{d}"
+        );
+        assert!(d.contains("/run/user/1/scry/gallery.sock"), "{d}");
+    }
+
+    #[test]
+    fn version_refs_follow_the_gallery_location() {
+        let tcp = GalleryLocation::Http {
+            authority: "127.0.0.1:3333".into(),
+        };
+        assert_eq!(
+            tcp.version_ref("x", 12),
+            "http://127.0.0.1:3333/gallery/board/x/v/12"
+        );
+        let unix = GalleryLocation::Unix {
+            socket: PathBuf::from("/s/g.sock"),
+        };
+        let r = unix.version_ref("x", 3);
+        assert!(
+            r.starts_with("/gallery/board/x/v/3 on unix socket /s/g.sock"),
+            "{r}"
+        );
+        let state = AppState::new(Some(tcp));
+        assert_eq!(
+            state.version_url("x", 2).as_deref(),
+            Some("http://127.0.0.1:3333/gallery/board/x/v/2")
+        );
+        assert_eq!(AppState::new(None).version_url("x", 2), None);
     }
 }

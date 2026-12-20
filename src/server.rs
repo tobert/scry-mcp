@@ -1611,6 +1611,13 @@ impl ScryServer {
         )
     }
 
+    /// The gallery link to the version `p` saved; only archived versions
+    /// are served there.
+    fn permalink(&self, name: &str, p: &Published) -> Option<String> {
+        let saved = p.saved.as_ref()?;
+        self.state.version_url(name, saved.version)
+    }
+
     fn board_info(&self, name: &str, p: &Published, image: Option<&Output>) -> BoardInfo {
         BoardInfo {
             name: name.to_string(),
@@ -1620,6 +1627,7 @@ impl ScryServer {
             svg_path: p.saved.as_ref().map(|s| s.svg.display().to_string()),
             png_path: p.saved.as_ref().map(|s| s.png.display().to_string()),
             gallery: self.state.board_url(name),
+            permalink: self.permalink(name, p),
             inline: image.is_some_and(|i| i.inline),
             note: image.and_then(|i| i.note.clone()),
         }
@@ -1650,6 +1658,9 @@ impl ScryServer {
         let mut header = format!("Board: {name}\nVersion: {}\nSize: {w}x{h}", p.version);
         if let Some(url) = self.state.board_url(name) {
             header.push_str(&format!("\nGallery: {url}"));
+        }
+        if let Some(url) = self.permalink(name, p) {
+            header.push_str(&format!("\nPermalink: {url}"));
         }
         if let Some(saved) = &p.saved {
             header.push_str(&format!(
@@ -2068,6 +2079,9 @@ fn board_text(b: &BoardInfo) -> String {
     );
     if let Some(url) = &b.gallery {
         s.push_str(&format!("\nGallery: {url}"));
+    }
+    if let Some(url) = &b.permalink {
+        s.push_str(&format!("\nPermalink: {url}"));
     }
     if let (Some(png), Some(svg)) = (&b.png_path, &b.svg_path) {
         s.push_str(&format!("\nPNG: {png}\nSVG: {svg}"));

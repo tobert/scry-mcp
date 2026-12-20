@@ -963,14 +963,123 @@ fn remove_partial(dir: &OwnedFd, name: &str, dir_path: &Path) -> anyhow::Result<
 /// A version read back: its metadata, SVG and PNG.
 type LoadedVersion = (VersionMeta, Arc<str>, Arc<[u8]>);
 
-/// A complete version: its metadata (checked against the directory and file
-/// names) and data.
-fn read_version(
+/// Which file of a board version to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionPart {
+    Svg,
+    Png,
+}
+
+impl VersionPart {
+    fn ext(self) -> &'static str {
+        match self {
+            VersionPart::Svg => "svg",
+            VersionPart::Png => "png",
+        }
+    }
+}
+
+/// A read-only view of the archive's board versions, for the gallery's
+/// permalinks. It finds a version by board name (through [`encode_name`],
+/// so no path is ever built from the name) and number, reads only
+/// committed versions (with metadata that matches), opens everything
+/// relative to the state dir's descriptor without following symlinks, and
+/// can't write. Its reads are blocking: call them from `spawn_blocking`.
+#[derive(Clone)]
+pub struct ArchiveReader {
+    root: PathBuf,
+    dir: Arc<OwnedFd>,
+}
+
+impl std::fmt::Debug for ArchiveReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArchiveReader")
+            .field("root", &self.root)
+            .finish()
+    }
+}
+
+impl Archive {
+    /// A read-only view of this archive's board versions. It has its own
+    /// descriptor for the state dir and none of the archive's write paths.
+    pub fn reader(&self) -> anyhow::Result<ArchiveReader> {
+        let dir = open_dir_at(&self.dir, ".")
+            .with_context(|| format!("cannot open state dir {}", self.root.display()))?;
+        Ok(ArchiveReader {
+            root: self.root.clone(),
+            dir: Arc::new(dir),
+        })
+    }
+}
+
+impl ArchiveReader {
+    /// Board `board`'s directory, if it has one.
+    fn board_dir(&self, board: &str) -> anyhow::Result<Option<(OwnedFd, String, PathBuf)>> {
+        let boards_path = self.root.join(BOARDS_DIR);
+        let boards = match open_dir_at(&self.dir, BOARDS_DIR) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(e) => {
+                return Err(e).with_context(|| format!("cannot open {}", boards_path.display()));
+            }
+        };
+        let enc = encode_name(board);
+        let board_path = boards_path.join(&enc);
+        match open_dir_at(&boards, &enc) {
+            Ok(fd) => Ok(Some((fd, enc, board_path))),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(e) => Err(e).with_context(|| {
+                format!(
+                    "cannot open {} (it must be a directory, not a symlink)",
+                    board_path.display()
+                )
+            }),
+        }
+    }
+
+    /// The metadata of version `version` of board `board`, if that version
+    /// is committed. An error means the archive holds something scry didn't
+    /// write there (metadata for another board, a symlink, ...).
+    pub fn meta(&self, board: &str, version: u64) -> anyhow::Result<Option<VersionMeta>> {
+        if version == 0 {
+            return Ok(None);
+        }
+        let Some((dir, enc, board_path)) = self.board_dir(board)? else {
+            return Ok(None);
+        };
+        read_meta(&dir, &enc, &board_path, version)
+    }
+
+    /// A committed version's metadata and one of its files; `None` if the
+    /// version isn't committed or the file is gone (pruned by hand).
+    pub fn read(
+        &self,
+        board: &str,
+        version: u64,
+        part: VersionPart,
+    ) -> anyhow::Result<Option<(VersionMeta, Vec<u8>)>> {
+        if version == 0 {
+            return Ok(None);
+        }
+        let Some((dir, enc, board_path)) = self.board_dir(board)? else {
+            return Ok(None);
+        };
+        let Some(meta) = read_meta(&dir, &enc, &board_path, version)? else {
+            return Ok(None);
+        };
+        let name = version_file(version, part.ext());
+        Ok(read_at(&dir, &name, &board_path.join(&name))?.map(|bytes| (meta, bytes)))
+    }
+}
+
+/// A version's metadata, checked against its directory (`enc`) and number;
+/// `None` if it has none (not committed, or not there).
+fn read_meta(
     dir: &OwnedFd,
     enc: &str,
     board_path: &Path,
     version: u64,
-) -> anyhow::Result<Option<LoadedVersion>> {
+) -> anyhow::Result<Option<VersionMeta>> {
     let meta_name = version_file(version, "json");
     let meta_path = board_path.join(&meta_name);
     let Some(meta) = read_at(dir, &meta_name, &meta_path)? else {
@@ -1001,6 +1110,21 @@ fn read_version(
             enc
         );
     }
+    Ok(Some(meta))
+}
+
+/// A complete version: its metadata (checked against the directory and file
+/// names) and data.
+fn read_version(
+    dir: &OwnedFd,
+    enc: &str,
+    board_path: &Path,
+    version: u64,
+) -> anyhow::Result<Option<LoadedVersion>> {
+    let Some(meta) = read_meta(dir, enc, board_path, version)? else {
+        return Ok(None);
+    };
+    let meta_path = board_path.join(version_file(version, "json"));
     let svg_name = version_file(version, "svg");
     let png_name = version_file(version, "png");
     let svg = read_at(dir, &svg_name, &board_path.join(&svg_name))?;

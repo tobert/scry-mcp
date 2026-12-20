@@ -7,7 +7,9 @@
 use crate::archive::{self, Archive};
 use crate::board::{AppState, BoardsView};
 use crate::exec::{Executor, WorkerConfig, WorkerExecutor};
-use crate::gallery::{BoundGallery, GallerySpec, RunningGallery};
+use crate::gallery::{
+    BoundGallery, GalleryOptions, GallerySpec, GalleryUrl, RunningGallery, parse_host_name,
+};
 use crate::http_serve::{self, HttpServer};
 use crate::loadout::{LoadoutSet, Status};
 use crate::mcp_http;
@@ -174,6 +176,20 @@ pub struct OutputArgs {
     /// without a gallery.
     #[arg(long, value_name = "SPEC")]
     pub gallery: Option<GallerySpec>,
+    /// Also answer to this Host name (repeatable): a DNS hostname, no port
+    /// or wildcard, e.g. the machine's MagicDNS name when `tailscale serve`
+    /// proxies the gallery from a TCP listener. The gallery otherwise
+    /// refuses names other than loopback and its bind host (a DNS
+    /// rebinding defence).
+    #[arg(long, value_name = "NAME", requires = "gallery", value_parser = parse_host_name)]
+    pub gallery_host: Vec<String>,
+    /// The gallery's public base URL, for the links scry hands out, e.g.
+    /// https://box.tailnet.ts.net:8443/ behind tailscale serve. http or
+    /// https, path / (the gallery needs a port of its own; it can't live
+    /// under a sub-path). Its host is answered to as if given with
+    /// --gallery-host.
+    #[arg(long, value_name = "URL", requires = "gallery")]
+    pub gallery_url: Option<GalleryUrl>,
     /// Archive every cell and board version in this directory, and load it
     /// at startup. Created 0700 if missing; it must be empty or an archive,
     /// and one process at a time may use it. Nothing in it is ever deleted.
@@ -184,6 +200,16 @@ pub struct OutputArgs {
     /// Removed in favour of --state-dir; kept (hidden) to say so.
     #[arg(long, hide = true, value_name = "DIR", value_parser = output_dir_removed)]
     pub output_dir: Option<PathBuf>,
+}
+
+impl OutputArgs {
+    /// How the gallery is reached besides its listener.
+    pub fn gallery_options(&self) -> GalleryOptions {
+        GalleryOptions {
+            hosts: self.gallery_host.clone(),
+            url: self.gallery_url.clone(),
+        }
+    }
 }
 
 /// `--output-dir` is gone: fail with directions rather than "unexpected
@@ -254,10 +280,17 @@ impl Runtime {
             }
         };
 
+        // The gallery's read-only view of archived versions (permalinks).
+        let reader = match (&archived, &args.output.gallery) {
+            (Some((archive, _)), Some(_)) => Some(archive.reader()?),
+            _ => None,
+        };
         // Bind before creating the store, so board URLs carry the real
         // address (e.g. the port chosen for tcp:HOST:0).
         let bound = match &args.output.gallery {
-            Some(spec) => Some(BoundGallery::bind(spec).await?),
+            Some(spec) => {
+                Some(BoundGallery::bind_with(spec, &args.output.gallery_options()).await?)
+            }
             None => None,
         };
         let state = AppState::new(bound.as_ref().map(|g| g.location().clone()));
@@ -281,9 +314,15 @@ impl Runtime {
         if let Some((_, loaded)) = archived {
             server.restore(loaded).await;
         }
+        // The gallery reads archived versions (permalinks) through a view
+        // that can only read.
+        let view = match reader {
+            Some(reader) => BoardsView::new(&state).with_archive(reader),
+            None => BoardsView::new(&state),
+        };
         let gallery = bound.map(|g| {
             tracing::info!("Gallery (read-only) on {}", g.location().describe());
-            g.serve(BoardsView::new(&state))
+            g.serve(view)
         });
         if gallery.is_none() {
             tracing::info!("No gallery (pass --gallery to serve one)");
@@ -647,6 +686,70 @@ mod tests {
         let err = Cli::try_parse_from(["scry-mcp", "serve", "--gallery", "3333"])
             .expect_err("a bare port is not a gallery spec");
         assert!(err.to_string().contains("tcp:HOST:PORT"), "{err}");
+    }
+
+    #[test]
+    fn gallery_host_and_url_flags_parse_and_need_a_gallery() {
+        let cli = Cli::try_parse_from([
+            "scry-mcp",
+            "serve",
+            "--gallery",
+            "tcp:127.0.0.1:3333",
+            "--gallery-host",
+            "Box.Tailnet.ts.net",
+            "--gallery-host",
+            "box",
+            "--gallery-url",
+            "https://box.tailnet.ts.net:8443/",
+        ])
+        .expect("gallery flags parse");
+        let Command::Serve(args) = cli.command else {
+            panic!("expected serve");
+        };
+        let output = args.runtime.output;
+        assert_eq!(output.gallery_host, ["box.tailnet.ts.net", "box"]);
+        assert_eq!(
+            output.gallery_url.as_ref().map(|u| u.base()),
+            Some("https://box.tailnet.ts.net:8443".to_string())
+        );
+        let opts = output.gallery_options();
+        assert_eq!(opts.hosts, ["box.tailnet.ts.net", "box"]);
+        assert!(opts.url.is_some());
+
+        for (flag, value) in [
+            ("--gallery-host", "box.ts.net"),
+            ("--gallery-url", "https://box.ts.net/"),
+        ] {
+            for verb in ["stdio", "serve"] {
+                let err = Cli::try_parse_from(["scry-mcp", verb, flag, value])
+                    .expect_err("needs --gallery");
+                assert_eq!(
+                    err.kind(),
+                    clap::error::ErrorKind::MissingRequiredArgument,
+                    "{verb} {flag}: {err}"
+                );
+                assert!(err.to_string().contains("--gallery <SPEC>"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn bad_gallery_hosts_and_urls_name_the_flag() {
+        for args in [
+            ["--gallery-host", "*.ts.net"],
+            ["--gallery-host", "box.ts.net:8443"],
+            ["--gallery-url", "https://box.ts.net/scry/"],
+            ["--gallery-url", "box.ts.net"],
+        ] {
+            let err = Cli::try_parse_from(
+                ["scry-mcp", "serve", "--gallery", "tcp:127.0.0.1:0"]
+                    .into_iter()
+                    .chain(args),
+            )
+            .expect_err("bad value");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{err}");
+            assert!(err.to_string().contains(args[0]), "{args:?}: {err}");
+        }
     }
 
     #[test]

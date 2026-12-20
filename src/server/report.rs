@@ -95,8 +95,14 @@ pub struct BoardInfo {
     pub svg_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub png_path: Option<String>,
+    /// Where the board can be viewed (its latest version), when a gallery
+    /// runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gallery: Option<String>,
+    /// Where this version can be viewed for good, when a gallery runs and
+    /// the version was archived.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permalink: Option<String>,
     pub inline: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
