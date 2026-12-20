@@ -16,7 +16,7 @@ Computational scrying glass — an MCP server that lets Claude generate SVG visu
 
 ## Requirements
 
-- **Rust** 1.85+ (edition 2024)
+- **Rust** 1.89+ (edition 2024)
 - **Python 3.x** with development headers (PyO3 embeds CPython at build time)
 - **System fonts** — resvg uses fontdb to load system fonts for text rendering
 
@@ -45,13 +45,13 @@ sudo apt install python3-dev
 ### Add to Claude Code
 
 ```
-claude mcp add -s user scry -- /path/to/scry-mcp --address 127.0.0.1 --port 3333
+claude mcp add -s user scry -- /path/to/scry-mcp stdio --address 127.0.0.1 --port 3333
 ```
 
 Or if installed via `cargo install`:
 
 ```
-claude mcp add -s user scry -- scry-mcp --address 127.0.0.1 --port 3333
+claude mcp add -s user scry -- scry-mcp stdio --address 127.0.0.1 --port 3333
 ```
 
 Or manually add to your MCP config:
@@ -61,7 +61,7 @@ Or manually add to your MCP config:
   "mcpServers": {
     "scry": {
       "command": "scry-mcp",
-      "args": ["--address", "127.0.0.1", "--port", "3333"]
+      "args": ["stdio", "--address", "127.0.0.1", "--port", "3333"]
     }
   }
 }
@@ -75,15 +75,31 @@ Once configured, ask Claude to use the whiteboard tool:
 
 The gallery is live at http://localhost:3333/gallery/ — it auto-refreshes via SSE when boards update.
 
-### CLI Options
+### CLI
+
+scry-mcp runs as a verb. A bare `scry-mcp` prints help and exits non-zero; it
+never starts an MCP server on its own.
 
 ```
-scry-mcp [OPTIONS]
+scry-mcp stdio [OPTIONS]
+
+Serve MCP over stdin/stdout (for clients that spawn scry as a child process).
 
 Options:
-      --address <ADDRESS>  Gallery bind address [default: 127.0.0.1]
-      --port <PORT>        Gallery port [default: 3333]
+      --address <ADDRESS>        Gallery web server bind address (only used with --port) [default: 127.0.0.1]
+      --port <PORT>              Gallery web server port. Omit to run headless (no HTTP listener)
+      --output-dir <OUTPUT_DIR>  Directory to write PNG/SVG output files. Created if it doesn't exist
 ```
+
+> **Upgrading:** earlier versions served MCP on stdio with no verb. Existing
+> configs must add `stdio` as the first argument (`scry-mcp stdio ...`).
+
+### Protocol
+
+scry-mcp speaks both MCP lifecycles that [rmcp](https://crates.io/crates/rmcp)
+supports: the `initialize` handshake (protocol versions 2024-11-05 through
+2025-11-25) and the stateless 2026-07-28 lifecycle (`server/discover` plus
+per-request metadata). The version is negotiated per client.
 
 ## Python Environment
 

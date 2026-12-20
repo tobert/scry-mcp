@@ -1,15 +1,15 @@
 use crate::board::{SharedState, html_escape, url_encode};
+use axum::Router;
 use axum::extract::{Path, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::get;
-use axum::Router;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_core::Stream;
 use std::convert::Infallible;
-use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
+use tokio_stream::wrappers::BroadcastStream;
 
 pub fn router(state: SharedState) -> Router {
     Router::new()
@@ -60,7 +60,8 @@ async fn gallery_index(State(state): State<SharedState>) -> Html<String> {
     }
 
     if cards.is_empty() {
-        cards = "<p class=\"empty\">No boards yet. Use the whiteboard tool to create one.</p>".to_string();
+        cards = "<p class=\"empty\">No boards yet. Use the whiteboard tool to create one.</p>"
+            .to_string();
     }
 
     Html(format!(
@@ -84,10 +85,7 @@ async fn gallery_index(State(state): State<SharedState>) -> Html<String> {
     ))
 }
 
-async fn board_detail(
-    State(state): State<SharedState>,
-    Path(name): Path<String>,
-) -> Response {
+async fn board_detail(State(state): State<SharedState>, Path(name): Path<String>) -> Response {
     let boards = state.boards.read().await;
     let name_html = html_escape(&name);
     let name_url = url_encode(&name);
@@ -160,37 +158,35 @@ async fn board_detail(
     .into_response()
 }
 
-async fn board_png(
-    State(state): State<SharedState>,
-    Path(name): Path<String>,
-) -> Response {
+async fn board_png(State(state): State<SharedState>, Path(name): Path<String>) -> Response {
     let boards = state.boards.read().await;
     match boards.get(&name) {
-        Some(board) if !board.png.is_empty() => {
-            (
-                [(axum::http::header::CONTENT_TYPE, "image/png")],
-                board.png.clone(),
-            )
-                .into_response()
-        }
-        _ => (axum::http::StatusCode::NOT_FOUND, "Board not found or no render").into_response(),
+        Some(board) if !board.png.is_empty() => (
+            [(axum::http::header::CONTENT_TYPE, "image/png")],
+            board.png.clone(),
+        )
+            .into_response(),
+        _ => (
+            axum::http::StatusCode::NOT_FOUND,
+            "Board not found or no render",
+        )
+            .into_response(),
     }
 }
 
-async fn board_svg(
-    State(state): State<SharedState>,
-    Path(name): Path<String>,
-) -> Response {
+async fn board_svg(State(state): State<SharedState>, Path(name): Path<String>) -> Response {
     let boards = state.boards.read().await;
     match boards.get(&name) {
-        Some(board) if !board.svg.is_empty() => {
-            (
-                [(axum::http::header::CONTENT_TYPE, "image/svg+xml")],
-                board.svg.clone(),
-            )
-                .into_response()
-        }
-        _ => (axum::http::StatusCode::NOT_FOUND, "Board not found or no SVG").into_response(),
+        Some(board) if !board.svg.is_empty() => (
+            [(axum::http::header::CONTENT_TYPE, "image/svg+xml")],
+            board.svg.clone(),
+        )
+            .into_response(),
+        _ => (
+            axum::http::StatusCode::NOT_FOUND,
+            "Board not found or no SVG",
+        )
+            .into_response(),
     }
 }
 

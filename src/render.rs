@@ -11,15 +11,21 @@ static FONTDB: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
     Arc::new(db)
 });
 
+/// Font resolver built once over the shared database, so each render doesn't
+/// re-index every face.
+static FONT_RESOLVER: LazyLock<usvg::FontdbResolver> =
+    LazyLock::new(|| usvg::FontdbResolver::new(|| FONTDB.clone()));
+
 /// Maximum dimension (width or height) for rendered output in pixels.
 const MAX_DIMENSION: u32 = 8192;
 
 pub fn svg_to_png(svg_str: &str) -> Result<Vec<u8>, ScryError> {
-    let options = usvg::Options {
-        fontdb: FONTDB.clone(),
+    let options = usvg::Options::default();
+    let resolvers = usvg::Resolvers {
+        font: &*FONT_RESOLVER,
         ..Default::default()
     };
-    let tree = usvg::Tree::from_str(svg_str, &options)?;
+    let tree = usvg::Tree::from_str(svg_str, &options, &resolvers)?;
     let size = tree.size().to_int_size();
 
     if size.width() == 0 || size.height() == 0 {
@@ -105,8 +111,7 @@ pub fn inject_png_itxt(png: &[u8], key: &str, value: &str) -> Vec<u8> {
     let lang_bytes = b"en";
     let value_bytes = value.as_bytes();
     // iTXt data: keyword \0 comp_flag(0) comp_method(0) lang \0 translated_keyword \0 text
-    let data_len =
-        key_bytes.len() + 1 + 1 + 1 + lang_bytes.len() + 1 + 1 + value_bytes.len();
+    let data_len = key_bytes.len() + 1 + 1 + 1 + lang_bytes.len() + 1 + 1 + value_bytes.len();
 
     let mut chunk_data = Vec::with_capacity(data_len);
     chunk_data.extend_from_slice(key_bytes);
@@ -174,7 +179,10 @@ mod tests {
         let result = svg_to_png(svg);
         assert!(result.is_err(), "should reject dimensions > 8192");
         let err = result.unwrap_err().to_string();
-        assert!(err.contains("exceed maximum"), "error should mention limit: {err}");
+        assert!(
+            err.contains("exceed maximum"),
+            "error should mention limit: {err}"
+        );
     }
 
     #[test]
@@ -186,7 +194,9 @@ mod tests {
     fn test_validate_xml_rejects_unescaped_amp() {
         // raw & without entity is not well-formed XML
         let bad = r#"<svg xmlns="http://www.w3.org/2000/svg"><text>a & b</text></svg>"#;
-        let err = validate_xml(bad).expect_err("unescaped & should fail").to_string();
+        let err = validate_xml(bad)
+            .expect_err("unescaped & should fail")
+            .to_string();
         assert!(err.contains("well-formed XML"), "got: {err}");
     }
 
@@ -232,9 +242,15 @@ mod tests {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="black"/></svg>"#;
         let png = svg_to_png(svg).unwrap();
         let with_alt = inject_png_itxt(&png, "Description", "hello");
-        assert!(with_alt.len() > png.len(), "iTXt chunk should grow the file");
+        assert!(
+            with_alt.len() > png.len(),
+            "iTXt chunk should grow the file"
+        );
         // PNG signature preserved
-        assert_eq!(&with_alt[..8], &[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n']);
+        assert_eq!(
+            &with_alt[..8],
+            &[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n']
+        );
         // iTXt type + value present in bytes
         let needle = b"iTXt";
         assert!(

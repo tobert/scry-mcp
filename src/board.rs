@@ -58,7 +58,10 @@ pub fn validate_board_name(name: &str) -> Result<(), String> {
         return Err("Board name cannot be empty".into());
     }
     if name.len() > MAX_NAME_LEN {
-        return Err(format!("Board name too long ({} bytes, max {MAX_NAME_LEN})", name.len()));
+        return Err(format!(
+            "Board name too long ({} bytes, max {MAX_NAME_LEN})",
+            name.len()
+        ));
     }
     if name.contains('/') || name.contains('\0') || name.contains('\n') || name.contains('\r') {
         return Err("Board name cannot contain /, null, or newline characters".into());

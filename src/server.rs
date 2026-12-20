@@ -1,16 +1,17 @@
-use crate::board::{Board, BoardEvent, BoardEventType, SharedState, Snapshot, sanitize_filename, validate_board_name};
-use pyo3::Python;
+use crate::board::{
+    Board, BoardEvent, BoardEventType, SharedState, Snapshot, sanitize_filename,
+    validate_board_name,
+};
 use crate::python;
 use crate::render;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
+use pyo3::Python;
 use rmcp::ServerHandler;
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{
-    CallToolResult, Content, Implementation, ProtocolVersion, ServerCapabilities, ServerInfo,
-};
+use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::schemars;
 use rmcp::{tool, tool_handler, tool_router};
 
@@ -64,28 +65,28 @@ impl ScryServer {
 
         // Validate inputs
         if let Err(msg) = validate_board_name(&name) {
-            return Ok(CallToolResult::error(vec![Content::text(msg)]));
+            return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
         }
         if w == 0 || h == 0 {
-            return Ok(CallToolResult::error(vec![Content::text(
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
                 "Width and height must be greater than zero",
             )]));
         }
         if w > 8192 || h > 8192 {
-            return Ok(CallToolResult::error(vec![Content::text(
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
                 "Width and height must be at most 8192",
             )]));
         }
         const MAX_CODE_LEN: usize = 1_000_000; // 1 MB
         if code.len() > MAX_CODE_LEN {
-            return Ok(CallToolResult::error(vec![Content::text(format!(
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                 "Code too large ({} bytes, max {MAX_CODE_LEN})",
                 code.len()
             ))]));
         }
         const MAX_ALT_LEN: usize = 2000;
         if alt.len() > MAX_ALT_LEN {
-            return Ok(CallToolResult::error(vec![Content::text(format!(
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                 "Alt text too long ({} bytes, max {MAX_ALT_LEN})",
                 alt.len()
             ))]));
@@ -133,7 +134,9 @@ impl ScryServer {
             Ok(r) => r,
             Err(e) => {
                 // Python errors → CallToolResult::error so the model sees the traceback
-                return Ok(CallToolResult::error(vec![Content::text(e.to_string())]));
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    e.to_string(),
+                )]));
             }
         };
 
@@ -153,7 +156,7 @@ impl ScryServer {
                     board.namespace = namespace;
                     board.updated_at = Utc::now();
                 }
-                return Ok(CallToolResult::success(vec![Content::text(msg)]));
+                return Ok(CallToolResult::success(vec![ContentBlock::text(msg)]));
             }
         };
 
@@ -161,7 +164,9 @@ impl ScryServer {
         // it. This catches model mistakes (unescaped &, `--` in comments,
         // unclosed tags) with a clearer error than the renderer would give.
         if let Err(e) = render::validate_xml(&svg_content) {
-            return Ok(CallToolResult::error(vec![Content::text(e.to_string())]));
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                e.to_string(),
+            )]));
         }
 
         // Inject <desc> into the SVG so the alt text travels with the asset.
@@ -171,7 +176,9 @@ impl ScryServer {
             match render::inject_svg_desc(&svg_content, &alt) {
                 Ok(s) => s,
                 Err(e) => {
-                    return Ok(CallToolResult::error(vec![Content::text(e.to_string())]));
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(
+                        e.to_string(),
+                    )]));
                 }
             }
         };
@@ -181,7 +188,7 @@ impl ScryServer {
             Ok(png) => png,
             Err(e) => {
                 // Render errors are also tool-level so the model can fix its SVG
-                return Ok(CallToolResult::error(vec![Content::text(format!(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "SVG render failed: {e}"
                 ))]));
             }
@@ -292,8 +299,8 @@ impl ScryServer {
         }
 
         Ok(CallToolResult::success(vec![
-            Content::image(png_base64, "image/png"),
-            Content::text(text_parts.join("\n\n")),
+            ContentBlock::image(png_base64, "image/png"),
+            ContentBlock::text(text_parts.join("\n\n")),
         ]))
     }
 
@@ -318,7 +325,7 @@ impl ScryServer {
         let board_data: Vec<BoardSummary> = {
             let boards = self.state.boards.read().await;
             if boards.is_empty() {
-                return Ok(CallToolResult::success(vec![Content::text(
+                return Ok(CallToolResult::success(vec![ContentBlock::text(
                     "No boards yet. Use the whiteboard tool to create one.",
                 )]));
             }
@@ -351,9 +358,9 @@ impl ScryServer {
             if !b.alt.is_empty() {
                 info.push_str(&format!("\nAlt: {}", b.alt));
             }
-            content.push(Content::text(info));
+            content.push(ContentBlock::text(info));
             if !b.png.is_empty() {
-                content.push(Content::image(BASE64.encode(&b.png), "image/png"));
+                content.push(ContentBlock::image(BASE64.encode(&b.png), "image/png"));
             }
         }
 
@@ -361,28 +368,24 @@ impl ScryServer {
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for ScryServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo {
-            protocol_version: ProtocolVersion::V_2025_03_26,
-            capabilities: ServerCapabilities::builder()
-                .enable_tools()
-                .build(),
-            server_info: Implementation {
-                name: "scry-mcp".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
-                title: Some("Scry — Computational Scrying Glass".into()),
-                description: Some("MCP server for generating SVG visuals via Python code with live web gallery".into()),
-                icons: None,
-                website_url: None,
-            },
-            instructions: Some(
+    fn get_info(&self) -> ServerConfig {
+        let server_info = Implementation::new("scry-mcp", env!("CARGO_PKG_VERSION"))
+            .with_title("Scry — Computational Scrying Glass")
+            .with_description(
+                "MCP server for generating SVG visuals via Python code with live web gallery",
+            );
+        // No protocol version pin: rmcp negotiates across
+        // `supported_protocol_versions()` (all KNOWN_VERSIONS), answering
+        // `initialize` for 2025-11-25 and older and `server/discover` for
+        // 2026-07-28. See tests/mcp_in_process.rs.
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(server_info)
+            .with_instructions(
                 "Scry: computational scrying glass. Use 'whiteboard' to execute Python code \
                  that generates SVG visuals. Call svg('<svg>...</svg>') in your code to render. \
-                 Variables persist per board."
-                    .into(),
-            ),
-        }
+                 Variables persist per board.",
+            )
     }
 }
