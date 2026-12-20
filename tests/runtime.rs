@@ -862,6 +862,15 @@ async fn whiteboard_binds_new_boards_to_the_default_loadout() {
         },
     )
     .await;
+    // The schema describes the default loadout's preloads, not the
+    // classic stdlib list.
+    let wb = rig.tool("whiteboard");
+    let code_doc = wb.input_schema["properties"]["code"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(code_doc.contains("default loadout (mini)"), "{code_doc}");
+    assert!(code_doc.contains("preimported: j"), "{code_doc}");
+    assert!(!code_doc.contains("colorsys"), "{code_doc}");
     let code = format!("label = j.dumps('ok')\n{VALID_SVG_CODE}");
     let r = to_json(
         &rig.client
@@ -1270,6 +1279,17 @@ async fn tools_carry_annotations_titles_and_the_loadout_enum() {
                 );
             }
         }
+        let code_doc = rig.tool("whiteboard").input_schema["properties"]["code"]["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            code_doc.contains(
+                "default loadout (svg); preimported: math, random, json, re, textwrap, \
+                 itertools, functools, collections, colorsys, hashlib, string, dataclasses"
+            ),
+            "{code_doc}"
+        );
         let close = rig.tool("notebook_close").annotations.clone().unwrap();
         assert_eq!(
             (close.destructive_hint, close.idempotent_hint),

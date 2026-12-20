@@ -49,13 +49,8 @@ use tokio_util::task::TaskTracker;
 pub struct WhiteboardParams {
     /// Name of the board (creates new if doesn't exist)
     pub name: String,
-    /// Python code to execute. Call svg('<svg>...</svg>') to set SVG content.
-    /// Variables persist across calls to the same board.
-    /// Preimported: math, random, json, re, textwrap, itertools, functools,
-    /// collections, colorsys, hashlib, string, dataclasses.
-    /// WIDTH and HEIGHT are preset to board dimensions.
-    /// What else can be imported depends on the server's sandbox setting,
-    /// stated in the tool description.
+    /// Python code to execute. Replaced in the published schema by one that
+    /// names the default loadout's preloads.
     pub code: String,
     /// Board width in pixels (default 800)
     pub width: Option<u32>,
@@ -573,6 +568,41 @@ impl ScryServer {
         );
         wb.title = Some("Whiteboard: Python to SVG".into());
         wb.annotations = Some(effects("Whiteboard: Python to SVG"));
+        // What a new board has preimported is the default loadout's, which
+        // depends on configuration (--default-loadout, user loadouts).
+        let preimported = loadouts
+            .get(default)
+            .map(|l| {
+                let binds: Vec<&str> = l.preload.iter().map(|p| p.binds()).collect();
+                if binds.is_empty() {
+                    "nothing".to_string()
+                } else {
+                    binds.join(", ")
+                }
+            })
+            .expect("the default loadout exists (checked above)");
+        let mut input = (*wb.input_schema).clone();
+        input
+            .get_mut("properties")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("the whiteboard input schema has properties")
+            .insert(
+                "code".into(),
+                serde_json::json!({
+                    "type": "string",
+                    "description": format!(
+                        "Python code to execute. Call svg('<svg>...</svg>') to set SVG content.\n\
+                         Variables persist across calls to the same board.\n\
+                         A new board uses the default loadout ({default}); preimported: \
+                         {preimported}. A board first used by `python` keeps that notebook's \
+                         loadout.\n\
+                         WIDTH and HEIGHT are preset to board dimensions.\n\
+                         What else can be imported depends on the loadout and the server's \
+                         sandbox setting, stated in the tool description."
+                    ),
+                }),
+            );
+        wb.input_schema = Arc::new(input);
 
         let py = &mut tool_router
             .map
