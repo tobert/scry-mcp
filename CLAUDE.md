@@ -105,3 +105,7 @@ touched, so libraries import normally. The tool description and server instructi
 posture, computed from config. Cells get `--exec-timeout` seconds (default 30) before SIGINT.
 `--max-workers` (default 16) caps notebooks.
 
+
+Linux-only for now, by implementation rather than by design (Amy: "leave space for macos").
+OS-specific calls live in the files `docs/porting.md` lists; keep new ones there, behind the
+functions those files already expose.
