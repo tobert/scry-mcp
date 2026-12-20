@@ -303,11 +303,14 @@ pub struct CellEntry {
     pub stderr_truncated_bytes: u64,
     /// The board version this cell published, if any.
     pub board_version: Option<BoardRef>,
-    /// This cell ran in a namespace with no earlier cells in it: the
-    /// notebook's first cell in this server process, or the first after its
-    /// worker died. Cells from here on rebuild state from scratch.
+    /// This cell was the first to run in its namespace (no earlier cell
+    /// ran there): the notebook's first cell in this server process, or the
+    /// first after a close, a requested restart or its worker dying. Cells
+    /// from here on rebuild state from scratch. A cancelled cell counts if
+    /// it was delivered to the worker.
     pub new_namespace: bool,
-    /// Why the previous worker died, if this cell's run restarted it.
+    /// Why the previous worker died, if this cell was the first in the
+    /// namespace that replaced it.
     pub restart_reason: Option<String>,
     pub sandbox: bool,
     /// The notebook's loadout. (Absent in logs from before loadouts: those

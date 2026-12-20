@@ -228,6 +228,25 @@ impl Outcome {
     }
 }
 
+/// A notebook's current Python namespace (interpreter), as the executor
+/// knows it. This is persistent executor state, not part of any one run's
+/// result: a caller that never saw a run's result (a cancelled call) can
+/// still learn, on its next call, that the namespace changed and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Namespace {
+    /// Unique among every namespace started in this process, by any
+    /// notebook: a new one each time a notebook is created or its dead
+    /// worker is replaced.
+    pub id: u64,
+    /// Why this namespace replaced a dead worker's. `None` if the
+    /// notebook was created with it.
+    pub restart_reason: Option<String>,
+    /// [`RunRequest::label`] of the first cell delivered to it (at least
+    /// in part), if any has been: that cell, and every one after it, ran
+    /// here.
+    pub first_cell: Option<String>,
+}
+
 /// This run had to start a fresh worker because the previous one died.
 #[derive(Debug, Clone)]
 pub struct Restart {
@@ -372,6 +391,19 @@ pub trait Executor: Send + Sync {
     /// The loadout a notebook holding a worker slot (starting, alive or
     /// dead, but not closing) was created with.
     fn notebook_loadout(&self, notebook: &str) -> Option<String>;
+
+    /// The notebook's current namespace, if it holds a worker slot. It
+    /// changes only while a cell call is running on the notebook, so after
+    /// [`Executor::run`] returns, or after [`Executor::settle`] for a
+    /// cancelled one, it describes where that cell ran (if it was
+    /// delivered).
+    fn namespace(&self, notebook: &str) -> Option<Namespace>;
+
+    /// Wait until no call to [`Executor::run`] is in flight on the
+    /// notebook, including one whose future was dropped (its cell is being
+    /// skipped, interrupted or killed on its own). Returns at once if the
+    /// notebook has no slot.
+    fn settle<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, ()>;
 
     /// Start a worker on `spec` outside any notebook (no slot used), wait
     /// until it is ready (preloads imported, prelude run), then stop it.

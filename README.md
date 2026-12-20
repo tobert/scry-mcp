@@ -312,8 +312,8 @@ and continuing across restarts), the code, stdout and stderr as captured
 (with truncated byte counts), a status (`ok`, `error`, `interrupted`,
 `killed`, `not_delivered`, `crashed`, `worker_failed`, `not_run`,
 `cancelled`), the error or traceback, any SVG or archive error, the board
-version it published, whether it was the first cell in a new namespace (and
-why the previous worker died, if it did), the sandbox setting, start and
+version it published, whether it was the first cell to run in its namespace
+(and why the previous worker died, if that namespace replaced one), the sandbox setting, start and
 finish times, and duration, plus the tool (`python` or `whiteboard`), the
 notebook's loadout, and a reference for every display output (index, kind
 `display` or `result`, MIME type, file under `outputs/`, size, image

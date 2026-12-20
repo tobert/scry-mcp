@@ -778,6 +778,188 @@ async fn after_a_worker_dies_the_notice_names_the_archive_and_the_count() {
     client.cancel().await.expect("cancel");
 }
 
+/// Start a cell on `board` that sets `y = 1`, then spins until cancelled;
+/// cancel it once it is running (rmcp sends notifications/cancelled).
+async fn start_then_cancel(client: &Client, board: &str, tag: &str) {
+    let running = Marker::new(tag);
+    let spin = format!("y = 1\n{}\nwhile True: pass", running.touch_py());
+    let call = client.call_tool(whiteboard_call(board, &spin));
+    tokio::pin!(call);
+    tokio::select! {
+        r = &mut call => panic!("the spin cell finished on its own: {r:?}"),
+        _ = running.wait(Duration::from_secs(30)) => {}
+    }
+}
+
+/// After a scry restart, the first cell runs in a new namespace and is
+/// cancelled while running. SIGINT leaves that interpreter alive, with
+/// what the cell did, so the next cell is not "new, empty"; but the model
+/// never saw the cancelled cell's result, so the next result still says
+/// the state from before the restart is gone, and since which cell.
+#[tokio::test]
+async fn a_cancelled_first_cell_after_a_restart_keeps_its_namespace() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    {
+        let (server, archive) =
+            archived_server(&dir, open_config(), Duration::from_secs(600)).await;
+        let client = client_for(server).await;
+        assert_eq!(cell_id(&call(&client, "rs", "x = 41").await), "rs#1");
+        release(client, archive).await;
+    }
+    let (server, archive) = archived_server(&dir, open_config(), Duration::from_secs(600)).await;
+    let client = client_for(server).await;
+    start_then_cancel(&client, "rs", "restart-cancel").await;
+
+    let r = call(&client, "rs", "print('y =', y)").await;
+    assert_eq!(cell_id(&r), "rs#3");
+    let text = result_text(&r);
+    assert!(
+        text.contains("--- stdout ---\ny = 1"),
+        "the interrupted cell's namespace survived: {text}"
+    );
+    assert!(!text.contains("new, empty"), "{text}");
+    let rest = after_cell_line(&text, "rs");
+    assert!(
+        rest.starts_with("NOTE: board 'rs' has had a new Python namespace since cell rs#2"),
+        "{text}"
+    );
+    assert!(rest.contains("scry was restarted"), "{text}");
+    // Said once.
+    let r = call(&client, "rs", "z = 1").await;
+    assert!(!result_text(&r).contains("NOTE"), "{r}");
+    release(client, archive).await;
+
+    let log = read_log(&dir, "rs");
+    let statuses: Vec<_> = log.iter().map(|e| e["status"].clone()).collect();
+    assert_eq!(statuses, ["ok", "cancelled", "ok", "ok"]);
+    let flags: Vec<_> = log.iter().map(|e| e["new_namespace"].clone()).collect();
+    assert_eq!(flags, [true, true, false, false], "{log:#?}");
+}
+
+/// A worker that dies while idle is replaced by the next call, and that
+/// call is cancelled while its cell runs in the replacement. The restart
+/// must still reach the model: the next result says the namespace was
+/// reset, and why.
+#[tokio::test]
+async fn a_restart_seen_only_by_a_cancelled_cell_is_reported_next() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    let (server, _archive) = archived_server(&dir, open_config(), Duration::from_secs(600)).await;
+    let client = client_for(server).await;
+    let r = call(
+        &client,
+        "rc",
+        "import os, threading\nprint(os.getpid())\nthreading.Timer(0.2, lambda: os._exit(7)).start()",
+    )
+    .await;
+    assert!(!is_error(&r), "{r}");
+    let pid: u32 = result_text(&r)
+        .split("--- stdout ---\n")
+        .nth(1)
+        .and_then(|s| s.lines().next())
+        .and_then(|l| l.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no pid in {r}"));
+    assert!(
+        eventually(Duration::from_secs(10), || pid_not_running(pid)).await,
+        "the worker exited while idle"
+    );
+    start_then_cancel(&client, "rc", "replacement-cancel").await;
+
+    let r = call(&client, "rc", "print('y =', y)").await;
+    assert_eq!(cell_id(&r), "rc#3");
+    let text = result_text(&r);
+    assert!(text.contains("--- stdout ---\ny = 1"), "{text}");
+    let rest = after_cell_line(&text, "rc");
+    assert!(
+        rest.starts_with("NOTE: board 'rc' has had a new Python namespace since cell rc#2"),
+        "{text}"
+    );
+    assert!(rest.contains("exited while idle"), "the reason: {text}");
+    client.cancel().await.expect("cancel");
+
+    let log = read_log(&dir, "rc");
+    assert_eq!(log[1]["status"], "cancelled", "{}", log[1]);
+    assert_eq!(log[1]["new_namespace"], true, "{}", log[1]);
+    assert!(
+        log[1]["restart_reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("exited while idle")),
+        "{}",
+        log[1]
+    );
+    assert_eq!(log[2]["new_namespace"], false, "{}", log[2]);
+    assert!(log[2]["restart_reason"].is_null(), "{}", log[2]);
+}
+
+/// The first run after an idle worker death fails in the replacement
+/// worker (it breaks the protocol). That cell still ran in a new namespace,
+/// and both its log entry and its result say so, with the reason.
+#[tokio::test]
+async fn a_worker_failure_right_after_a_restart_keeps_the_restart() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let first = unique_temp_path("first-incarnation");
+    let pid_file = unique_temp_path("first-pid");
+    let fake = FakeWorker::new(
+        "fail-after-restart",
+        &format!(
+            "ready()\n\
+             if not os.path.exists('{first}'):\n\
+             \x20   open('{first}', 'w').close()\n\
+             \x20   open('{pid}', 'w').write(str(os.getpid()))\n\
+             \x20   m = recv()\n\
+             \x20   send({{'type': 'done', 'id': m['id'], 'result': {{'svg': None, 'error': None}}}})\n\
+             \x20   time.sleep(0.2)\n\
+             \x20   os._exit(0)\n\
+             m = recv()\n\
+             send({{'type': 'done', 'id': m['id'] + 41, 'result': {{'svg': None, 'error': None}}}})\n\
+             time.sleep(1000)",
+            first = first.display(),
+            pid = pid_file.display(),
+        ),
+    );
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    let (server, _archive) = archived_server(&dir, fake.config(), Duration::from_secs(30)).await;
+    let client = client_for(server).await;
+    assert!(!is_error(&call(&client, "wf", "pass").await));
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        eventually(Duration::from_secs(10), || pid_not_running(pid)).await,
+        "the first worker exited while idle"
+    );
+    let r = call(&client, "wf", "pass").await;
+    assert!(is_error(&r), "{r}");
+    let text = result_text(&r);
+    assert!(text.contains("unexpected message"), "{text}");
+    let rest = after_cell_line(&text, "wf");
+    assert!(
+        rest.starts_with("NOTE: board 'wf' was restarted with a fresh Python interpreter"),
+        "{text}"
+    );
+    assert!(rest.contains("exited while idle"), "{text}");
+    client.cancel().await.expect("cancel");
+    let _ = std::fs::remove_file(&first);
+    let _ = std::fs::remove_file(&pid_file);
+
+    let log = read_log(&dir, "wf");
+    assert_eq!(log[1]["status"], "worker_failed", "{}", log[1]);
+    assert_eq!(log[1]["new_namespace"], true, "{}", log[1]);
+    assert!(
+        log[1]["restart_reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("exited while idle")),
+        "{}",
+        log[1]
+    );
+}
+
 #[tokio::test]
 async fn without_an_archive_ids_still_appear_and_notices_say_nothing_is_kept() {
     let _wd = Watchdog::new(WATCHDOG);

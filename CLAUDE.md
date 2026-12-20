@@ -65,8 +65,11 @@ The archive (`src/archive.rs`, `--state-dir`; `serve` defaults to
 `$XDG_STATE_HOME/scry/<socket-stem>-<hash8>`, `stdio` to none) writes every published board
 version and every cell through to disk and loads it at startup. Amy: "the gallery can view,
 and the mcp can recall, but we don't try to bring an interpreter back exactly". Never replay
-or restore Python state; a notebook's first result in a new namespace says so and names its
-cell log. Retention is "keep everything" with manual pruning. The state dir gets the socket
+or restore Python state; a notebook's first answered result in a namespace the model hasn't
+seen says so and names its cell log. Namespaces are executor state (`Executor::namespace`: a
+process-unique id, restart reason, first delivered cell), not part of one `RunOutput`, so a
+change seen only by a cancelled call (the server `settle`s it before logging) is reported by
+the next answered call; the server tracks what it has told the model (`NotebookState::told`). Retention is "keep everything" with manual pruning. The state dir gets the socket
 path rules (`socket::open_private_dir`) and an flock on `STATE/lock` (a second process exits
 with an error). Board/notebook names go on disk through `archive::encode_name` (injective;
 the real name lives in the metadata). Writes are temp+fsync+rename+dir fsync, and a

@@ -57,8 +57,8 @@
 use super::protocol::{self, CellResult, FromWorker, KIND_LOG, KIND_MSG, ToWorker};
 use super::spawner;
 use super::{
-    Captured, DisplayItem, ExecError, Executor, InterruptCause, NotebookSpec, Outcome, Restart,
-    RunOutput, RunRequest, ShutdownReport,
+    Captured, DisplayItem, ExecError, Executor, InterruptCause, Namespace, NotebookSpec, Outcome,
+    Restart, RunOutput, RunRequest, ShutdownReport,
 };
 use futures_core::future::BoxFuture;
 use std::collections::HashMap;
@@ -765,6 +765,9 @@ enum SlotState {
 struct Slot {
     /// How the notebook's namespace is set up, for every worker it gets.
     spec: Arc<NotebookSpec>,
+    /// Its current namespace: replaced whenever a fresh worker replaces a
+    /// dead one, and outlives any one run (see [`Namespace`]).
+    namespace: Mutex<Namespace>,
     state: Arc<tokio::sync::Mutex<SlotState>>,
     /// While a cell is in flight, the way to ask its driving task to
     /// interrupt it. One `Notify` per cell, so a request that arrives as a
@@ -789,10 +792,22 @@ enum Teardown {
     Released,
 }
 
+/// Ids for [`Namespace::id`], unique in this process.
+static NEXT_NAMESPACE: AtomicU64 = AtomicU64::new(1);
+
+fn new_namespace(restart_reason: Option<String>) -> Namespace {
+    Namespace {
+        id: NEXT_NAMESPACE.fetch_add(1, Ordering::Relaxed),
+        restart_reason,
+        first_cell: None,
+    }
+}
+
 impl Slot {
     fn new(spec: Arc<NotebookSpec>) -> Self {
         Self {
             spec,
+            namespace: Mutex::new(new_namespace(None)),
             state: Arc::new(tokio::sync::Mutex::new(SlotState::Starting)),
             running: Mutex::new(None),
             closing: AtomicBool::new(false),
@@ -1657,6 +1672,7 @@ async fn run_on(
             let worker =
                 spawn_worker(&config, &tasks, &notebook, &slot.spec, &mut shutdown).await?;
             *state = SlotState::Live(Box::new(worker));
+            *slot.namespace.lock().unwrap() = new_namespace(Some(reason.clone()));
             Some(Restart { reason })
         }
     };
@@ -1665,8 +1681,19 @@ async fn run_on(
     };
 
     let started = Instant::now();
+    let label = request.label.clone();
     let result = drive_cell(worker, &slot, &ticket, request, &config, &mut shutdown).await;
     *slot.running.lock().unwrap() = None;
+    // Delivery began unless nothing was sent (cancelled first, or the
+    // request couldn't be framed): the cell ran in this namespace, however
+    // it ended.
+    if matches!(result, Ok(Some(_)) | Err(DriveError::Worker(_))) {
+        slot.namespace
+            .lock()
+            .unwrap()
+            .first_cell
+            .get_or_insert(label);
+    }
 
     let CellParts {
         outcome,
@@ -2100,6 +2127,23 @@ impl Executor for WorkerExecutor {
             return None;
         }
         Some(slot.spec.loadout.clone())
+    }
+
+    fn namespace(&self, notebook: &str) -> Option<Namespace> {
+        let slot = self.slot(notebook)?;
+        let ns = slot.namespace.lock().unwrap().clone();
+        Some(ns)
+    }
+
+    fn settle<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // A run holds its slot's state lock from before it starts (or
+            // restarts) a worker until its cell is over, and the lock is
+            // fair: once we have it, every run queued before us is done.
+            if let Some(slot) = self.slot(notebook) {
+                drop(slot.state.lock().await);
+            }
+        })
     }
 
     fn probe(&self, spec: Arc<NotebookSpec>) -> BoxFuture<'_, Result<Duration, String>> {

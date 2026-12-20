@@ -798,6 +798,80 @@ async fn cancelled_stubborn_cell_is_killed() {
     assert!(reason.contains("the call was cancelled"), "{reason}");
 }
 
+/// The namespace is executor state: an id per interpreter, the reason it
+/// replaced a dead one, and the first cell delivered to it. A cell
+/// cancelled while queued is never delivered, so it isn't recorded.
+#[tokio::test]
+async fn namespaces_outlive_runs_and_record_their_first_cell() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let ex = Arc::new(open_executor());
+    ex.create("ns").await.unwrap();
+    let first = ex
+        .namespace("ns")
+        .expect("a created notebook has a namespace");
+    assert_eq!(first.restart_reason, None);
+    assert_eq!(first.first_cell, None);
+    // Queued behind a running cell, then dropped: never delivered.
+    let running = Marker::new("ns-queued");
+    let busy = {
+        let ex = ex.clone();
+        let code = format!("{}\nimport time\ntime.sleep(1)", running.touch_py());
+        tokio::spawn(async move {
+            ex.run("ns", RunRequest::new(code, T).with_label("ns#1"))
+                .await
+        })
+    };
+    running.wait(T).await;
+    drop_queued(ex.run("ns", RunRequest::new("pass", T).with_label("ns#2"))).await;
+    busy.await.unwrap().unwrap();
+    ex.settle("ns").await;
+    let ns = ex.namespace("ns").unwrap();
+    assert_eq!(ns.id, first.id);
+    assert_eq!(ns.first_cell.as_deref(), Some("ns#1"));
+    // A crash ends it; the next run starts another, with a reason.
+    let out = ex
+        .run(
+            "ns",
+            RunRequest::new("import os\nos._exit(3)", T).with_label("ns#3"),
+        )
+        .await
+        .unwrap();
+    assert!(out.outcome.notebook_died(), "{out:?}");
+    let out = ex
+        .run("ns", RunRequest::new("pass", T).with_label("ns#4"))
+        .await
+        .unwrap();
+    assert!(out.restarted.is_some());
+    let ns = ex.namespace("ns").unwrap();
+    assert_ne!(ns.id, first.id);
+    assert!(
+        ns.restart_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("exited unexpectedly")),
+        "{ns:?}"
+    );
+    assert_eq!(ns.first_cell.as_deref(), Some("ns#4"));
+}
+
+/// Poll `call` once (so it is queued) and drop it.
+async fn drop_queued<F: std::future::Future>(call: F)
+where
+    F::Output: std::fmt::Debug,
+{
+    tokio::pin!(call);
+    if let Some(r) = futures_poll_once(&mut call).await {
+        panic!("the queued call finished at once: {r:?}");
+    }
+}
+
+async fn futures_poll_once<F: std::future::Future + Unpin>(f: &mut F) -> Option<F::Output> {
+    std::future::poll_fn(|cx| match std::pin::Pin::new(&mut *f).poll(cx) {
+        std::task::Poll::Ready(v) => std::task::Poll::Ready(Some(v)),
+        std::task::Poll::Pending => std::task::Poll::Ready(None),
+    })
+    .await
+}
+
 /// A worker that dies while idle (OOM killer, kill -9) is noticed before the
 /// next cell is sent: the cell runs in a fresh worker and the restart is
 /// reported, instead of a "crash" of a cell that never ran.

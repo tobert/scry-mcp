@@ -20,14 +20,14 @@ use crate::board::{
     AppState, Board, BoardEvent, BoardEventType, SharedState, Snapshot, validate_board_name,
 };
 use crate::display::{self, Budget, Output, Usage};
-use crate::exec::{ExecError, Executor, RunRequest, SANDBOX_BLOCKED_BUILTINS};
+use crate::exec::{ExecError, Executor, Namespace, RunRequest, SANDBOX_BLOCKED_BUILTINS};
 use crate::loadout::{LoadoutSet, Status};
 use crate::render;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
 use futures_core::future::BoxFuture;
-use report::{CellReport, error_result, failure_summary, namespace_notice};
+use report::{CellReport, Reset, error_result, failure_summary, namespace_notice};
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
@@ -302,7 +302,10 @@ pub struct ScryServer {
     notebooks: Arc<Mutex<HashMap<String, NotebookState>>>,
 }
 
-/// Why a notebook's next cell runs in a fresh namespace.
+/// Why this server created a notebook's latest namespace (its worker),
+/// for the notice that tells the model its state is gone. A namespace that
+/// replaced a dead worker carries its own reason
+/// ([`Namespace::restart_reason`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fresh {
     /// Nothing has run in this server process yet.
@@ -313,24 +316,48 @@ pub(crate) enum Fresh {
     Requested,
 }
 
-/// What the server tracks about a notebook between calls.
+/// What the server tracks about a notebook between calls. Namespaces are
+/// the executor's ([`Executor::namespace`], persistent across runs); the
+/// server compares them with what it has seen and what it has told the
+/// model, so a change seen only by a cancelled call is still reported.
 #[derive(Debug, Clone, Copy)]
 struct NotebookState {
     history: NotebookHistory,
-    /// No cell has run in the current namespace yet: the next result that
-    /// ran a cell says the namespace is new, if there were earlier cells.
-    fresh: bool,
+    /// Why the latest namespace this server created was created.
     why: Fresh,
+    /// The latest namespace a cell is known to have run in (been
+    /// delivered to, however it ended).
+    ran_in: Option<u64>,
+    /// Cells ran in some namespace before `ran_in`: in this process, or
+    /// in an earlier one (restored from the archive). Its state is gone.
+    ran_before: bool,
+    /// The namespace the last answered result (not cancelled) ran in: what
+    /// the model knows about. A namespace it doesn't know about gets a
+    /// notice in the next answered result.
+    told: Option<u64>,
 }
 
 impl Default for NotebookState {
     fn default() -> Self {
         Self {
             history: NotebookHistory::default(),
-            fresh: true,
             why: Fresh::Start,
+            ran_in: None,
+            ran_before: false,
+            told: None,
         }
     }
+}
+
+/// Where a numbered cell ran, as far as the log and the model are told.
+#[derive(Debug, Default)]
+struct NamespaceReport {
+    /// The cell was the first to run in its namespace.
+    new_namespace: bool,
+    /// Why its namespace replaced a dead worker's, if it was the first.
+    restart_reason: Option<String>,
+    /// For the model, if its namespace isn't the one it last knew.
+    notice: Option<String>,
 }
 
 /// One lock per notebook (board) name, held for a whole tool call. An
@@ -656,6 +683,8 @@ impl ScryServer {
                 name,
                 NotebookState {
                     history,
+                    // Those cells ran in a process that is gone.
+                    ran_before: history.cells > 0,
                     ..NotebookState::default()
                 },
             );
@@ -678,21 +707,74 @@ impl ScryServer {
         (state.history.last_cell, before)
     }
 
-    fn set_fresh(&self, notebook: &str, fresh: bool) {
+    /// The notebook's namespace is gone, because of `why`; the next one
+    /// this server creates is new for that reason.
+    fn mark_fresh(&self, notebook: &str, why: Fresh) {
         self.notebooks
             .lock()
             .unwrap()
             .entry(notebook.to_string())
             .or_default()
-            .fresh = fresh;
+            .why = why;
     }
 
-    /// The notebook's namespace is gone, because of `why`.
-    fn mark_fresh(&self, notebook: &str, why: Fresh) {
+    /// Where cell `cell_id` ran, from the executor's namespace `ns` as it
+    /// is after the cell's run (or, for a cancelled cell, after it
+    /// settled). `answered`: the result goes back to the model (not
+    /// cancelled), so a notice in it counts as told. `earlier` is how many
+    /// cells the notebook had before this one.
+    fn observe_namespace(
+        &self,
+        noun: &str,
+        name: &str,
+        cell_id: &str,
+        ns: Option<Namespace>,
+        answered: bool,
+        earlier: u64,
+    ) -> NamespaceReport {
+        // Gone from the executor (it is shutting down): nothing to say.
+        let Some(ns) = ns else {
+            return NamespaceReport::default();
+        };
+        let Some(first) = ns.first_cell.as_deref() else {
+            // Nothing has run in it, this cell included: nothing to tell yet.
+            return NamespaceReport::default();
+        };
+        let new_namespace = first == cell_id;
         let mut notebooks = self.notebooks.lock().unwrap();
-        let state = notebooks.entry(notebook.to_string()).or_default();
-        state.fresh = true;
-        state.why = why;
+        let state = notebooks.entry(name.to_string()).or_default();
+        if state.ran_in != Some(ns.id) {
+            state.ran_before |= state.ran_in.is_some();
+            state.ran_in = Some(ns.id);
+        }
+        let mut notice = None;
+        if answered {
+            if state.told != Some(ns.id) && (ns.restart_reason.is_some() || state.ran_before) {
+                let reset = match &ns.restart_reason {
+                    Some(reason) => Reset::Died(reason),
+                    None => Reset::Fresh(state.why),
+                };
+                let since = (!new_namespace).then_some(first);
+                notice = Some(namespace_notice(
+                    noun,
+                    name,
+                    reset,
+                    since,
+                    earlier,
+                    self.options.archive.as_deref(),
+                ));
+            }
+            state.told = Some(ns.id);
+        }
+        NamespaceReport {
+            new_namespace,
+            restart_reason: if new_namespace {
+                ns.restart_reason.clone()
+            } else {
+                None
+            },
+            notice,
+        }
     }
 
     /// Append `entry` to the cell log (if this instance archives), and put
@@ -1060,10 +1142,8 @@ impl ScryServer {
                 )),
                 r = self.executor.create_with(&name, Arc::new(l.spec())) => r,
             };
-            match created {
-                // A new namespace: the next cell that runs is its first.
-                Ok(()) => self.set_fresh(&name, true),
-                Err(e) => return error_result(e.to_string()),
+            if let Err(e) = created {
+                return error_result(e.to_string());
             }
             if tool == Tool::Python && !call.restart {
                 let binds: Vec<&str> = l.preload.iter().map(|p| p.binds()).collect();
@@ -1094,6 +1174,7 @@ impl ScryServer {
         // From here the cell has a number, and every way out goes through
         // `conclude`, which logs it.
         let (cell, before) = self.begin_cell(&name);
+        let earlier = before.history.cells;
         let cell_id = format!("{name}#{cell}");
         let mut entry = CellEntry {
             cell,
@@ -1109,7 +1190,7 @@ impl ScryServer {
             stderr: String::new(),
             stderr_truncated_bytes: 0,
             board_version: None,
-            new_namespace: before.fresh,
+            new_namespace: false,
             restart_reason: None,
             sandbox: self.executor.sandboxed(),
             loadout: Some(loadout.clone()),
@@ -1134,6 +1215,19 @@ impl ScryServer {
                 let msg = "Cancelled by the client. If the cell had not started it will not run; \
                            if it was running it was sent SIGINT and will be killed if it ignores \
                            that.";
+                // Wait until the cell is skipped, interrupted or killed, so
+                // the log says where it ran; the model is told next time.
+                self.executor.settle(&name).await;
+                let ns = self.observe_namespace(
+                    noun,
+                    &name,
+                    &cell_id,
+                    self.executor.namespace(&name),
+                    false,
+                    earlier,
+                );
+                entry.new_namespace = ns.new_namespace;
+                entry.restart_reason = ns.restart_reason;
                 entry.status = CellStatus::Cancelled;
                 entry.error = Some(format!("{msg} Its output was not captured."));
                 entry.duration_ms = wall_ms(entry.started_at);
@@ -1142,6 +1236,16 @@ impl ScryServer {
             }
             r = self.executor.run(&name, request) => r,
         };
+        let ns = self.observe_namespace(
+            noun,
+            &name,
+            &cell_id,
+            self.executor.namespace(&name),
+            true,
+            earlier,
+        );
+        entry.new_namespace = ns.new_namespace;
+        entry.restart_reason = ns.restart_reason;
         let result = match run {
             Ok(r) => r,
             Err(e) => {
@@ -1151,25 +1255,20 @@ impl ScryServer {
                 };
                 entry.error = Some(e.to_string());
                 entry.duration_ms = wall_ms(entry.started_at);
-                let r = unrun(tool, &entry, &format!("Cell: {cell_id}\n\n{e}"));
+                let mut text = vec![format!("Cell: {cell_id}")];
+                text.extend(ns.notice.clone());
+                text.push(e.to_string());
+                let mut r = unrun(tool, &entry, &text.join("\n\n"));
+                if let (Some(notice), Some(sc)) = (ns.notice, r.structured_content.as_mut()) {
+                    sc["notices"] = serde_json::json!([notice]);
+                }
                 return self.conclude(Some(board_op), entry, r).await;
             }
         };
         entry.status = CellStatus::of(&result.outcome);
         entry.set_output(&result.stdout, &result.stderr);
         entry.duration_ms = result.elapsed.as_millis() as u64;
-        entry.restart_reason = result.restarted.as_ref().map(|r| r.reason.clone());
-        entry.new_namespace = before.fresh || result.restarted.is_some();
-        // A cell ran in this namespace; if it died, the next one is new.
-        self.set_fresh(&name, result.outcome.notebook_died());
-        let notice = namespace_notice(
-            noun,
-            &name,
-            result.restarted.as_ref(),
-            before.fresh.then_some(before.why),
-            before.history.cells,
-            self.options.archive.as_deref(),
-        );
+        let notice = ns.notice;
 
         // What the cell displayed: validated, rendered, archived.
         let (outputs, outputs_archive_error, mut lease) = self
@@ -1289,7 +1388,13 @@ impl ScryServer {
                         outputs: outputs.iter().map(OutputInfo::of).collect(),
                         board: board_info,
                         error: failure.clone(),
-                        notices: report.notices.clone(),
+                        // The namespace notice first, as in the text.
+                        notices: report
+                            .notice
+                            .iter()
+                            .chain(&report.notices)
+                            .cloned()
+                            .collect(),
                         duration_ms: entry.duration_ms,
                     })
                     .expect("python results serialize"),
@@ -1940,13 +2045,17 @@ mod tests {
     #[test]
     fn report_puts_the_cell_and_restart_notice_first_and_keeps_output() {
         let mut result = output(Outcome::Ok);
-        result.restarted = Some(crate::exec::Restart {
-            reason: "it crashed".into(),
-        });
         result.stdout.text = "printed".into();
         let report = CellReport {
             cell: "b#4",
-            notice: namespace_notice("board", "b", result.restarted.as_ref(), None, 0, None),
+            notice: Some(namespace_notice(
+                "board",
+                "b",
+                Reset::Died("it crashed"),
+                None,
+                0,
+                None,
+            )),
             result: &result,
             outputs: &[],
             images_before: 0,
@@ -1972,11 +2081,14 @@ mod tests {
             (Fresh::Closed, "notebook_close"),
             (Fresh::Requested, "restart: true"),
         ] {
-            let text = namespace_notice("notebook", "n", None, Some(why), 3, None).unwrap();
+            let text = namespace_notice("notebook", "n", Reset::Fresh(why), None, 3, None);
             assert!(text.contains(says), "{text}");
+            assert!(text.contains("new, empty"), "{text}");
+            let text = namespace_notice("notebook", "n", Reset::Fresh(why), Some("n#2"), 3, None);
+            assert!(text.contains(says), "{text}");
+            assert!(text.contains("since cell n#2"), "{text}");
+            assert!(!text.contains("new, empty"), "{text}");
         }
-        assert!(namespace_notice("notebook", "n", None, Some(Fresh::Start), 0, None).is_none());
-        assert!(namespace_notice("notebook", "n", None, None, 3, None).is_none());
     }
 
     #[tokio::test]
@@ -2066,7 +2178,9 @@ mod tests {
     /// Runs no Python: a cell's code is the SVG it draws.
     #[derive(Default)]
     struct EchoExecutor {
-        notebooks: Mutex<HashMap<String, String>>,
+        /// Each notebook's loadout and namespace.
+        notebooks: Mutex<HashMap<String, (String, Namespace)>>,
+        next_namespace: std::sync::atomic::AtomicU64,
     }
 
     impl Executor for EchoExecutor {
@@ -2082,22 +2196,41 @@ mod tests {
             let r = if notebooks.contains_key(notebook) {
                 Err(ExecError::AlreadyExists(notebook.to_string()))
             } else {
-                notebooks.insert(notebook.to_string(), spec.loadout.clone());
+                let id = self
+                    .next_namespace
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let ns = Namespace {
+                    id,
+                    restart_reason: None,
+                    first_cell: None,
+                };
+                notebooks.insert(notebook.to_string(), (spec.loadout.clone(), ns));
                 Ok(())
             };
             Box::pin(async move { r })
         }
         fn notebook_loadout(&self, notebook: &str) -> Option<String> {
-            self.notebooks.lock().unwrap().get(notebook).cloned()
+            let notebooks = self.notebooks.lock().unwrap();
+            notebooks.get(notebook).map(|(l, _)| l.clone())
+        }
+        fn namespace(&self, notebook: &str) -> Option<Namespace> {
+            let notebooks = self.notebooks.lock().unwrap();
+            notebooks.get(notebook).map(|(_, ns)| ns.clone())
+        }
+        fn settle<'a>(&'a self, _notebook: &'a str) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
         }
         fn probe(&self, _spec: Arc<NotebookSpec>) -> BoxFuture<'_, Result<Duration, String>> {
             Box::pin(async { Ok(Duration::ZERO) })
         }
         fn run<'a>(
             &'a self,
-            _notebook: &'a str,
+            notebook: &'a str,
             request: RunRequest,
         ) -> BoxFuture<'a, Result<RunOutput, ExecError>> {
+            if let Some((_, ns)) = self.notebooks.lock().unwrap().get_mut(notebook) {
+                ns.first_cell.get_or_insert(request.label.clone());
+            }
             Box::pin(async move {
                 let mut out = output(Outcome::Ok);
                 out.svg = Some(request.code);
