@@ -1,0 +1,3 @@
+# Unrestricted: refused while the sandbox is on.
+preload = ["os", "sys", "math", "json", "re", "pathlib", "subprocess"]
+imports = "open"

@@ -1,0 +1,13 @@
+# matplotlib with an inline-backend-like display: see prelude.py.
+preload = ["numpy as np", "matplotlib", "matplotlib.pyplot as plt"]
+imports = "allowlist"
+allow = [
+    "numpy", "matplotlib", "io", "math", "random", "statistics", "json", "re",
+    "itertools", "functools", "collections", "datetime", "decimal", "fractions",
+    "colorsys", "string", "textwrap", "dataclasses",
+]
+prelude = "prelude.py"
+
+[env]
+# Headless: no display server, no GUI toolkit.
+MPLBACKEND = "Agg"

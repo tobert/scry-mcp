@@ -70,7 +70,10 @@ async fn round_trip_316(client: Client316, board: &str) {
     let run = async {
         let tools: Vec<Tool> = client.list_all_tools().await.expect("tools/list");
         let names: Vec<_> = tools.iter().map(|t| t.name.to_string()).collect();
-        assert_eq!(names, ["whiteboard", "whiteboard_list"]);
+        assert_eq!(
+            names,
+            ["notebook_close", "python", "whiteboard", "whiteboard_list"]
+        );
         let result = to_json(
             &client
                 .call_tool(whiteboard_call(board, VALID_SVG_CODE))
@@ -171,7 +174,10 @@ mod rmcp311 {
                 .into_iter()
                 .map(|t| t.name.to_string())
                 .collect();
-            assert_eq!(names, ["whiteboard", "whiteboard_list"]);
+            assert_eq!(
+                names,
+                ["notebook_close", "python", "whiteboard", "whiteboard_list"]
+            );
             let Value::Object(args) = json!({ "name": board, "code": VALID_SVG_CODE }) else {
                 unreachable!()
             };
@@ -466,7 +472,7 @@ fn stale_socket(path: &Path) {
 }
 
 fn serve_cmd(socket: &Path) -> Command {
-    let mut cmd = Command::new(BIN);
+    let mut cmd = scry_command();
     cmd.arg("serve").arg("--socket").arg(socket);
     isolate_state_home(&mut cmd, socket);
     cmd
@@ -494,7 +500,7 @@ async fn socket_is_0600_in_a_created_0700_directory() {
 async fn default_socket_is_under_xdg_runtime_dir() {
     let _wd = Watchdog::new(WATCHDOG);
     let dir = private_dir();
-    let mut cmd = Command::new(BIN);
+    let mut cmd = scry_command();
     cmd.arg("serve").env("XDG_RUNTIME_DIR", dir.path());
     let socket = dir.path().join("scry").join("mcp.sock");
     let _serve = ServeProcess::start_cmd(cmd, &socket).await;
@@ -504,7 +510,7 @@ async fn default_socket_is_under_xdg_runtime_dir() {
 #[tokio::test]
 async fn no_socket_and_no_xdg_runtime_dir_is_an_error() {
     let _wd = Watchdog::new(WATCHDOG);
-    let mut cmd = Command::new(BIN);
+    let mut cmd = scry_command();
     cmd.arg("serve").env_remove("XDG_RUNTIME_DIR");
     let (status, stderr) = serve_expecting_failure(cmd).await;
     assert!(!status.success());
@@ -1075,4 +1081,96 @@ async fn refused_requests_never_reach_a_tool() {
             "{target} {headers:?} was refused but its cell ran"
         );
     }
+}
+
+// --- the python tool and loadouts, end to end --------------------------------------
+
+/// A loadout directory holding one loadout, `name`, that preloads `preload`.
+fn write_loadout(root: &Path, name: &str, preload: &str) {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: The {name} test loadout.\n---\n# {name}\n"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("loadout.toml"), format!("preload = [{preload}]\n")).unwrap();
+}
+
+/// `python` over the unix socket, on a user loadout from
+/// `$XDG_CONFIG_HOME/scry/loadouts` overridden by `--loadouts`, with
+/// `--default-loadout`; and the same notebook from kaijutsu's rmcp.
+#[tokio::test]
+async fn python_round_trip_over_the_socket_with_user_loadouts() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    let config = dir.path().join("config");
+    write_loadout(&config.join("scry/loadouts"), "tiny", "\"json\"");
+    write_loadout(&config.join("scry/loadouts"), "xdgonly", "\"math\"");
+    let extra = dir.path().join("extra");
+    write_loadout(&extra, "tiny", "\"json as j\"");
+    let mut cmd = scry_command();
+    cmd.arg("serve")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--loadouts")
+        .arg(&extra)
+        .args(["--default-loadout", "tiny"])
+        .env("XDG_CONFIG_HOME", &config);
+    let serve = ServeProcess::start_cmd(cmd, &socket).await;
+    let client = client_316_discover(&socket).await;
+    let run = async {
+        let instructions = client.peer_info().unwrap().instructions.clone().unwrap();
+        assert!(
+            instructions.contains("tiny (default): The tiny test loadout."),
+            "{instructions}"
+        );
+        assert!(
+            instructions.contains("xdgonly: The xdgonly test loadout."),
+            "{instructions}"
+        );
+        let tools = client.list_all_tools().await.expect("tools/list");
+        let py = tools.iter().find(|t| t.name == "python").unwrap();
+        assert_eq!(
+            py.input_schema["properties"]["loadout"]["enum"],
+            json!(["plot", "science", "svg", "tiny", "xdgonly"])
+        );
+        assert!(py.output_schema.is_some());
+        let Value::Object(args) = json!({"notebook": "uds", "code": "j.dumps({'a': 1})"}) else {
+            unreachable!()
+        };
+        let r = to_json(
+            &client
+                .call_tool(rmcp::model::CallToolRequestParams::new("python").with_arguments(args))
+                .await
+                .expect("python"),
+        );
+        assert!(!is_error(&r), "--loadouts replaced the XDG 'tiny': {r}");
+        assert_eq!(r["structuredContent"]["cell"]["loadout"], "tiny");
+        assert_eq!(r["structuredContent"]["result"], "'{\"a\": 1}'");
+
+        // kaijutsu's deployed rmcp sees the same notebook and the structure.
+        let c = rmcp311::initialize(&socket).await;
+        let Value::Object(args) = json!({"notebook": "uds", "code": "j.dumps(2)"}) else {
+            unreachable!()
+        };
+        let r = c
+            .call_tool(rmcp_311::model::CallToolRequestParams::new("python").with_arguments(args))
+            .await
+            .expect("python from rmcp 3.11");
+        let r = serde_json::to_value(&r).unwrap();
+        assert_eq!(r["structuredContent"]["cell"]["id"], "uds#2", "{r}");
+        assert_eq!(r["structuredContent"]["result"], "'2'", "{r}");
+        c.cancel().await.expect("cancel");
+    };
+    tokio::time::timeout(SERVE_DEADLINE, run)
+        .await
+        .expect("python round trip timed out");
+    client.cancel().await.expect("cancel");
+    let log = serve.stderr();
+    assert!(
+        log.contains("loadout tiny") && log.contains("replaces"),
+        "the override is logged: {log}"
+    );
 }

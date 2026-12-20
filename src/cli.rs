@@ -9,6 +9,7 @@ use crate::board::{AppState, BoardsView};
 use crate::exec::{Executor, WorkerConfig, WorkerExecutor};
 use crate::gallery::{BoundGallery, GallerySpec, RunningGallery};
 use crate::http_serve::{self, HttpServer};
+use crate::loadout::{LoadoutSet, Status};
 use crate::mcp_http;
 use crate::server::{Instance, ScryServer, ServerOptions};
 use crate::socket;
@@ -89,9 +90,20 @@ pub struct ExecArgs {
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=86_400))]
     pub exec_timeout: u64,
     /// Most notebooks at once; each has its own Python worker process.
-    /// Creating one more fails with an error (nothing is evicted).
+    /// Creating one more fails with an error (nothing is evicted; close one
+    /// with the notebook_close tool).
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..=4096))]
     pub max_workers: u32,
+    /// A directory of loadouts (each subdirectory has SKILL.md and
+    /// loadout.toml). Repeatable; later ones replace earlier loadouts of the
+    /// same name, and all of them replace built-ins and those in
+    /// $XDG_CONFIG_HOME/scry/loadouts. A malformed loadout stops startup.
+    #[arg(long = "loadouts", value_name = "DIR")]
+    pub loadout_dirs: Vec<PathBuf>,
+    /// The loadout for a new notebook when a call names none (and for
+    /// every whiteboard board). It must be available.
+    #[arg(long, value_name = "NAME", default_value = crate::loadout::DEFAULT_LOADOUT)]
+    pub default_loadout: String,
 }
 
 impl ExecArgs {
@@ -103,14 +115,54 @@ impl ExecArgs {
         WorkerExecutor::new(config)
     }
 
+    /// Options for these args, with the built-in loadouts (unchecked):
+    /// [`Self::loadouts`] gives the real set.
     pub fn server_options(&self, instance: Instance) -> ServerOptions {
         ServerOptions {
             exec_timeout: Duration::from_secs(self.exec_timeout),
             instance,
-            archive: None,
-            hook: None,
+            default_loadout: self.default_loadout.clone(),
+            ..ServerOptions::default()
         }
     }
+
+    /// Every loadout: built-ins, `$XDG_CONFIG_HOME/scry/loadouts`, then
+    /// `--loadouts`, checked strictly; the default must be among them.
+    pub fn loadouts(&self) -> anyhow::Result<LoadoutSet> {
+        let set = LoadoutSet::discover(
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+            &self.loadout_dirs,
+        )?;
+        if set.get(&self.default_loadout).is_none() {
+            anyhow::bail!(
+                "--default-loadout {}: no such loadout (loadouts: {})",
+                self.default_loadout,
+                set.names().join(", ")
+            );
+        }
+        Ok(set)
+    }
+}
+
+/// Start a worker on every loadout (in parallel) to find out which can be
+/// used, and log it. An unavailable default loadout is an error.
+pub async fn probe_loadouts(
+    mut loadouts: LoadoutSet,
+    executor: Arc<dyn Executor>,
+    default: &str,
+) -> anyhow::Result<LoadoutSet> {
+    let started = std::time::Instant::now();
+    loadouts.probe(executor.clone()).await;
+    tracing::info!(
+        "checked {} loadout(s) in {:.2}s",
+        loadouts.names().len(),
+        started.elapsed().as_secs_f64()
+    );
+    if let Some(Status::Unavailable(why)) = loadouts.status(default, executor.sandboxed()) {
+        anyhow::bail!("the default loadout {default} is unavailable: {why}");
+    }
+    Ok(loadouts)
 }
 
 /// Where board output goes besides the MCP response: the web gallery and
@@ -180,6 +232,7 @@ impl Runtime {
         // an error here leaves nothing running.
         let worker_bin =
             std::env::current_exe().context("cannot locate the scry-mcp binary to run workers")?;
+        let loadouts = args.exec.loadouts()?;
         let archived = match state_dir {
             Some(dir) => {
                 let (archive, loaded) = tokio::task::spawn_blocking(move || Archive::open(&dir))
@@ -219,8 +272,11 @@ impl Runtime {
             args.exec.exec_timeout,
             executor.config().max_workers,
         );
+        let loadouts =
+            probe_loadouts(loadouts, executor.clone(), &args.exec.default_loadout).await?;
         let mut options = args.exec.server_options(instance);
         options.archive = archived.as_ref().map(|(a, _)| a.clone());
+        options.loadouts = Arc::new(loadouts);
         let server = ScryServer::new(state.clone(), executor.clone(), options);
         if let Some((_, loaded)) = archived {
             server.restore(loaded).await;
@@ -552,6 +608,38 @@ mod tests {
         assert!(rt.exec.no_sandbox);
         assert_eq!(rt.exec.exec_timeout, 7);
         assert_eq!(rt.exec.max_workers, 3);
+    }
+
+    #[test]
+    fn loadout_flags_repeat_and_default_to_svg() {
+        let cli = Cli::try_parse_from([
+            "scry-mcp",
+            "serve",
+            "--loadouts",
+            "/a",
+            "--loadouts",
+            "/b",
+            "--default-loadout",
+            "plot",
+        ])
+        .unwrap();
+        let Command::Serve(args) = cli.command else {
+            panic!("expected serve");
+        };
+        let exec = &args.runtime.exec;
+        assert_eq!(
+            exec.loadout_dirs,
+            [PathBuf::from("/a"), PathBuf::from("/b")]
+        );
+        assert_eq!(exec.default_loadout, "plot");
+        let opts = exec.server_options(Instance::Stdio);
+        assert_eq!(opts.default_loadout, "plot");
+        let cli = Cli::try_parse_from(["scry-mcp", "stdio"]).unwrap();
+        let Command::Stdio(args) = cli.command else {
+            panic!("expected stdio");
+        };
+        assert_eq!(args.runtime.exec.default_loadout, "svg");
+        assert!(args.runtime.exec.loadout_dirs.is_empty());
     }
 
     #[test]

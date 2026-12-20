@@ -14,6 +14,7 @@ pub mod protocol;
 mod spawner;
 mod worker_executor;
 
+pub use protocol::{DisplayItem, DisplayKind, MimeData};
 pub use worker_executor::{REAP_TIMEOUT, WorkerConfig, WorkerExecutor};
 
 use futures_core::future::BoxFuture;
@@ -41,6 +42,71 @@ pub const SAFE_MODULES: &[&str] = &[
 pub const SANDBOX_BLOCKED_BUILTINS: &[&str] =
     &["open", "exec", "eval", "compile", "input", "breakpoint"];
 
+/// Refuse a preload binding the notebook runtime reserves: a dunder name
+/// (`__builtins__` would replace the sandboxed builtins, `__name__` or
+/// `__scry_post_cell__` would change how cells run). `alias` is the
+/// `as` name; without one, `module`'s top-level package is bound.
+pub fn check_preload_binding(module: &str, alias: Option<&str>) -> Result<(), String> {
+    let binds = alias.unwrap_or_else(|| module.split('.').next().unwrap_or(module));
+    if binds.len() > 4 && binds.starts_with("__") && binds.ends_with("__") {
+        return Err(format!(
+            "it binds {binds:?}, and dunder names are reserved for the notebook runtime \
+             (binding __builtins__ would replace the sandboxed builtins)"
+        ));
+    }
+    Ok(())
+}
+
+/// Resource limits a worker sets on itself before it starts Python.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Rlimits {
+    /// `RLIMIT_AS`, in bytes.
+    pub address_space_bytes: Option<u64>,
+    /// `RLIMIT_CPU`, in seconds (the kernel then sends SIGXCPU, which
+    /// kills the worker).
+    pub cpu_seconds: Option<u64>,
+}
+
+/// How to set up a notebook's namespace: the parts of a loadout a worker
+/// needs (see [`crate::loadout`]). Fixed for the notebook's lifetime,
+/// including restarts after its worker dies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotebookSpec {
+    /// The loadout's name, for errors and the archive.
+    pub loadout: String,
+    /// `(module, alias)`: imported into the namespace in order before the
+    /// first cell (`import module` binds its top-level package; `as alias`
+    /// binds the module itself).
+    pub preload: Vec<(String, Option<String>)>,
+    /// With the sandbox on, the only top-level modules `import` accepts.
+    /// `None`: unrestricted imports, refused while the sandbox is on.
+    pub allow: Option<Vec<String>>,
+    /// `(label, code)` run in the namespace after preloading, before the
+    /// first cell, like a cell. The label names it in tracebacks.
+    pub prelude: Option<(String, String)>,
+    /// Set in the worker's environment (before Python starts).
+    pub env: Vec<(String, String)>,
+    pub rlimits: Rlimits,
+}
+
+impl NotebookSpec {
+    /// The classic whiteboard environment: [`SAFE_MODULES`] preloaded and
+    /// (with the sandbox on) the only modules `import` accepts. The `svg`
+    /// loadout is exactly this.
+    pub fn stdlib() -> Self {
+        let mut allow: Vec<String> = SAFE_MODULES.iter().map(|m| m.to_string()).collect();
+        allow.sort();
+        Self {
+            loadout: "svg".into(),
+            preload: SAFE_MODULES.iter().map(|m| (m.to_string(), None)).collect(),
+            allow: Some(allow),
+            prelude: None,
+            env: Vec::new(),
+            rlimits: Rlimits::default(),
+        }
+    }
+}
+
 /// One cell to execute.
 #[derive(Debug, Clone)]
 pub struct RunRequest {
@@ -50,6 +116,8 @@ pub struct RunRequest {
     /// After this long the cell is interrupted (SIGINT); if it doesn't stop
     /// within the executor's grace period the worker is killed.
     pub timeout: Duration,
+    /// Names the cell in tracebacks (`<cell nb#3>`).
+    pub label: String,
 }
 
 impl RunRequest {
@@ -58,7 +126,14 @@ impl RunRequest {
             code: code.into(),
             globals: serde_json::Map::new(),
             timeout,
+            label: "cell".into(),
         }
+    }
+
+    /// Name the cell in tracebacks: `<cell {label}>`.
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
     }
 
     pub fn with_global(mut self, name: &str, value: impl Into<serde_json::Value>) -> Self {
@@ -168,6 +243,25 @@ impl Outcome {
     }
 }
 
+/// A notebook's current Python namespace (interpreter), as the executor
+/// knows it. This is persistent executor state, not part of any one run's
+/// result: a caller that never saw a run's result (a cancelled call) can
+/// still learn, on its next call, that the namespace changed and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Namespace {
+    /// Unique among every namespace started in this process, by any
+    /// notebook: a new one each time a notebook is created or its dead
+    /// worker is replaced.
+    pub id: u64,
+    /// Why this namespace replaced a dead worker's. `None` if the
+    /// notebook was created with it.
+    pub restart_reason: Option<String>,
+    /// [`RunRequest::label`] of the first cell delivered to it (at least
+    /// in part), if any has been: that cell, and every one after it, ran
+    /// here.
+    pub first_cell: Option<String>,
+}
+
 /// This run had to start a fresh worker because the previous one died.
 #[derive(Debug, Clone)]
 pub struct Restart {
@@ -182,6 +276,13 @@ pub struct RunOutput {
     pub stderr: Captured,
     /// The SVG passed to `svg()`; only set when the outcome is [`Outcome::Ok`].
     pub svg: Option<String>,
+    /// What the cell displayed (`display()`, its last expression, the
+    /// loadout's post-cell hook), in order. Kept for errors and interrupts
+    /// too: it was shown before things went wrong.
+    pub outputs: Vec<DisplayItem>,
+    /// Things the worker wants the model to know (a `_repr_*_` method that
+    /// raised, outputs dropped over a limit, a failing post-cell hook).
+    pub notices: Vec<String>,
     /// Set when this run started a new interpreter for a dead notebook: all
     /// state from earlier runs is gone.
     pub restarted: Option<Restart>,
@@ -229,7 +330,8 @@ impl fmt::Display for ExecError {
                 f,
                 "cannot create notebook '{notebook}': the worker limit is reached \
                  ({max} notebooks, each with its own Python worker process: {}). \
-                 Reuse one of those names, or restart scry with a higher --max-workers.",
+                 Reuse one of those names, close one with notebook_close, or restart scry \
+                 with a higher --max-workers.",
                 existing.join(", ")
             ),
             ExecError::AlreadyExists(n) => write!(f, "notebook '{n}' already exists"),
@@ -259,6 +361,19 @@ impl fmt::Display for ExecError {
 
 impl std::error::Error for ExecError {}
 
+/// What [`Executor::drop_notebook`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dropped {
+    /// There was no such notebook.
+    Absent,
+    /// Its workers are confirmed reaped; its name and slot are free.
+    Released,
+    /// Its worker was SIGKILLed but isn't confirmed reaped (stuck in the
+    /// kernel past [`REAP_TIMEOUT`]): its name and slot stay reserved
+    /// ([`ExecError::Closing`]) until a background task reaps it.
+    Lingering,
+}
+
 /// What [`Executor::shutdown`] did. Each notebook is in exactly one list.
 #[derive(Debug, Clone, Default)]
 pub struct ShutdownReport {
@@ -286,9 +401,42 @@ pub trait Executor: Send + Sync {
     /// no `open`/`exec`/`eval`/...).
     fn sandboxed(&self) -> bool;
 
-    /// Start a notebook. Fails with [`ExecError::AlreadyExists`] if the name
-    /// is taken (alive or dead) and [`ExecError::LimitReached`] at the cap.
-    fn create<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, Result<(), ExecError>>;
+    /// Start a notebook set up by `spec`. Fails with
+    /// [`ExecError::AlreadyExists`] if the name is taken (alive or dead),
+    /// [`ExecError::LimitReached`] at the cap, and [`ExecError::Request`]
+    /// for unrestricted imports (`spec.allow == None`) under the sandbox.
+    fn create_with<'a>(
+        &'a self,
+        notebook: &'a str,
+        spec: std::sync::Arc<NotebookSpec>,
+    ) -> BoxFuture<'a, Result<(), ExecError>>;
+
+    /// [`Executor::create_with`] on [`NotebookSpec::stdlib`].
+    fn create<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, Result<(), ExecError>> {
+        self.create_with(notebook, std::sync::Arc::new(NotebookSpec::stdlib()))
+    }
+
+    /// The loadout a notebook holding a worker slot (starting, alive or
+    /// dead, but not closing) was created with.
+    fn notebook_loadout(&self, notebook: &str) -> Option<String>;
+
+    /// The notebook's current namespace, if it holds a worker slot. It
+    /// changes only while a cell call is running on the notebook, so after
+    /// [`Executor::run`] returns, or after [`Executor::settle`] for a
+    /// cancelled one, it describes where that cell ran (if it was
+    /// delivered).
+    fn namespace(&self, notebook: &str) -> Option<Namespace>;
+
+    /// Wait until no call to [`Executor::run`] is in flight on the
+    /// notebook, including one whose future was dropped (its cell is being
+    /// skipped, interrupted or killed on its own). Returns at once if the
+    /// notebook has no slot.
+    fn settle<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, ()>;
+
+    /// Start a worker on `spec` outside any notebook (no slot used), wait
+    /// until it is ready (preloads imported, prelude run), then stop it.
+    /// Returns how long startup took, or why it failed.
+    fn probe(&self, spec: std::sync::Arc<NotebookSpec>) -> BoxFuture<'_, Result<Duration, String>>;
 
     /// Run a cell. If the notebook's worker died earlier (or while idle), a
     /// fresh one is started first and [`RunOutput::restarted`] says so.
@@ -307,7 +455,7 @@ pub trait Executor: Send + Sync {
     fn interrupt(&self, notebook: &str) -> Result<bool, ExecError>;
 
     /// Kill the notebook's worker and forget the notebook, freeing its slot.
-    /// Returns whether it existed.
+    /// Returns whether it existed, and whether its slot is free yet.
     ///
     /// The notebook is closing from the first poll: calls queued behind it
     /// fail with [`ExecError::Closing`] instead of running, and creating the
@@ -319,8 +467,8 @@ pub trait Executor: Send + Sync {
     /// had is confirmed reaped. If one is stuck in the kernel past
     /// [`REAP_TIMEOUT`] after SIGKILL, this returns anyway (logging an
     /// error), and the name stays reserved ([`ExecError::Closing`]) until a
-    /// background task reaps it.
-    fn drop_notebook<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, Result<bool, ExecError>>;
+    /// background task reaps it ([`Dropped::Lingering`]).
+    fn drop_notebook<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, Result<Dropped, ExecError>>;
 
     /// Stop everything, within `within`: refuse new calls
     /// ([`ExecError::ShuttingDown`]), skip queued ones, abandon workers that

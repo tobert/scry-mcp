@@ -57,8 +57,8 @@
 use super::protocol::{self, CellResult, FromWorker, KIND_LOG, KIND_MSG, ToWorker};
 use super::spawner;
 use super::{
-    Captured, ExecError, Executor, InterruptCause, Outcome, Restart, RunOutput, RunRequest,
-    ShutdownReport,
+    Captured, DisplayItem, Dropped, ExecError, Executor, InterruptCause, Namespace, NotebookSpec,
+    Outcome, Restart, RunOutput, RunRequest, ShutdownReport,
 };
 use futures_core::future::BoxFuture;
 use std::collections::HashMap;
@@ -799,6 +799,11 @@ enum SlotState {
 }
 
 struct Slot {
+    /// How the notebook's namespace is set up, for every worker it gets.
+    spec: Arc<NotebookSpec>,
+    /// Its current namespace: replaced whenever a fresh worker replaces a
+    /// dead one, and outlives any one run (see [`Namespace`]).
+    namespace: Mutex<Namespace>,
     state: Arc<tokio::sync::Mutex<SlotState>>,
     /// While a cell is in flight, the way to ask its driving task to
     /// interrupt it. One `Notify` per cell, so a request that arrives as a
@@ -823,9 +828,22 @@ enum Teardown {
     Released,
 }
 
+/// Ids for [`Namespace::id`], unique in this process.
+static NEXT_NAMESPACE: AtomicU64 = AtomicU64::new(1);
+
+fn new_namespace(restart_reason: Option<String>) -> Namespace {
+    Namespace {
+        id: NEXT_NAMESPACE.fetch_add(1, Ordering::Relaxed),
+        restart_reason,
+        first_cell: None,
+    }
+}
+
 impl Slot {
-    fn new() -> Self {
+    fn new(spec: Arc<NotebookSpec>) -> Self {
         Self {
+            spec,
+            namespace: Mutex::new(new_namespace(None)),
             state: Arc::new(tokio::sync::Mutex::new(SlotState::Starting)),
             running: Mutex::new(None),
             closing: AtomicBool::new(false),
@@ -1063,6 +1081,20 @@ async fn shutting_down(rx: &mut ShutdownRx) -> tokio::time::Instant {
     }
 }
 
+/// Resolves once the run holding `ticket` is cancelled; never, for `None`
+/// (a startup no run is waiting for).
+async fn ticket_cancelled(ticket: Option<&Ticket>) {
+    let Some(ticket) = ticket else {
+        return std::future::pending().await;
+    };
+    // The flag is set before the notification; a notification this future
+    // took but didn't finish with is passed on (tokio's Notify), and the
+    // flag is checked again on every call.
+    while !ticket.cancelled.load(Ordering::SeqCst) {
+        ticket.cancel.notified().await;
+    }
+}
+
 /// Resolves once `shutdown()` asks for a kill-by earlier than `seen` (any,
 /// if `None`), with that kill-by: a later, shorter shutdown tightens one
 /// already under way.
@@ -1206,6 +1238,28 @@ async fn teardown(tasks: Arc<Tasks>, notebooks: Notebooks, notebook: String, slo
     release_slot(&tasks, &notebooks, &notebook, &slot);
 }
 
+/// Refuse unrestricted imports under the sandbox: choosing a loadout must
+/// never quietly turn the sandbox off.
+fn check_spec(config: &WorkerConfig, spec: &NotebookSpec) -> Result<(), String> {
+    if config.sandbox && spec.allow.is_none() {
+        return Err(crate::loadout::open_refusal(&spec.loadout));
+    }
+    // Checked however the spec was built (not only for parsed loadouts).
+    for (module, alias) in &spec.preload {
+        super::check_preload_binding(module, alias.as_deref()).map_err(|e| {
+            format!(
+                "loadout '{}': preload {module}{}: {e}",
+                spec.loadout,
+                alias
+                    .as_ref()
+                    .map(|a| format!(" as {a}"))
+                    .unwrap_or_default()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// A test hook's stand-in for a worker setup step failing after the fork.
 fn injected_setup_failure(config: &WorkerConfig) -> io::Result<()> {
     #[cfg(test)]
@@ -1221,8 +1275,25 @@ async fn spawn_worker(
     config: &WorkerConfig,
     tasks: &Arc<Tasks>,
     notebook: &str,
+    spec: &NotebookSpec,
     shutdown: &mut ShutdownRx,
 ) -> Result<Worker, ExecError> {
+    let worker = spawn_worker_for(config, tasks, notebook, spec, shutdown, None).await?;
+    Ok(worker.expect("only a ticket cancels a startup"))
+}
+
+/// [`spawn_worker`] on behalf of the run holding `ticket` (a restart):
+/// `Ok(None)` if that run is cancelled first. The startup is given up at
+/// once, as for shutdown: a spawn still pending is abandoned, a worker
+/// already forked is killed and reaped.
+async fn spawn_worker_for(
+    config: &WorkerConfig,
+    tasks: &Arc<Tasks>,
+    notebook: &str,
+    spec: &NotebookSpec,
+    shutdown: &mut ShutdownRx,
+    ticket: Option<&Ticket>,
+) -> Result<Option<Worker>, ExecError> {
     let spawn_err = |message: String| ExecError::Spawn {
         notebook: notebook.to_string(),
         message,
@@ -1235,6 +1306,10 @@ async fn spawn_worker(
     let init = protocol::encode_msg(&ToWorker::Init {
         notebook: notebook.to_string(),
         sandbox: config.sandbox,
+        loadout: spec.loadout.clone(),
+        preload: spec.preload.clone(),
+        allow: spec.allow.clone(),
+        prelude: spec.prelude.clone(),
     })
     .map_err(|e| io_err("encoding init", e))?;
     // Protocol: a socketpair; the worker gets its end as fd 0.
@@ -1254,7 +1329,9 @@ async fn spawn_worker(
         .into_blocking_fd()
         .map_err(|e| io_err("configuring the stderr pipe", e))?;
 
+    check_spec(config, spec).map_err(spawn_err)?;
     let mut cmd = tokio::process::Command::new(&config.worker_bin);
+    cmd.envs(spec.env.iter().map(|(k, v)| (k, v)));
     cmd.arg("worker")
         .stdin(Stdio::from(OwnedFd::from(theirs)))
         .stdout(Stdio::from(out_w))
@@ -1262,9 +1339,10 @@ async fn spawn_worker(
         .kill_on_drop(true)
         .process_group(0);
     let parent = std::process::id() as libc::pid_t;
+    let rlimits = spec.rlimits;
     // SAFETY: the closure runs between fork and exec and only makes
-    // async-signal-safe calls (prctl, getppid), and allocates nothing on
-    // any path: errors are raw errnos, explained in the parent.
+    // async-signal-safe calls (prctl, getppid, setrlimit), and allocates
+    // nothing on any path: errors are raw errnos, explained in the parent.
     unsafe {
         cmd.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
@@ -1274,6 +1352,20 @@ async fn spawn_worker(
             // signal will never come: we've already been reparented.
             if libc::getppid() != parent {
                 return Err(io::Error::from_raw_os_error(ERRNO_PARENT_GONE));
+            }
+            for (resource, limit) in [
+                (libc::RLIMIT_AS, rlimits.address_space_bytes),
+                (libc::RLIMIT_CPU, rlimits.cpu_seconds),
+            ] {
+                if let Some(limit) = limit {
+                    let rl = libc::rlimit {
+                        rlim_cur: limit as libc::rlim_t,
+                        rlim_max: limit as libc::rlim_t,
+                    };
+                    if libc::setrlimit(resource, &rl) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
             }
             Ok(())
         });
@@ -1295,6 +1387,10 @@ async fn spawn_worker(
     let spawned = tokio::select! {
         biased;
         _ = shutting_down(shutdown) => return Err(ExecError::ShuttingDown),
+        _ = ticket_cancelled(ticket) => {
+            tracing::info!(notebook, "abandoned a pending worker spawn: its run was cancelled");
+            return Ok(None);
+        }
         r = tokio::time::timeout(config.startup_timeout, pending.child()) => r,
     };
     drop(pending);
@@ -1375,7 +1471,7 @@ async fn spawn_worker(
             &mut err,
             config,
             notebook,
-            shutdown,
+            GiveUp { shutdown, ticket },
         ),
     )
     .await
@@ -1389,12 +1485,20 @@ async fn spawn_worker(
                     tracing::warn!(notebook, "worker {name} during startup: {}", text.render());
                 }
             }
-            return Ok(worker);
+            return Ok(Some(worker));
         }
         Ok(Err(StartupError::Shutdown)) => {
             let reap = worker.kill_and_reap().await;
             tracing::info!(notebook, "abandoned a starting worker for shutdown; {reap}");
             return Err(ExecError::ShuttingDown);
+        }
+        Ok(Err(StartupError::Cancelled)) => {
+            let reap = worker.kill_and_reap().await;
+            tracing::info!(
+                notebook,
+                "abandoned a starting worker: its run was cancelled; {reap}"
+            );
+            return Ok(None);
         }
         Ok(Err(StartupError::Failed(message))) => message,
         Err(_) => format!(
@@ -1415,6 +1519,8 @@ async fn spawn_worker(
 enum StartupError {
     Failed(String),
     Shutdown,
+    /// The run it was started for was cancelled.
+    Cancelled,
 }
 
 impl From<String> for StartupError {
@@ -1432,11 +1538,19 @@ impl From<&str> for StartupError {
 /// One wakeup of the startup loop.
 enum Boot {
     Shutdown,
+    Cancelled,
     Event(Option<Event>),
     Exited(io::Result<()>),
     Sent(io::Result<usize>),
     Stdout(io::Result<usize>),
     Stderr(io::Result<usize>),
+}
+
+/// What makes a starting worker be given up: shutdown, and for a restart,
+/// the cancellation of the run it is started for.
+struct GiveUp<'a> {
+    shutdown: &'a mut ShutdownRx,
+    ticket: Option<&'a Ticket>,
 }
 
 /// Send `init` and wait for `Ready`, draining both output pipes meanwhile.
@@ -1447,8 +1561,9 @@ async fn await_ready(
     err: &mut CaptureBuf,
     config: &WorkerConfig,
     notebook: &str,
-    shutdown: &mut ShutdownRx,
+    give_up: GiveUp<'_>,
 ) -> Result<(), StartupError> {
+    let GiveUp { shutdown, ticket } = give_up;
     let mut sent = 0;
     let mut out_buf = vec![0u8; 16 * 1024];
     let mut err_buf = vec![0u8; 16 * 1024];
@@ -1457,6 +1572,7 @@ async fn await_ready(
         let step = tokio::select! {
             biased;
             _ = shutting_down(shutdown) => Boot::Shutdown,
+            _ = ticket_cancelled(ticket) => Boot::Cancelled,
             ev = worker.events.recv() => Boot::Event(ev),
             r = worker.exit.readable() => Boot::Exited(r.map(drop)),
             // write() is cancel-safe: if another branch wins, nothing was written.
@@ -1475,6 +1591,7 @@ async fn await_ready(
         };
         match step {
             Boot::Shutdown => return Err(StartupError::Shutdown),
+            Boot::Cancelled => return Err(StartupError::Cancelled),
             Boot::Sent(Ok(0)) => return Err("the protocol socket accepted no bytes".into()),
             Boot::Sent(Ok(n)) => sent += n,
             Boot::Sent(Err(e)) => {
@@ -1541,8 +1658,10 @@ async fn create_on(
     config: Arc<WorkerConfig>,
     tasks: Arc<Tasks>,
     notebook: String,
+    spec: Arc<NotebookSpec>,
     mut shutdown: ShutdownRx,
 ) -> Result<(), ExecError> {
+    check_spec(&config, &spec).map_err(ExecError::Request)?;
     let (slot, mut guard) = {
         let mut reg = notebooks.lock().unwrap();
         if reg.closing {
@@ -1564,7 +1683,7 @@ async fn create_on(
                 existing,
             });
         }
-        let slot = Arc::new(Slot::new());
+        let slot = Arc::new(Slot::new(spec.clone()));
         // Uncontended: nobody else can see the slot yet. Taking the lock
         // before publishing makes concurrent runs wait for startup.
         let guard = slot
@@ -1583,7 +1702,7 @@ async fn create_on(
         slot: &slot,
         armed: true,
     };
-    match spawn_worker(&config, &tasks, &notebook, &mut shutdown).await {
+    match spawn_worker(&config, &tasks, &notebook, &spec, &mut shutdown).await {
         Ok(worker) => {
             *guard = SlotState::Live(Box::new(worker));
             unpublish.armed = false;
@@ -1673,8 +1792,23 @@ async fn run_on(
                 reason: reason.clone(),
             };
             tracing::warn!(notebook, "restarting dead notebook: {reason}");
-            let worker = spawn_worker(&config, &tasks, &notebook, &mut shutdown).await?;
+            // Watches this run's ticket: a cancelled run gives the startup
+            // up rather than hold the notebook until it is done. The
+            // notebook stays dead for the same reason; nothing ran.
+            let Some(worker) = spawn_worker_for(
+                &config,
+                &tasks,
+                &notebook,
+                &slot.spec,
+                &mut shutdown,
+                Some(&ticket),
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
             *state = SlotState::Live(Box::new(worker));
+            *slot.namespace.lock().unwrap() = new_namespace(Some(reason.clone()));
             Some(Restart { reason })
         }
     };
@@ -1683,10 +1817,28 @@ async fn run_on(
     };
 
     let started = Instant::now();
+    let label = request.label.clone();
     let result = drive_cell(worker, &slot, &ticket, request, &config, &mut shutdown).await;
     *slot.running.lock().unwrap() = None;
+    // Delivery began unless nothing was sent (cancelled first, or the
+    // request couldn't be framed): the cell ran in this namespace, however
+    // it ended.
+    if matches!(result, Ok(Some(_)) | Err(DriveError::Worker(_))) {
+        slot.namespace
+            .lock()
+            .unwrap()
+            .first_cell
+            .get_or_insert(label);
+    }
 
-    let (outcome, stdout, stderr, svg) = match result {
+    let CellParts {
+        outcome,
+        stdout,
+        stderr,
+        svg,
+        outputs,
+        notices,
+    } = match result {
         Ok(Some(r)) => r,
         // Cancelled between the restart and the send. A restart notice
         // would be lost with this result, so keep the notebook "dead"
@@ -1726,6 +1878,8 @@ async fn run_on(
         stdout,
         stderr,
         svg,
+        outputs,
+        notices,
         restarted,
         elapsed: started.elapsed(),
     }))
@@ -1758,7 +1912,29 @@ fn death_reason(outcome: &Outcome) -> Option<String> {
     }
 }
 
-type CellParts = (Outcome, Captured, Captured, Option<String>);
+/// What [`drive_cell`] collected.
+struct CellParts {
+    outcome: Outcome,
+    stdout: Captured,
+    stderr: Captured,
+    svg: Option<String>,
+    outputs: Vec<DisplayItem>,
+    notices: Vec<String>,
+}
+
+impl CellParts {
+    /// A cell that ended without a result from the worker.
+    fn without_result(outcome: Outcome, stdout: CaptureBuf, stderr: CaptureBuf) -> Self {
+        Self {
+            outcome,
+            stdout: stdout.finish(),
+            stderr: stderr.finish(),
+            svg: None,
+            outputs: Vec::new(),
+            notices: Vec::new(),
+        }
+    }
+}
 
 enum DriveError {
     /// The request couldn't be encoded; nothing was sent.
@@ -1797,6 +1973,7 @@ async fn drive_cell(
         id,
         code: request.code,
         globals: request.globals,
+        label: request.label,
     })
     .map_err(|e| DriveError::Request(e.to_string()))?;
     if ticket.cancelled.load(Ordering::SeqCst) {
@@ -1888,7 +2065,7 @@ async fn drive_cell(
                 *slot.running.lock().unwrap() = None;
                 let status = worker.kill_and_drain(&mut stdout, &mut stderr).await;
                 let outcome = Outcome::Crashed { status };
-                return Ok(Some((outcome, stdout.finish(), stderr.finish(), None)));
+                return Ok(Some(CellParts::without_result(outcome, stdout, stderr)));
             }
             Step::Sent(Err(e)) => {
                 return Err(DriveError::Worker(format!("sending the cell: {e}")));
@@ -1930,21 +2107,31 @@ async fn drive_cell(
                     grace,
                     delivered: sent == frame.len(),
                 };
-                return Ok(Some((outcome, stdout.finish(), stderr.finish(), None)));
+                return Ok(Some(CellParts::without_result(outcome, stdout, stderr)));
             }
             // A worker answers only after reading the whole frame.
-            Step::Event(Some(Event::Msg(FromWorker::Done { id: done, result })))
-                if done == id && sent == frame.len() =>
-            {
+            Step::Event(Some(Event::Msg(FromWorker::Done {
+                id: done,
+                mut result,
+            }))) if done == id && sent == frame.len() => {
                 *slot.running.lock().unwrap() = None;
                 // The worker flushed before sending Done: what's buffered in
                 // the pipes now is the rest of this cell's output.
                 worker.stdout.drain_buffered(&mut stdout);
                 worker.stderr.drain_buffered(&mut stderr);
                 let svg = result.svg.clone();
+                let outputs = std::mem::take(&mut result.outputs);
+                let notices = std::mem::take(&mut result.notices);
                 let outcome = cell_outcome(result, interrupted);
                 let svg = if outcome.is_ok() { svg } else { None };
-                return Ok(Some((outcome, stdout.finish(), stderr.finish(), svg)));
+                return Ok(Some(CellParts {
+                    outcome,
+                    stdout: stdout.finish(),
+                    stderr: stderr.finish(),
+                    svg,
+                    outputs,
+                    notices,
+                }));
             }
             Step::Event(Some(Event::Msg(FromWorker::Fatal { message }))) => {
                 return Err(DriveError::Worker(format!(
@@ -1966,7 +2153,7 @@ async fn drive_cell(
                 worker.await_exit(EXIT_AFTER_EOF).await;
                 let status = worker.kill_and_drain(&mut stdout, &mut stderr).await;
                 let outcome = Outcome::Crashed { status };
-                return Ok(Some((outcome, stdout.finish(), stderr.finish(), None)));
+                return Ok(Some(CellParts::without_result(outcome, stdout, stderr)));
             }
             Step::Exited(Err(e)) => {
                 return Err(DriveError::Worker(format!(
@@ -1997,7 +2184,11 @@ impl Executor for WorkerExecutor {
         self.config.sandbox
     }
 
-    fn create<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, Result<(), ExecError>> {
+    fn create_with<'a>(
+        &'a self,
+        notebook: &'a str,
+        spec: Arc<NotebookSpec>,
+    ) -> BoxFuture<'a, Result<(), ExecError>> {
         // In a task, so a caller that gives up mid-startup can't strand the
         // notebook half-created; it finishes (or cleans up) on its own.
         let guard = self.tasks.enter();
@@ -2007,6 +2198,7 @@ impl Executor for WorkerExecutor {
                 self.config.clone(),
                 self.tasks.clone(),
                 notebook.to_string(),
+                spec,
                 self.shutdown.subscribe(),
             );
             async move {
@@ -2035,6 +2227,7 @@ impl Executor for WorkerExecutor {
                 id: u64::MAX,
                 code: request.code.clone(),
                 globals: request.globals.clone(),
+                label: request.label.clone(),
             })
             .map_err(|e| ExecError::Request(e.to_string()))?;
             let slot = self.usable_slot(notebook)?;
@@ -2065,6 +2258,54 @@ impl Executor for WorkerExecutor {
         })
     }
 
+    fn notebook_loadout(&self, notebook: &str) -> Option<String> {
+        let slot = self.slot(notebook)?;
+        if slot.closing.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(slot.spec.loadout.clone())
+    }
+
+    fn namespace(&self, notebook: &str) -> Option<Namespace> {
+        let slot = self.slot(notebook)?;
+        let ns = slot.namespace.lock().unwrap().clone();
+        Some(ns)
+    }
+
+    fn settle<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // A run holds its slot's state lock from before it starts (or
+            // restarts) a worker until its cell is over, and the lock is
+            // fair: once we have it, every run queued before us is done.
+            if let Some(slot) = self.slot(notebook) {
+                drop(slot.state.lock().await);
+            }
+        })
+    }
+
+    fn probe(&self, spec: Arc<NotebookSpec>) -> BoxFuture<'_, Result<Duration, String>> {
+        let guard = self.tasks.enter();
+        let tasks = self.tasks.clone();
+        let config = self.config.clone();
+        let mut shutdown = self.shutdown.subscribe();
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            let label = format!("probe:{}", spec.loadout);
+            let started = Instant::now();
+            match spawn_worker(&config, &tasks, &label, &spec, &mut shutdown).await {
+                Ok(mut worker) => {
+                    let took = started.elapsed();
+                    let status = worker.kill_and_reap().await;
+                    tracing::debug!(loadout = spec.loadout, "probe worker {status}");
+                    Ok(took)
+                }
+                Err(ExecError::Spawn { message, .. }) => Err(message),
+                Err(e) => Err(e.to_string()),
+            }
+        });
+        Box::pin(async move { join(task.await) })
+    }
+
     fn interrupt(&self, notebook: &str) -> Result<bool, ExecError> {
         let slot = self
             .slot(notebook)
@@ -2080,7 +2321,7 @@ impl Executor for WorkerExecutor {
         }
     }
 
-    fn drop_notebook<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+    fn drop_notebook<'a>(&'a self, notebook: &'a str) -> BoxFuture<'a, Result<Dropped, ExecError>> {
         Box::pin(async move {
             let slot = {
                 let reg = self.notebooks.lock().unwrap();
@@ -2089,7 +2330,7 @@ impl Executor for WorkerExecutor {
                 }
                 match reg.slots.get(notebook) {
                     Some(slot) => slot.clone(),
-                    None => return Ok(false),
+                    None => return Ok(Dropped::Absent),
                 }
             };
             let mut gone = slot.gone.subscribe();
@@ -2110,10 +2351,15 @@ impl Executor for WorkerExecutor {
             }
             // Every dropper waits for the same teardown: until the slot is
             // released, or until its worker is left lingering.
-            if gone.wait_for(|t| *t != Teardown::Running).await.is_err() {
-                unreachable!("the slot (and its sender) outlives this borrow");
-            }
-            Ok(true)
+            let teardown = match gone.wait_for(|t| *t != Teardown::Running).await {
+                Ok(t) => *t,
+                Err(_) => unreachable!("the slot (and its sender) outlives this borrow"),
+            };
+            Ok(match teardown {
+                Teardown::Released => Dropped::Released,
+                Teardown::Lingering => Dropped::Lingering,
+                Teardown::Running => unreachable!("waited for teardown to end"),
+            })
         })
     }
 

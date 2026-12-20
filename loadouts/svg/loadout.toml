@@ -1,0 +1,10 @@
+# The default loadout: today's whiteboard environment.
+preload = [
+    "math", "random", "json", "re", "textwrap", "itertools", "functools",
+    "collections", "colorsys", "hashlib", "string", "dataclasses",
+]
+imports = "allowlist"
+allow = [
+    "math", "random", "json", "re", "textwrap", "itertools", "functools",
+    "collections", "colorsys", "hashlib", "string", "dataclasses",
+]

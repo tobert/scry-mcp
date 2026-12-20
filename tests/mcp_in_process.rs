@@ -168,7 +168,10 @@ async fn discover_raw_json_rpc_without_initialize() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["whiteboard", "whiteboard_list"]);
+    assert_eq!(
+        names,
+        ["notebook_close", "python", "whiteboard", "whiteboard_list"]
+    );
 }
 
 // --- tools/list ------------------------------------------------------------
@@ -180,7 +183,7 @@ async fn tools_list_is_deterministic() {
     // on HashMap iteration or on which handshake the client used.
     let a = initialize_client(ProtocolVersion::V_2025_11_25).await;
     let b = discover_client().await;
-    let expected = ["whiteboard", "whiteboard_list"];
+    let expected = ["notebook_close", "python", "whiteboard", "whiteboard_list"];
     assert_eq!(tool_names(&a).await, expected);
     assert_eq!(tool_names(&b).await, expected);
     assert_eq!(tool_names(&a).await, expected, "stable on repeat");

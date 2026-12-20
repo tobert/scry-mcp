@@ -20,7 +20,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::process::Command;
 
 type Client = RunningService<RoleClient, rmcp::model::ClientConfig>;
 
@@ -163,6 +162,9 @@ fn entry(notebook: &str, cell: u64) -> CellEntry {
         new_namespace: cell == 1,
         restart_reason: None,
         sandbox: true,
+        loadout: Some("svg".into()),
+        tool: Some("whiteboard".into()),
+        outputs: Vec::new(),
         started_at: now,
         finished_at: now,
         duration_ms: 0,
@@ -212,6 +214,20 @@ fn a_foreign_directory_is_not_taken_over() {
     assert!(err.contains("notes.txt"), "{err}");
     assert!(!tmp.path().join("format").exists());
     assert!(!tmp.path().join("lock").exists());
+}
+
+/// A name that isn't UTF-8 is never one scry wrote: the directory is
+/// foreign, not empty.
+#[test]
+fn a_directory_with_only_a_non_utf8_name_is_foreign() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = private_dir();
+    let odd = std::ffi::OsStr::from_bytes(b"data-\xff");
+    std::fs::write(tmp.path().join(odd), "mine").unwrap();
+    let err = format!("{:#}", Archive::open(tmp.path()).err().expect("not empty"));
+    assert!(err.contains("not a scry archive"), "{err}");
+    assert!(err.contains("data-"), "names it: {err}");
+    assert!(!tmp.path().join("format").exists());
 }
 
 /// A first start that died between writing `format`'s temporary file and
@@ -776,6 +792,188 @@ async fn after_a_worker_dies_the_notice_names_the_archive_and_the_count() {
     client.cancel().await.expect("cancel");
 }
 
+/// Start a cell on `board` that sets `y = 1`, then spins until cancelled;
+/// cancel it once it is running (rmcp sends notifications/cancelled).
+async fn start_then_cancel(client: &Client, board: &str, tag: &str) {
+    let running = Marker::new(tag);
+    let spin = format!("y = 1\n{}\nwhile True: pass", running.touch_py());
+    let call = client.call_tool(whiteboard_call(board, &spin));
+    tokio::pin!(call);
+    tokio::select! {
+        r = &mut call => panic!("the spin cell finished on its own: {r:?}"),
+        _ = running.wait(Duration::from_secs(30)) => {}
+    }
+}
+
+/// After a scry restart, the first cell runs in a new namespace and is
+/// cancelled while running. SIGINT leaves that interpreter alive, with
+/// what the cell did, so the next cell is not "new, empty"; but the model
+/// never saw the cancelled cell's result, so the next result still says
+/// the state from before the restart is gone, and since which cell.
+#[tokio::test]
+async fn a_cancelled_first_cell_after_a_restart_keeps_its_namespace() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    {
+        let (server, archive) =
+            archived_server(&dir, open_config(), Duration::from_secs(600)).await;
+        let client = client_for(server).await;
+        assert_eq!(cell_id(&call(&client, "rs", "x = 41").await), "rs#1");
+        release(client, archive).await;
+    }
+    let (server, archive) = archived_server(&dir, open_config(), Duration::from_secs(600)).await;
+    let client = client_for(server).await;
+    start_then_cancel(&client, "rs", "restart-cancel").await;
+
+    let r = call(&client, "rs", "print('y =', y)").await;
+    assert_eq!(cell_id(&r), "rs#3");
+    let text = result_text(&r);
+    assert!(
+        text.contains("--- stdout ---\ny = 1"),
+        "the interrupted cell's namespace survived: {text}"
+    );
+    assert!(!text.contains("new, empty"), "{text}");
+    let rest = after_cell_line(&text, "rs");
+    assert!(
+        rest.starts_with("NOTE: board 'rs' has had a new Python namespace since cell rs#2"),
+        "{text}"
+    );
+    assert!(rest.contains("scry was restarted"), "{text}");
+    // Said once.
+    let r = call(&client, "rs", "z = 1").await;
+    assert!(!result_text(&r).contains("NOTE"), "{r}");
+    release(client, archive).await;
+
+    let log = read_log(&dir, "rs");
+    let statuses: Vec<_> = log.iter().map(|e| e["status"].clone()).collect();
+    assert_eq!(statuses, ["ok", "cancelled", "ok", "ok"]);
+    let flags: Vec<_> = log.iter().map(|e| e["new_namespace"].clone()).collect();
+    assert_eq!(flags, [true, true, false, false], "{log:#?}");
+}
+
+/// A worker that dies while idle is replaced by the next call, and that
+/// call is cancelled while its cell runs in the replacement. The restart
+/// must still reach the model: the next result says the namespace was
+/// reset, and why.
+#[tokio::test]
+async fn a_restart_seen_only_by_a_cancelled_cell_is_reported_next() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    let (server, _archive) = archived_server(&dir, open_config(), Duration::from_secs(600)).await;
+    let client = client_for(server).await;
+    let r = call(
+        &client,
+        "rc",
+        "import os, threading\nprint(os.getpid())\nthreading.Timer(0.2, lambda: os._exit(7)).start()",
+    )
+    .await;
+    assert!(!is_error(&r), "{r}");
+    let pid: u32 = result_text(&r)
+        .split("--- stdout ---\n")
+        .nth(1)
+        .and_then(|s| s.lines().next())
+        .and_then(|l| l.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no pid in {r}"));
+    assert!(
+        eventually(Duration::from_secs(10), || pid_not_running(pid)).await,
+        "the worker exited while idle"
+    );
+    start_then_cancel(&client, "rc", "replacement-cancel").await;
+
+    let r = call(&client, "rc", "print('y =', y)").await;
+    assert_eq!(cell_id(&r), "rc#3");
+    let text = result_text(&r);
+    assert!(text.contains("--- stdout ---\ny = 1"), "{text}");
+    let rest = after_cell_line(&text, "rc");
+    assert!(
+        rest.starts_with("NOTE: board 'rc' has had a new Python namespace since cell rc#2"),
+        "{text}"
+    );
+    assert!(rest.contains("exited while idle"), "the reason: {text}");
+    client.cancel().await.expect("cancel");
+
+    let log = read_log(&dir, "rc");
+    assert_eq!(log[1]["status"], "cancelled", "{}", log[1]);
+    assert_eq!(log[1]["new_namespace"], true, "{}", log[1]);
+    assert!(
+        log[1]["restart_reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("exited while idle")),
+        "{}",
+        log[1]
+    );
+    assert_eq!(log[2]["new_namespace"], false, "{}", log[2]);
+    assert!(log[2]["restart_reason"].is_null(), "{}", log[2]);
+}
+
+/// The first run after an idle worker death fails in the replacement
+/// worker (it breaks the protocol). That cell still ran in a new namespace,
+/// and both its log entry and its result say so, with the reason.
+#[tokio::test]
+async fn a_worker_failure_right_after_a_restart_keeps_the_restart() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let first = unique_temp_path("first-incarnation");
+    let pid_file = unique_temp_path("first-pid");
+    let fake = FakeWorker::new(
+        "fail-after-restart",
+        &format!(
+            "ready()\n\
+             if not os.path.exists('{first}'):\n\
+             \x20   open('{first}', 'w').close()\n\
+             \x20   open('{pid}', 'w').write(str(os.getpid()))\n\
+             \x20   m = recv()\n\
+             \x20   send({{'type': 'done', 'id': m['id'], 'result': {{'svg': None, 'error': None}}}})\n\
+             \x20   time.sleep(0.2)\n\
+             \x20   os._exit(0)\n\
+             m = recv()\n\
+             send({{'type': 'done', 'id': m['id'] + 41, 'result': {{'svg': None, 'error': None}}}})\n\
+             time.sleep(1000)",
+            first = first.display(),
+            pid = pid_file.display(),
+        ),
+    );
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    let (server, _archive) = archived_server(&dir, fake.config(), Duration::from_secs(30)).await;
+    let client = client_for(server).await;
+    assert!(!is_error(&call(&client, "wf", "pass").await));
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        eventually(Duration::from_secs(10), || pid_not_running(pid)).await,
+        "the first worker exited while idle"
+    );
+    let r = call(&client, "wf", "pass").await;
+    assert!(is_error(&r), "{r}");
+    let text = result_text(&r);
+    assert!(text.contains("unexpected message"), "{text}");
+    let rest = after_cell_line(&text, "wf");
+    assert!(
+        rest.starts_with("NOTE: board 'wf' was restarted with a fresh Python interpreter"),
+        "{text}"
+    );
+    assert!(rest.contains("exited while idle"), "{text}");
+    client.cancel().await.expect("cancel");
+    let _ = std::fs::remove_file(&first);
+    let _ = std::fs::remove_file(&pid_file);
+
+    let log = read_log(&dir, "wf");
+    assert_eq!(log[1]["status"], "worker_failed", "{}", log[1]);
+    assert_eq!(log[1]["new_namespace"], true, "{}", log[1]);
+    assert!(
+        log[1]["restart_reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("exited while idle")),
+        "{}",
+        log[1]
+    );
+}
+
 #[tokio::test]
 async fn without_an_archive_ids_still_appear_and_notices_say_nothing_is_kept() {
     let _wd = Watchdog::new(WATCHDOG);
@@ -925,7 +1123,7 @@ async fn serve_archives_under_xdg_state_home_keyed_by_socket_path() {
     let mut expected = Vec::new();
     for d in [&a_dir, &b_dir] {
         let socket = d.join("mcp.sock");
-        let mut cmd = Command::new(BIN);
+        let mut cmd = scry_command();
         cmd.arg("serve")
             .arg("--socket")
             .arg(&socket)
@@ -972,7 +1170,7 @@ async fn stdio_has_no_archive_unless_asked() {
     std::fs::create_dir(&state_home).unwrap();
     for with_dir in [false, true] {
         let state = tmp.path().join("stdio-state");
-        let mut cmd = Command::new(BIN);
+        let mut cmd = scry_command();
         cmd.arg("stdio")
             .env("XDG_STATE_HOME", &state_home)
             .env("RUST_LOG", "warn");
@@ -1022,7 +1220,7 @@ async fn a_second_process_on_the_same_state_dir_is_refused_until_the_first_exits
     let state_arg = state.to_str().unwrap();
     let mut first = ServeProcess::start(&s1, &["--state-dir", state_arg]).await;
 
-    let mut cmd = Command::new(BIN);
+    let mut cmd = scry_command();
     cmd.arg("serve")
         .arg("--socket")
         .arg(&s2)
@@ -1039,7 +1237,7 @@ async fn a_second_process_on_the_same_state_dir_is_refused_until_the_first_exits
     // stdio is refused the same way.
     let out = tokio::time::timeout(
         SERVE_DEADLINE,
-        Command::new(BIN)
+        scry_command()
             .arg("stdio")
             .arg("--state-dir")
             .arg(&state)
@@ -1171,4 +1369,83 @@ async fn kill_9_mid_run_leaves_a_consistent_archive() {
         })
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+/// Cell logs written before loadouts (phase 2b: no `loadout`, `tool` or
+/// `outputs`) still load, and new entries carry them.
+#[test]
+fn cell_logs_from_before_loadouts_still_load() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    drop(Archive::open(&dir).unwrap());
+    let nb = dir.join("notebooks").join(encode_name("old"));
+    std::fs::create_dir_all(&nb).unwrap();
+    let mut old = serde_json::to_value(entry("old", 1)).unwrap();
+    for key in ["loadout", "tool", "outputs"] {
+        old.as_object_mut().unwrap().remove(key);
+    }
+    std::fs::write(nb.join("cells.jsonl"), format!("{old}\n")).unwrap();
+    let (archive, loaded) = reopen(&dir);
+    let h = loaded.notebooks["old"];
+    assert_eq!((h.cells, h.last_cell), (1, 1));
+    archive.append_cell(&entry("old", 2)).unwrap();
+    let log = read_log(&dir, "old");
+    assert!(log[0].get("loadout").is_none());
+    assert_eq!(log[1]["loadout"], "svg");
+    assert_eq!(log[1]["tool"], "whiteboard");
+    assert!(
+        log[1].get("outputs").is_none(),
+        "empty outputs aren't written"
+    );
+}
+
+/// Display outputs are written atomically under `outputs/`, and a name that
+/// would escape it is refused.
+#[test]
+fn display_outputs_are_saved_under_the_notebook() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    let (archive, _) = Archive::open(&dir).unwrap();
+    let paths = archive
+        .save_outputs(
+            "n/b",
+            &[
+                ("3-1.png".into(), b"png".as_slice()),
+                ("3-2.txt".into(), b"hi".as_slice()),
+            ],
+        )
+        .unwrap();
+    let out = dir
+        .join("notebooks")
+        .join(encode_name("n/b"))
+        .join("outputs");
+    assert_eq!(paths, [out.join("3-1.png"), out.join("3-2.txt")]);
+    assert_eq!(std::fs::read(&paths[1]).unwrap(), b"hi");
+    assert_eq!(archive.outputs_dir_path("n/b"), out);
+    for bad in ["../x.png", ".hidden", "a/b.png", ""] {
+        let err = archive
+            .save_outputs("n/b", &[(bad.into(), b"x".as_slice())])
+            .expect_err(bad);
+        assert!(
+            format!("{err:#}").contains("refusing to save an output named"),
+            "{bad}: {err:#}"
+        );
+    }
+    // Archived bytes are never replaced.
+    let err = archive
+        .save_outputs("n/b", &[("3-1.png".into(), b"other".as_slice())])
+        .expect_err("an existing output is not replaced");
+    assert!(
+        format!("{err:#}").contains("refusing to replace archived output"),
+        "{err:#}"
+    );
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), b"png");
+    // A partial write left by a crash is cleaned up on the next start.
+    std::fs::write(out.join(".tmp.3-9.png.123"), b"partial").unwrap();
+    drop(archive);
+    let _ = reopen(&dir);
+    assert!(!out.join(".tmp.3-9.png.123").exists());
+    assert!(out.join("3-1.png").exists());
 }

@@ -18,6 +18,10 @@
 //!     v000001.json             metadata; written last, so it commits the version
 //!   notebooks/<enc(notebook)>/
 //!     cells.jsonl              one JSON object per cell, appended
+//!     outputs/<cell>-<k>.<ext> what cell <cell> displayed, item <k>, one
+//!                              file per representation (png, jpg, svg,
+//!                              md, tex, json, html, txt); `.svg.png` is
+//!                              scry's rendering of an SVG output
 //! ```
 //!
 //! Durability: files are written to a temporary name, fsynced, and renamed
@@ -26,8 +30,10 @@
 //! metadata is not loaded. Each cell entry is one `write` of one line on an
 //! `O_APPEND` descriptor, then `fdatasync`; a failed write is truncated
 //! away. A torn last line found at startup (a crash mid-append) is logged
-//! as an error and moved aside into `cells.jsonl.torn-<offset>-<time>`; earlier
-//! entries are untouched. Anything else unreadable stops startup with an
+//! as an error: if it is a whole entry missing only its newline, the
+//! newline is added and the entry kept; otherwise it is moved aside into
+//! `cells.jsonl.torn-<offset>-<time>` and truncated away. Earlier entries
+//! are untouched. Anything else unreadable stops startup with an
 //! error naming the file: scry won't append to a log it can't read.
 //!
 //! Names on disk ([`encode_name`]) are an injective encoding of the board
@@ -37,7 +43,7 @@
 //! Nothing is ever deleted. To prune, stop scry and delete files yourself.
 
 use crate::board::{Board, Snapshot};
-use crate::exec::{Captured, Outcome};
+use crate::exec::{Captured, DisplayKind, Outcome};
 use crate::socket::{self, CreateMissing};
 use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
@@ -63,6 +69,8 @@ pub const BOARDS_DIR: &str = "boards";
 pub const NOTEBOOKS_DIR: &str = "notebooks";
 /// A notebook's cell log, in `notebooks/<enc>/`.
 pub const CELL_LOG: &str = "cells.jsonl";
+/// A notebook's display outputs, in `notebooks/<enc>/`.
+pub const OUTPUTS_DIR: &str = "outputs";
 /// Temporary files start with this; encoded names never do.
 const TMP_PREFIX: &str = ".tmp.";
 /// Earlier versions kept in memory per board (the gallery's history). The
@@ -197,7 +205,7 @@ pub struct SavedVersion {
 }
 
 /// How a cell ended, as logged. The first six are the executor's outcomes.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CellStatus {
     Ok,
@@ -248,6 +256,32 @@ pub struct BoardRef {
     pub version: u64,
 }
 
+/// A display output a cell produced, as logged: where its file is.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OutputRef {
+    /// Which displayed object (1-based, in display order).
+    pub index: usize,
+    pub kind: DisplayKind,
+    pub mime: String,
+    /// Relative to the notebook's directory (`outputs/3-1.png`); `None` if
+    /// this instance has no archive or the file couldn't be saved.
+    pub file: Option<String>,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// scry's PNG rendering of the item's SVG, not something the cell made.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rendered: bool,
+    /// `text/plain` up to [`LOGGED_TEXT`] bytes, for reading the log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// Longest `text/plain` copied into a cell entry (the file has all of it).
+pub const LOGGED_TEXT: usize = 4096;
+
 /// One line of a cell log.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CellEntry {
@@ -271,13 +305,26 @@ pub struct CellEntry {
     pub stderr_truncated_bytes: u64,
     /// The board version this cell published, if any.
     pub board_version: Option<BoardRef>,
-    /// This cell ran in a namespace with no earlier cells in it: the
-    /// notebook's first cell in this server process, or the first after its
-    /// worker died. Cells from here on rebuild state from scratch.
+    /// This cell was the first to run in its namespace (no earlier cell
+    /// ran there): the notebook's first cell in this server process, or the
+    /// first after a close, a requested restart or its worker dying. Cells
+    /// from here on rebuild state from scratch. A cancelled cell counts if
+    /// it was delivered to the worker.
     pub new_namespace: bool,
-    /// Why the previous worker died, if this cell's run restarted it.
+    /// Why the previous worker died, if this cell was the first in the
+    /// namespace that replaced it.
     pub restart_reason: Option<String>,
     pub sandbox: bool,
+    /// The notebook's loadout. (Absent in logs from before loadouts: those
+    /// cells ran on the stdlib set the `svg` loadout has now.)
+    #[serde(default)]
+    pub loadout: Option<String>,
+    /// The tool that ran the cell (`python`, `whiteboard`).
+    #[serde(default)]
+    pub tool: Option<String>,
+    /// What the cell displayed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<OutputRef>,
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
     pub duration_ms: u64,
@@ -332,6 +379,8 @@ pub(crate) enum Held {
     Gate(Arc<crate::exec::hooks::Gate>),
     /// Panic, as a bug in the writer would.
     Panic,
+    /// Fail there, as an I/O error would.
+    Fail,
 }
 
 /// Where [`Archive::hold`] stops a write. Tests only.
@@ -342,6 +391,9 @@ pub(crate) enum ArchiveHold {
     SaveVersion,
     /// The cell log is open; the entry is not yet written.
     AppendCell,
+    /// A board version's metadata is renamed into place; its directory is
+    /// not yet synced. ([`Held::Fail`] fails that sync.)
+    CommitSync,
 }
 
 impl std::fmt::Debug for Archive {
@@ -388,27 +440,33 @@ fn ensure_dir_at(dir: &OwnedFd, name: &str, path: &Path) -> anyhow::Result<Owned
 
 /// The names in `dir`, without `.` and `..`.
 fn list_dir(dir: &OwnedFd, path: &Path) -> anyhow::Result<Vec<String>> {
+    let (names, odd) = list_names(dir, path)?;
+    for name in odd {
+        tracing::warn!("ignoring {}/{name}: not a name scry writes", path.display());
+    }
+    Ok(names)
+}
+
+/// The names in `dir` (sorted), and separately, lossily, those that
+/// aren't UTF-8 (never names scry writes).
+fn list_names(dir: &OwnedFd, path: &Path) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     let entries = rustix::fs::Dir::read_from(dir)
         .with_context(|| format!("cannot list {}", path.display()))?;
-    let mut names = Vec::new();
+    let (mut names, mut odd) = (Vec::new(), Vec::new());
     for entry in entries {
         let entry = entry.with_context(|| format!("cannot list {}", path.display()))?;
         let name = entry.file_name().to_bytes();
         if name == b"." || name == b".." {
             continue;
         }
-        let Ok(name) = std::str::from_utf8(name) else {
-            tracing::warn!(
-                "ignoring {}/{}: not a name scry writes",
-                path.display(),
-                String::from_utf8_lossy(name)
-            );
-            continue;
-        };
-        names.push(name.to_string());
+        match std::str::from_utf8(name) {
+            Ok(name) => names.push(name.to_string()),
+            Err(_) => odd.push(String::from_utf8_lossy(name).into_owned()),
+        }
     }
     names.sort();
-    Ok(names)
+    odd.sort();
+    Ok((names, odd))
 }
 
 /// Read regular file `name` in `dir`; `None` if it doesn't exist.
@@ -474,6 +532,32 @@ fn version_file(version: u64, ext: &str) -> String {
     format!("v{version:06}.{ext}")
 }
 
+/// [`Archive::save_board_version`]'s error when the version was written
+/// and committed (its metadata is in place) but syncing its directory
+/// failed: it is on disk, and may or may not survive a crash. A scry that
+/// restarts without a crash loads it.
+#[derive(Debug)]
+pub struct Unsynced {
+    pub version: u64,
+    pub meta: PathBuf,
+    pub cause: String,
+}
+
+impl std::fmt::Display for Unsynced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "version {} was written ({} is in place), but syncing its directory failed ({}), \
+             so it may not survive a crash",
+            self.version,
+            self.meta.display(),
+            self.cause
+        )
+    }
+}
+
+impl std::error::Error for Unsynced {}
+
 impl Archive {
     /// Open the state dir at `path` (created 0700, parents too, if missing),
     /// lock it, and load what it holds. The path gets the same checks as a
@@ -496,9 +580,12 @@ impl Archive {
         let format_path = root.join(FORMAT_FILE);
         let partial_format = format!("{TMP_PREFIX}{FORMAT_FILE}");
         if read_at(&dir, FORMAT_FILE, &format_path)?.is_none() {
-            let foreign: Vec<_> = list_dir(&dir, &root)?
+            // A name that isn't UTF-8 is never ours: foreign too.
+            let (names, odd) = list_names(&dir, &root)?;
+            let foreign: Vec<_> = names
                 .into_iter()
                 .filter(|n| n != LOCK_FILE && *n != partial_format)
+                .chain(odd)
                 .collect();
             if !foreign.is_empty() {
                 bail!(
@@ -560,7 +647,7 @@ impl Archive {
 
     /// Tests only: the first write to reach `at` does what the hold says.
     #[cfg(test)]
-    fn hold(&self, at: ArchiveHold) {
+    fn hold(&self, at: ArchiveHold) -> anyhow::Result<()> {
         let held = {
             let mut hold = self.hold.lock().unwrap();
             match &*hold {
@@ -571,8 +658,10 @@ impl Archive {
         match held {
             Some(Held::Gate(gate)) => gate.pass(),
             Some(Held::Panic) => panic!("test hold: the archive writer panics at {at:?}"),
+            Some(Held::Fail) => bail!("test hold: an I/O error at {at:?}"),
             None => {}
         }
+        Ok(())
     }
 
     /// The state dir.
@@ -586,6 +675,70 @@ impl Archive {
             .join(NOTEBOOKS_DIR)
             .join(encode_name(notebook))
             .join(CELL_LOG)
+    }
+
+    /// Where notebook `name`'s display outputs are (or will be).
+    pub fn outputs_dir_path(&self, notebook: &str) -> PathBuf {
+        self.root
+            .join(NOTEBOOKS_DIR)
+            .join(encode_name(notebook))
+            .join(OUTPUTS_DIR)
+    }
+
+    /// Durably save display output files for `notebook`, named by the
+    /// caller (`<cell>-<k>.<ext>`; never reused, since cell numbers only
+    /// grow). Returns their paths. All of them are durable before this
+    /// returns, so a cell entry written afterwards never points at a file
+    /// that isn't there.
+    pub fn save_outputs(
+        &self,
+        notebook: &str,
+        files: &[(String, &[u8])],
+    ) -> anyhow::Result<Vec<PathBuf>> {
+        let enc = encode_name(notebook);
+        let notebooks_path = self.root.join(NOTEBOOKS_DIR);
+        let nb_path = notebooks_path.join(&enc);
+        let out_path = nb_path.join(OUTPUTS_DIR);
+        let notebooks = ensure_dir_at(&self.dir, NOTEBOOKS_DIR, &notebooks_path)?;
+        let nb = ensure_dir_at(&notebooks, &enc, &nb_path)?;
+        let dir = ensure_dir_at(&nb, OUTPUTS_DIR, &out_path)?;
+        let mut paths = Vec::with_capacity(files.len());
+        let saved = |paths: &Vec<PathBuf>| {
+            format!(
+                "{} of {} output file(s) were written to {} before this",
+                paths.len(),
+                files.len(),
+                out_path.display()
+            )
+        };
+        for (name, bytes) in files {
+            if name.is_empty() || name.contains('/') || name.starts_with('.') {
+                bail!(
+                    "refusing to save an output named {name:?}; {}",
+                    saved(&paths)
+                );
+            }
+            let path = out_path.join(name);
+            // Archived bytes are never replaced. A cell number is reused
+            // only after a lost cell log entry (see README).
+            if path.symlink_metadata().is_ok() {
+                bail!(
+                    "refusing to replace archived output {} (was this cell number used \
+                     before?); {}",
+                    path.display(),
+                    saved(&paths)
+                );
+            }
+            write_atomic(&dir, name, bytes, &path).with_context(|| saved(&paths))?;
+            paths.push(path);
+        }
+        fsync_dir(&dir, &out_path)?;
+        Ok(paths)
+    }
+
+    /// Where version `version` of board `board` keeps its `ext` file.
+    pub fn version_path(&self, board: &str, version: u64, ext: &str) -> PathBuf {
+        self.board_dir_path(board).join(version_file(version, ext))
     }
 
     /// Where board `name`'s versions are (or will be).
@@ -611,7 +764,7 @@ impl Archive {
             *v
         };
         #[cfg(test)]
-        self.hold(ArchiveHold::SaveVersion);
+        self.hold(ArchiveHold::SaveVersion)?;
         let (svg_name, png_name, meta_name) = (
             version_file(version, "svg"),
             version_file(version, "png"),
@@ -640,7 +793,19 @@ impl Archive {
         let mut json = serde_json::to_vec_pretty(&meta).expect("version metadata serializes");
         json.push(b'\n');
         write_atomic(&dir, &meta_name, &json, &saved.meta)?;
-        fsync_dir(&dir, &board_path)?;
+        // The version is committed (its metadata is in place); only its
+        // durability is in question if this fails.
+        let synced = Ok(());
+        #[cfg(test)]
+        let synced = synced.and_then(|()| self.hold(ArchiveHold::CommitSync));
+        if let Err(e) = synced.and_then(|()| fsync_dir(&dir, &board_path)) {
+            return Err(Unsynced {
+                version,
+                meta: saved.meta.clone(),
+                cause: format!("{e:#}"),
+            }
+            .into());
+        }
         Ok(saved)
     }
 
@@ -682,7 +847,7 @@ impl Archive {
         line.push(b'\n');
         let mut file = File::from(fd);
         #[cfg(test)]
-        self.hold(ArchiveHold::AppendCell);
+        self.hold(ArchiveHold::AppendCell)?;
         if let Err(e) = file.write_all(&line).and_then(|()| file.sync_data()) {
             // Don't leave a partial line for the next entry to run into.
             let undo = rustix::fs::ftruncate(&file, before).and_then(|()| rustix::fs::fsync(&file));
@@ -759,6 +924,20 @@ impl Archive {
             for name in list_dir(&dir, &nb_path)? {
                 if name.starts_with(TMP_PREFIX) {
                     remove_partial(&dir, &name, &nb_path)?;
+                }
+            }
+            let out_path = nb_path.join(OUTPUTS_DIR);
+            match open_dir_at(&dir, OUTPUTS_DIR) {
+                Ok(out) => {
+                    for name in list_dir(&out, &out_path)? {
+                        if name.starts_with(TMP_PREFIX) {
+                            remove_partial(&out, &name, &out_path)?;
+                        }
+                    }
+                }
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("cannot open {}", out_path.display()));
                 }
             }
             if let Some((name, history)) = scan_cell_log(&dir, &enc, &nb_path)? {

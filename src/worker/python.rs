@@ -6,73 +6,30 @@
 //! `KeyboardInterrupt`.
 
 use super::signals;
-use crate::exec::protocol::{CellError, CellResult};
-use crate::exec::{SAFE_MODULES, SANDBOX_BLOCKED_BUILTINS};
+use crate::exec::SANDBOX_BLOCKED_BUILTINS;
+use crate::exec::protocol::{CellError, CellResult, DisplayItem, DisplayKind, MimeData};
 use pyo3::exceptions::PyKeyboardInterrupt;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyModule};
+use pyo3::types::{PyBytes, PyDict, PyList, PyModule, PyString, PyTuple};
 use std::ffi::CString;
-use std::sync::{Arc, Mutex};
 
-/// Helpers compiled into a private module (never visible to cells).
-///
-/// The sandbox works on the notebook namespace only: its `__builtins__` is
-/// a copy of the builtins dict whose `__import__` checks the allowlist and
-/// then delegates to the real importer. Library code keeps its own module
-/// globals and the real builtins, so imports *inside* libraries are never
-/// filtered, and nothing process-wide (like `sys.modules`) is touched.
-const SUPPORT_PY: &std::ffi::CStr = cr#"
-import builtins as _builtins
+/// The worker's Python helpers (display, svg, the sandbox, running a
+/// cell): see `support.py`. Compiled into a private module that cells
+/// can't import.
+const SUPPORT_PY: &str = include_str!("support.py");
 
-def make_sandbox_builtins(allowed, blocked):
-    allowed = frozenset(allowed)
-    allowed_list = ", ".join(sorted(allowed))
-    real_import = _builtins.__import__
-
-    def __import__(name, globals=None, locals=None, fromlist=(), level=0):
-        if level != 0:
-            raise ImportError("relative imports are not available in the scry sandbox")
-        if name.partition(".")[0] not in allowed:
-            raise ImportError(
-                f"import of '{name}' is blocked by the scry sandbox. "
-                f"Allowed modules: {allowed_list}. "
-                "(The sandbox is advisory; the server operator can start scry with --no-sandbox.)",
-                name=name,
-            )
-        return real_import(name, globals, locals, fromlist, level)
-
-    def disabled(fname):
-        def stub(*args, **kwargs):
-            raise PermissionError(
-                f"{fname}() is disabled by the scry sandbox. "
-                "(The sandbox is advisory; the server operator can start scry with --no-sandbox.)"
-            )
-        stub.__name__ = fname
-        return stub
-
-    ns = dict(_builtins.__dict__)
-    for fname in blocked:
-        ns[fname] = disabled(fname)
-    ns["__import__"] = __import__
-    return ns
-"#;
-
-#[pyclass]
-struct SvgCallback {
-    inner: Arc<Mutex<Option<String>>>,
-}
-
-#[pymethods]
-impl SvgCallback {
-    fn __call__(&self, content: String) {
-        *self.inner.lock().unwrap() = Some(content);
-    }
+/// How a notebook's namespace is set up (from the `Init` message).
+pub struct Setup<'a> {
+    pub sandbox: bool,
+    pub preload: &'a [(String, Option<String>)],
+    /// The import allowlist under the sandbox; `None` only without it.
+    pub allow: Option<&'a [String]>,
+    pub prelude: Option<&'a (String, String)>,
 }
 
 pub struct Notebook {
     globals: Py<PyDict>,
-    svg: Arc<Mutex<Option<String>>>,
-    svg_callback: Py<SvgCallback>,
+    support: Py<PyModule>,
 }
 
 /// Process-wide interpreter setup, once, right after `Python::initialize`.
@@ -104,29 +61,87 @@ pub fn init_interpreter(py: Python<'_>) -> PyResult<()> {
     Ok(())
 }
 
-pub fn create_notebook(py: Python<'_>, sandbox: bool) -> PyResult<Notebook> {
+/// Build the notebook namespace: builtins (sandboxed or not), the
+/// helpers, the loadout's preloads, then its prelude. Errors are the text
+/// for the server (the worker stops).
+pub fn create_notebook(py: Python<'_>, setup: &Setup<'_>) -> Result<Notebook, String> {
+    let fail = |what: &str, e: PyErr| format!("{what}: {}", format_traceback(py, &e));
+    let code = CString::new(SUPPORT_PY).expect("support.py has no NUL bytes");
+    let support = PyModule::from_code(py, &code, c"scry_support.py", c"scry_support")
+        .map_err(|e| fail("loading scry's support module", e))?;
     let globals = PyDict::new(py);
-    if sandbox {
-        let support = PyModule::from_code(py, SUPPORT_PY, c"scry_support.py", c"scry_support")?;
-        let builtins = support.getattr("make_sandbox_builtins")?.call1((
-            PyList::new(py, SAFE_MODULES)?,
-            PyList::new(py, SANDBOX_BLOCKED_BUILTINS)?,
-        ))?;
-        globals.set_item("__builtins__", builtins)?;
-    } else {
-        globals.set_item("__builtins__", py.import("builtins")?)?;
+    let builtins = match (setup.sandbox, setup.allow) {
+        (true, Some(allow)) => support
+            .getattr("make_sandbox_builtins")
+            .and_then(|f| {
+                f.call1((
+                    PyList::new(py, allow)?,
+                    PyList::new(py, SANDBOX_BLOCKED_BUILTINS)?,
+                ))
+            })
+            .map_err(|e| fail("building the sandbox", e))?,
+        (true, None) => {
+            // The server refuses this before spawning; never run open
+            // imports under the sandbox.
+            return Err("unrestricted imports were requested with the sandbox on".into());
+        }
+        (false, _) => py
+            .import("builtins")
+            .map_err(|e| fail("importing builtins", e))?
+            .into_any(),
+    };
+    globals
+        .set_item("__builtins__", &builtins)
+        .and_then(|()| globals.set_item("__name__", "__main__"))
+        .and_then(|()| {
+            support
+                .getattr("bind_helpers")?
+                .call1((&globals,))
+                .map(drop)
+        })
+        .map_err(|e| fail("setting up the namespace", e))?;
+    let specs = PyList::empty(py);
+    for (module, alias) in setup.preload {
+        specs
+            .append((module, alias.as_deref()))
+            .map_err(|e| fail("building the preload list", e))?;
     }
-    for name in SAFE_MODULES {
-        // Stdlib; failing to import one means a broken Python install, which
-        // should stop the worker rather than leave a half-built namespace.
-        globals.set_item(*name, py.import(*name)?)?;
+    // The namespace's builtins are the sandbox: nothing the loadout runs
+    // may replace them (the server refuses such preloads too; this is the
+    // check on what was actually bound).
+    let builtins_kept = |after: &str| -> Result<(), String> {
+        let now = globals
+            .get_item("__builtins__")
+            .map_err(|e| fail("checking the namespace's builtins", e))?;
+        match now {
+            Some(b) if b.is(&builtins) => Ok(()),
+            _ if !setup.sandbox => Ok(()),
+            _ => Err(format!(
+                "the loadout's {after} replaced the namespace's __builtins__, which would turn \
+                 the sandbox off; refusing to start it"
+            )),
+        }
+    };
+    support
+        .getattr("preload")
+        .and_then(|f| f.call1((&globals, specs)))
+        .map_err(|e| fail("preloading the loadout's modules", e))?;
+    builtins_kept("preload")?;
+    if let Some((label, code)) = setup.prelude {
+        let error = support
+            .getattr("run_prelude")
+            .and_then(|f| f.call1((code, &globals, label)))
+            .map_err(|e| fail("running the loadout's prelude", e))?;
+        if !error.is_none() {
+            let tb: String = error.extract().unwrap_or_else(|e: PyErr| e.to_string());
+            return Err(format!("the loadout's prelude {label} failed:\n{tb}"));
+        }
+        builtins_kept(&format!("prelude {label}"))?;
     }
-    let svg = Arc::new(Mutex::new(None));
-    let svg_callback = Py::new(py, SvgCallback { inner: svg.clone() })?;
+    flush_python_streams(py);
     Ok(Notebook {
         globals: globals.unbind(),
-        svg,
-        svg_callback,
+        support: support.unbind(),
     })
 }
 
@@ -136,24 +151,33 @@ pub fn run_cell(
     py: Python<'_>,
     nb: &Notebook,
     id: u64,
+    label: &str,
     code: &str,
     vars: &serde_json::Map<String, serde_json::Value>,
 ) -> CellResult {
-    *nb.svg.lock().unwrap() = None;
     let globals = nb.globals.bind(py);
+    let support = nb.support.bind(py);
+    let filename = format!("<cell {label}>");
 
-    // Re-bound every cell, so a cell that shadowed `svg` doesn't break the next.
-    let result = globals
-        .set_item("svg", nb.svg_callback.bind(py))
-        .and_then(|()| set_vars(py, globals, vars))
+    let result: PyResult<Option<CellError>> = support
+        .getattr("begin_cell")
+        .and_then(|f| f.call0())
+        .and_then(|_| support.getattr("bind_helpers")?.call1((globals,)))
+        .and_then(|_| set_vars(py, globals, vars))
         .and_then(|()| {
-            let code = CString::new(code).map_err(|e| {
-                pyo3::exceptions::PyValueError::new_err(format!("code contains a NUL byte: {e}"))
-            })?;
+            let run = support.getattr("run_cell")?;
             signals::begin_cell(id);
-            let ran = py.run(&code, Some(globals), None);
+            let ran = run.call1((code, globals, &filename));
             signals::end_cell();
-            ran
+            let ran = ran?;
+            if ran.is_none() {
+                return Ok(None);
+            }
+            let (traceback, keyboard_interrupt): (String, bool) = ran.extract()?;
+            Ok(Some(CellError {
+                traceback,
+                keyboard_interrupt,
+            }))
         });
     // An interrupt that tripped as the cell was finishing belongs to this
     // cell; don't let it fire in our cleanup or the next cell.
@@ -164,25 +188,72 @@ pub fn run_cell(
     // Build the whole result before the final flush: formatting an exception
     // runs its __str__, and dropping it can run finalizers, and either can
     // print. That output is this cell's.
-    let cell = match result {
-        Ok(()) => CellResult {
-            svg: nb.svg.lock().unwrap().take(),
-            error: None,
-        },
+    let error = match result {
+        Ok(error) => error,
+        // Raised outside the cell's own code (an interrupt landing in the
+        // helpers, a broken helper).
         Err(err) => {
             let error = CellError {
                 keyboard_interrupt: err.is_instance_of::<PyKeyboardInterrupt>(py),
                 traceback: format_traceback(py, &err),
             };
             drop(err);
-            CellResult {
-                svg: None,
-                error: Some(error),
-            }
+            Some(error)
         }
     };
+    let (outputs, notices, svg) = match collect_outputs(support) {
+        Ok(collected) => collected,
+        Err(e) => (
+            Vec::new(),
+            vec![format!(
+                "scry could not collect this cell's display outputs: {}",
+                format_traceback(py, &e)
+            )],
+            None,
+        ),
+    };
+    let svg = if error.is_none() { svg } else { None };
     flush_python_streams(py);
-    cell
+    CellResult {
+        svg,
+        error,
+        outputs,
+        notices,
+    }
+}
+
+/// Take the running cell's outputs, notices and svg from the support module.
+fn collect_outputs(
+    support: &Bound<'_, PyModule>,
+) -> PyResult<(Vec<DisplayItem>, Vec<String>, Option<String>)> {
+    let collected = support.getattr("end_cell")?.call0()?;
+    let collected = collected.cast::<PyTuple>()?;
+    let mut outputs = Vec::new();
+    for item in collected.get_item(0)?.try_iter()? {
+        let item = item?;
+        let (kind, data): (String, Bound<'_, PyDict>) = item.extract()?;
+        let kind = match kind.as_str() {
+            "result" => DisplayKind::Result,
+            _ => DisplayKind::Display,
+        };
+        let mut mimes = Vec::new();
+        for (mime, value) in data.iter() {
+            let mime: String = mime.extract()?;
+            if let Ok(b) = value.cast::<PyBytes>() {
+                mimes.push(MimeData::bytes(&mime, b.as_bytes().to_vec()));
+            } else if let Ok(t) = value.cast::<PyString>() {
+                mimes.push(MimeData::text(&mime, t.to_cow()?.into_owned()));
+            } else {
+                return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                    "{mime} data is neither str nor bytes"
+                )));
+            }
+        }
+        outputs.push(DisplayItem { kind, data: mimes });
+    }
+    let notices: Vec<String> = collected.get_item(1)?.extract()?;
+    let svg: Option<String> = collected.get_item(2)?.extract()?;
+    Ok((outputs, notices, svg))
 }
 
 fn set_vars(

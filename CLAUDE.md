@@ -1,9 +1,39 @@
 # Scry MCP
 
-scry-mcp is an MCP built in rust with two tools: `whiteboard()` and `whiteboard_list()`. A
-whiteboard call includes python code for generating SVG, run in a per-board worker process. An
-optional `alt` parameter is embedded as `<desc>` in the SVG and as an iTXt Description chunk in
-the PNG.
+scry-mcp is an MCP built in rust: a Python notebook runtime with SVG boards. Tools (tools/list
+order): `notebook_close`, `python`, `whiteboard`, `whiteboard_list`. `python {notebook, code,
+loadout?, timeout_s?, restart?}` runs a cell Jupyter-style (last expression displayed, rich
+`display()`, `svg()` publishes the notebook's board) and returns `structuredContent` matching
+its declared `outputSchema` (`server::PythonResult`). `whiteboard` keeps its exact parameters
+and behavior (models know it) but is a cell on notebook `name` through the same path
+(`ScryServer::execute`); an optional `alt` parameter is embedded as `<desc>` in the SVG and
+as an iTXt Description chunk in the PNG.
+
+Loadouts (`src/loadout.rs`, built-ins in `loadouts/`, compiled in with `include_str!`) are
+directories that are also valid Agent Skills: `SKILL.md` (front matter `name`,
+`description`; docs for a model) + `loadout.toml` (preload, imports allowlist|open, allow,
+prelude, env, rlimits) + optional `prelude.py` and `examples/*.py`. Every built-in example is
+run by `tests/runtime.rs`; a new built-in needs examples and an entry in `BUILTINS`
+(a unit test compares it to the tree). User loadouts come from
+`$XDG_CONFIG_HOME/scry/loadouts` and `--loadouts DIR`, override by name (logged), and are
+validated strictly: a malformed one stops startup naming the file. `cli::probe_loadouts`
+starts one worker per loadout at startup (parallel) and records `Available` or
+`Unavailable(reason)`; unavailable loadouts stay listed with the reason, never hidden.
+Under the sandbox the allowlist is `allow` plus preload top-level names, and
+`imports = "open"` is refused (both in `LoadoutSet::status` and in
+`WorkerExecutor::check_spec`, so no caller can skip it). A notebook is bound to its loadout
+at creation (`Executor::notebook_loadout`); naming another is an error unless
+`restart: true`. Tests that spawn the binary use `common::scry_command()`, which points
+`XDG_CONFIG_HOME` at an empty path so the user's loadouts never leak in.
+
+Display (`src/worker/support.py` in the worker, `src/display.rs` in the server): the worker
+turns objects into MIME bundles (registered formatters, `_repr_mimebundle_`, IPython
+`_repr_*_`, `repr`) and sends them in the Done frame (bytes as base64); loadout preludes hook
+`__scry_post_cell__` (the `plot` loadout displays and closes figures there; Rust knows
+nothing about matplotlib). The server validates and renders SVG outputs, archives every
+output under `notebooks/<enc>/outputs/<cell>-<k>.<ext>`, and fits images to kaijutsu's
+inline budget (5 MiB per image, 12 MiB and 8 images per result; downscale or omit, always
+with a note naming the archived original).
 
 Run it with a verb: `scry-mcp stdio` serves MCP on stdin/stdout; `scry-mcp serve` serves
 MCP over Streamable HTTP at `/mcp` on a Unix socket (`--socket`, default
@@ -35,8 +65,13 @@ The archive (`src/archive.rs`, `--state-dir`; `serve` defaults to
 `$XDG_STATE_HOME/scry/<socket-stem>-<hash8>`, `stdio` to none) writes every published board
 version and every cell through to disk and loads it at startup. Amy: "the gallery can view,
 and the mcp can recall, but we don't try to bring an interpreter back exactly". Never replay
-or restore Python state; a notebook's first result in a new namespace says so and names its
-cell log. Retention is "keep everything" with manual pruning. The state dir gets the socket
+or restore Python state; a notebook's first answered result in a namespace the model hasn't
+seen says so and names its cell log. Namespaces are executor state (`Executor::namespace`: a
+process-unique id, restart reason, first delivered cell), not part of one `RunOutput`, so a
+change seen only by a cancelled call (the server `settle`s it before logging) is reported by
+the next answered call; the server tracks what it has told the model (`NotebookState::told`),
+and a notice counts as told only when `execute` hands its result to a live, uncancelled
+request (`Ack`, committed under the lease), not when the cell finishes. Retention is "keep everything" with manual pruning. The state dir gets the socket
 path rules (`socket::open_private_dir`) and an flock on `STATE/lock` (a second process exits
 with an error). Board/notebook names go on disk through `archive::encode_name` (injective;
 the real name lives in the metadata). Writes are temp+fsync+rename+dir fsync, and a
@@ -54,11 +89,18 @@ connection task lives in a `JoinSet`, so `stop()` really closes keep-alive and S
 and `Drop` aborts them. Both verbs stop through one `cli::Runtime::shutdown` (the gallery and
 `Executor::shutdown` concurrently, then in-flight tool calls; keep them concurrent so Python
 doesn't wait out the gallery's grace) on success, error and signals; keep `?` out
-of the span between `Runtime::start` and it. Whiteboard calls hold a per-board lease
-(`server::BoardOps`, holders counted under its mutex) from create to publish (and the cell log
-append); the lease moves into every blocking archive write (`server::archive_write`) and comes
-back when it's done, so a dropped call can't release its board mid-write. Every post-execution response goes through `CellReport`, and every response for a
-numbered cell goes through `ScryServer::conclude`, which logs it.
+of the span between `Runtime::start` and it. Cell calls (both tools) hold a per-notebook lease
+(`server::BoardOps`, holders counted under its mutex) from binding and create to publish (and
+the cell log append); the lease moves into every blocking archive write
+(`server::archive_write`) and comes back when it's done, so a dropped call can't release its
+notebook mid-write. Once a cell is numbered, the rest of the call (`ScryServer::run_numbered`)
+runs in a task of its own (tracked by `in_flight`) that owns the lease: a dropped call fires
+its `stop` token, which cancels the cell like a client cancellation, and the task still
+publishes what it saved and logs the cell. Stopping a worker for `notebook_close` or
+`restart: true` runs the same way (`drop_notebook_for`), so the reason for the next namespace
+is recorded even if the call is dropped mid-teardown. Every post-execution response goes through
+`CellReport`, and every response for a numbered cell goes through `ScryServer::conclude`,
+which logs it.
 
 The gallery (`--gallery tcp:HOST:PORT|unix:PATH`, `src/gallery.rs`) has its own listener and
 router, with `GalleryLimits` (connections, SSE streams, header timeout). Its state is
@@ -83,7 +125,7 @@ until kaijutsu's deployed builds move on. `tests/common` has `ServeProcess` and 
 HTTP/1.1 client (`http_unix`/`http_tcp`) for header-level tests.
 
 Python never runs in the server process; pyo3's `auto-initialize` is off, so an accidental
-`Python::attach` there panics. Each notebook (today, each whiteboard board) has its own worker
+`Python::attach` there panics. Each notebook has its own worker
 process: the hidden `scry-mcp worker` verb (`src/worker/`). The server talks to it through the
 `Executor` trait (`src/exec/mod.rs`), implemented by `WorkerExecutor`
 (`src/exec/worker_executor.rs`). Protocol frames (`src/exec/protocol.rs`) travel on a
@@ -122,8 +164,12 @@ but is not a security measure. Use virtual machines or containers for real isola
 replaces the notebook namespace's `__import__` with an allowlist check that delegates to the
 real importer, and stubs out open/exec/eval/compile/input/breakpoint. Nothing process-wide is
 touched, so libraries import normally. The tool description and server instructions state the
-posture, computed from config. Cells get `--exec-timeout` seconds (default 30) before SIGINT.
-`--max-workers` (default 16) caps notebooks.
+posture, computed from config, and `python`/`whiteboard` are annotated destructive and
+open-world whatever the sandbox says (it is advisory: allowed libraries can write files and
+reach the network). Cells get `--exec-timeout` seconds (default 30;
+`python` may pass `timeout_s` up to 3600) before SIGINT. `--max-workers` (default 16) caps
+notebooks; `notebook_close` frees a slot (`Executor::drop_notebook` returns `Dropped`; a
+lingering worker keeps the slot, and the result says so).
 
 
 Linux-only for now, by implementation rather than by design (Amy: "leave space for macos").
