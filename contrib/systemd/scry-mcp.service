@@ -54,9 +54,9 @@ RestartSec=2
 TimeoutStartSec=120
 
 # SIGTERM goes to scry's main process only. scry then drains MCP requests
-# (5 s), cancels what is left (2 s), stops the gallery (2 s), interrupts
-# and reaps its own workers (10 s) and waits for results in flight (2 s):
-# about 21 s at worst. KillMode=control-group would SIGTERM every Python
+# (5 s), cancels what is left (2 s), stops the gallery (2 s) while it
+# interrupts and reaps its own workers (10 s), and waits for results in
+# flight (2 s): about 19 s at worst. KillMode=control-group would SIGTERM every Python
 # worker at the same moment, killing running cells before scry could let
 # them finish or interrupt them. With mixed, the SIGKILL after
 # TimeoutStopSec, and the cleanup once scry has exited, still reach the

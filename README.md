@@ -245,7 +245,7 @@ The unit's comments explain each setting. In short:
   stops startup; a notification that can't be sent is logged as an error
   and scry keeps serving (systemd then times the start out).
 - `KillMode=mixed` with `TimeoutStopSec=30`: SIGTERM reaches only scry,
-  which drains, interrupts and reaps its own workers (about 21 s at worst,
+  which drains, interrupts and reaps its own workers (about 19 s at worst,
   see [Timeouts](#timeouts-interrupts-and-restarts)); the cgroup-wide
   SIGKILL that follows catches anything a cell started that escaped its
   process group.
