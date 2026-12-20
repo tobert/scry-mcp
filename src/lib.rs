@@ -9,8 +9,8 @@
 
 #[cfg(not(target_os = "linux"))]
 compile_error!(
-    "scry-mcp supports Linux only: its worker processes rely on prctl(PR_SET_PDEATHSIG), \
-     pipe2 and sigqueue."
+    "scry-mcp builds only on Linux for now: its worker processes and Unix sockets use \
+     Linux-only calls. docs/porting.md maps each one to a macOS counterpart."
 );
 
 pub mod archive;
