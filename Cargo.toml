@@ -12,7 +12,7 @@ keywords = ["mcp", "svg", "python", "visualization"]
 categories = ["graphics", "visualization", "development-tools"]
 
 [dependencies]
-rmcp = { version = "3.16", features = ["server", "macros", "transport-io", "schemars"] }
+rmcp = { version = "3.16", features = ["server", "macros", "transport-io", "schemars", "transport-streamable-http-server"] }
 # No auto-initialize: only the hidden `worker` verb starts an interpreter, via
 # Python::initialize(). An accidental Python::attach in the server panics.
 pyo3 = "0.30"
@@ -24,6 +24,8 @@ crc32fast = "1"
 axum = { version = "0.8", features = ["macros"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "sync", "signal", "process", "time", "net"] }
 libc = "0.2"
+# Directory-fd (`*at`) operations for the private socket directories.
+rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = "1"
@@ -34,8 +36,20 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 chrono = { version = "0.4", features = ["serde"] }
 futures-core = "0.3"
 tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+# Our own accept loop (src/http_serve.rs): connection caps, header timeouts,
+# and connections that actually stop when the server does.
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = "0.5"
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]
-rmcp = { version = "3.16", features = ["client", "transport-child-process"] }
+rmcp = { version = "3.16", features = ["client", "transport-child-process", "transport-streamable-http-client-unix-socket"] }
+# kaijutsu's deployed builds use rmcp 3.11.0; tests/serve_uds.rs drives scry
+# with that exact client too. Cargo allows only one semver-compatible version
+# of a crate per source, so a crates.io `=3.11.0` can't sit beside 3.16; the
+# rmcp-v3.11.0 release tag from git is a separate source and can.
+rmcp_311 = { package = "rmcp", git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "165f8fd514afb8f6d1be3e86260ee9abfce58541", default-features = false, features = ["client", "transport-streamable-http-client-unix-socket"] }
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "process", "time"] }

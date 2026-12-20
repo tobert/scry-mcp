@@ -308,6 +308,7 @@ async fn call(client: &Client, board: &str, code: &str) -> Value {
 fn fast_options(secs: u64) -> ServerOptions {
     ServerOptions {
         exec_timeout: Duration::from_secs(secs),
+        ..ServerOptions::default()
     }
 }
 
@@ -357,6 +358,65 @@ async fn tool_description_and_instructions_state_the_sandbox_posture() {
             }
             assert!(text.contains("7s"), "states the cell timeout: {text}");
         }
+        client.cancel().await.expect("cancel");
+    }
+}
+
+/// Astra (kaijutsu): make the "shared, retained, unsandboxed status obvious
+/// before use". Both the instructions and the tool description say who
+/// shares the instance, naming the socket.
+#[tokio::test]
+async fn tool_description_and_instructions_state_the_instance_posture() {
+    let _wd = Watchdog::new(WATCHDOG);
+    use scry_mcp::board::{AppState, GalleryLocation};
+    use scry_mcp::server::{Instance, ScryServer};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    let socket = PathBuf::from("/run/user/1000/scry/team.sock");
+    let shared = ServerOptions {
+        instance: Instance::Shared {
+            socket: socket.clone(),
+        },
+        ..fast_options(7)
+    };
+    for (options, shared_expected) in [(fast_options(7), false), (shared, true)] {
+        let gallery = GalleryLocation::Unix {
+            socket: PathBuf::from("/run/user/1000/scry/gallery.sock"),
+        };
+        let server = ScryServer::new(
+            AppState::new(Some(gallery), None),
+            Arc::new(executor(worker_config())),
+            options,
+        );
+        let client = client_for(server).await;
+        let tools = client.list_all_tools().await.expect("tools/list");
+        let wb = tools.iter().find(|t| t.name == "whiteboard").unwrap();
+        let desc = wb.description.as_deref().unwrap().to_string();
+        let instructions = client
+            .peer_info()
+            .unwrap()
+            .instructions
+            .clone()
+            .unwrap_or_default();
+        for text in [&desc, &instructions] {
+            if shared_expected {
+                assert!(text.contains("Instance: SHARED"), "{text}");
+                assert!(text.contains("/run/user/1000/scry/team.sock"), "{text}");
+                assert!(text.contains("private material"), "{text}");
+            } else {
+                assert!(text.contains("private to this client (stdio)"), "{text}");
+                assert!(!text.contains("SHARED"), "{text}");
+            }
+        }
+        assert!(
+            instructions.contains("gallery.sock"),
+            "instructions name the gallery: {instructions}"
+        );
+        assert!(
+            instructions.contains("in memory until the server exits"),
+            "instructions state retention: {instructions}"
+        );
         client.cancel().await.expect("cancel");
     }
 }
@@ -425,7 +485,10 @@ async fn whiteboard_reports_kill_then_restart() {
     assert!(is_error(&result), "{result}");
     let text = result_text(&result);
     assert!(text.contains("Execution killed"), "{text}");
-    assert!(text.contains("did not stop within 1s of SIGINT"), "{text}");
+    assert!(
+        text.contains("was sent SIGINT and did not stop within 1s"),
+        "{text}"
+    );
     assert!(text.contains("lost all of its Python state"), "{text}");
 
     let result = call(&client, "mule", "print('y' in globals())").await;
@@ -509,4 +572,243 @@ async fn cancelled_call_interrupts_the_cell() {
     let text = result_text(&call(&client, "cancel-me", "print('x =', x)").await);
     assert!(text.contains("x = 3"), "{text}");
     client.cancel().await.expect("cancel");
+}
+
+// --- one formatter for every post-execution response --------------------------
+
+fn open_config() -> scry_mcp::exec::WorkerConfig {
+    let mut config = worker_config();
+    config.sandbox = false;
+    config.interrupt_grace = Duration::from_secs(1);
+    config
+}
+
+/// After a worker death, the restart notice and the cell's output come back
+/// even when the new cell's SVG fails validation or rendering; otherwise the
+/// model never learns its state was lost.
+#[tokio::test]
+async fn restart_notice_and_output_survive_svg_errors() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let client = client_for(scry_server_with(open_config(), fast_options(10))).await;
+    for (bad_svg, expected) in [
+        ("svg('<svg><unclosed')", "not well-formed XML"),
+        (
+            r#"svg('<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0"/>')"#,
+            "SVG render failed",
+        ),
+    ] {
+        let crash = call(&client, "phoenix", "import os\nos._exit(3)").await;
+        assert!(is_error(&crash), "{crash}");
+        let code = format!("print('marker-out')\n{bad_svg}");
+        let result = call(&client, "phoenix", &code).await;
+        assert!(is_error(&result), "{result}");
+        let text = result_text(&result);
+        assert!(
+            text.starts_with("NOTE: board 'phoenix' was restarted"),
+            "the restart is said first: {text}"
+        );
+        assert!(text.contains("--- stdout ---\nmarker-out"), "{text}");
+        assert!(text.contains(expected), "{text}");
+    }
+    client.cancel().await.expect("cancel");
+}
+
+/// A cell that catches the KeyboardInterrupt and returns was not "stopped":
+/// say that an interrupt was requested, that the cell swallowed it, that
+/// its SVG was discarded, and that the state is kept.
+#[tokio::test]
+async fn swallowed_interrupt_is_reported_as_swallowed() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let client = client_for(scry_server_with(worker_config(), fast_options(1))).await;
+    let code = format!(
+        "try:\n    while True: pass\nexcept KeyboardInterrupt:\n    pass\nz = 7\n{VALID_SVG_CODE}"
+    );
+    let result = call(&client, "swallow", &code).await;
+    assert!(is_error(&result), "{result}");
+    let text = result_text(&result);
+    assert!(text.contains("an interrupt was requested"), "{text}");
+    assert!(text.contains("1s deadline"), "{text}");
+    assert!(
+        text.contains("caught the interrupt and returned normally"),
+        "{text}"
+    );
+    assert!(!text.contains("was stopped"), "{text}");
+    assert!(text.contains("svg() output was discarded"), "{text}");
+    assert!(text.contains("keeps its Python state"), "{text}");
+    assert!(
+        !result["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["type"] == "image"),
+        "{result}"
+    );
+    let text = result_text(&call(&client, "swallow", "print('z =', z)").await);
+    assert!(text.contains("z = 7"), "{text}");
+    client.cancel().await.expect("cancel");
+}
+
+// --- per-board ordering across concurrent calls -------------------------------
+
+use scry_mcp::board::{AppState, SharedState};
+use scry_mcp::server::{HookPoint, ScryServer};
+use std::sync::Arc;
+use tokio::sync::Notify;
+
+/// A hook that parks a call whose code contains `tag` at `point` until
+/// `release` is notified, and notifies `parked` when it gets there.
+fn park_hook(
+    point: HookPoint,
+    tag: &'static str,
+    parked: Arc<Notify>,
+    release: Arc<Notify>,
+) -> scry_mcp::server::Hook {
+    Arc::new(move |at, _board, code| {
+        let hit = at == point && code.contains(tag);
+        let parked = parked.clone();
+        let release = release.clone();
+        Box::pin(async move {
+            if hit {
+                parked.notify_one();
+                release.notified().await;
+            }
+        })
+    })
+}
+
+fn svg_with(label: &str) -> String {
+    format!(
+        r#"svg('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><title>{label}</title><rect width="10" height="10"/></svg>')"#
+    )
+}
+
+async fn board_svg(state: &SharedState, name: &str) -> Option<(String, usize)> {
+    let boards = state.boards.read().await;
+    boards
+        .get(name)
+        .map(|b| (b.svg.to_string(), b.history.len()))
+}
+
+/// Call A has run its cell and is about to publish; call B on the same board
+/// arrives. B must not run (let alone publish) until A has published, so the
+/// board ends with B's image, A's in history, and B's file on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_call_never_publishes_before_an_earlier_one() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let out = tempfile::tempdir().unwrap();
+    let state = AppState::new(None, Some(out.path().to_path_buf()));
+    let (parked, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut options = fast_options(30);
+    options.hook = Some(park_hook(
+        HookPoint::BeforePublish,
+        "CALL_A",
+        parked.clone(),
+        release.clone(),
+    ));
+    let server = ScryServer::new(state.clone(), Arc::new(executor(worker_config())), options);
+    let client = Arc::new(client_for(server).await);
+
+    let a = {
+        let client = client.clone();
+        tokio::spawn(async move { call(&client, "order", &svg_with("CALL_A")).await })
+    };
+    parked.notified().await;
+    let b = {
+        let client = client.clone();
+        tokio::spawn(async move { call(&client, "order", &svg_with("CALL_B")).await })
+    };
+    // Give B every chance to overtake A. It must still be waiting.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!b.is_finished(), "B finished while A was still publishing");
+    release.notify_one();
+    let a = a.await.unwrap();
+    let b = b.await.unwrap();
+    assert!(!is_error(&a), "{a}");
+    assert!(!is_error(&b), "{b}");
+
+    let (svg, history) = board_svg(&state, "order").await.expect("board stored");
+    assert!(
+        svg.contains("CALL_B"),
+        "the later call's image is current: {svg}"
+    );
+    assert_eq!(history, 1, "A's image is in history");
+    let file = std::fs::read_to_string(out.path().join("order.svg")).unwrap();
+    assert!(
+        file.contains("CALL_B"),
+        "the later call's file is on disk: {file}"
+    );
+    drop(client);
+}
+
+/// Two calls make first use of one board at once. The one that doesn't
+/// create the notebook must still have its image stored, even if the
+/// creator is slow to set the board up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_first_use_stores_both_results() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let state = AppState::new(None, None);
+    let (parked, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut options = fast_options(30);
+    options.hook = Some(park_hook(
+        HookPoint::Created,
+        "CALL_A",
+        parked.clone(),
+        release.clone(),
+    ));
+    let server = ScryServer::new(state.clone(), Arc::new(executor(worker_config())), options);
+    let client = Arc::new(client_for(server).await);
+
+    let a = {
+        let client = client.clone();
+        tokio::spawn(async move { call(&client, "first", &svg_with("CALL_A")).await })
+    };
+    parked.notified().await;
+    let b = {
+        let client = client.clone();
+        tokio::spawn(async move { call(&client, "first", &svg_with("CALL_B")).await })
+    };
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    release.notify_one();
+    let a = a.await.unwrap();
+    let b = b.await.unwrap();
+    assert!(!is_error(&a), "{a}");
+    assert!(!is_error(&b), "{b}");
+    let (svg, history) = board_svg(&state, "first").await.expect("board stored");
+    assert!(svg.contains("CALL_B"), "{svg}");
+    assert_eq!(history, 1, "A's image is in history: both were stored");
+    drop(client);
+}
+
+/// A call cancelled while its notebook is still starting never runs its
+/// cell, even once the notebook is up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_during_creation_never_runs_the_cell() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let ran = Marker::new("ran-after-cancel");
+    let fake = FakeWorker::new(
+        "slow-start",
+        &format!(
+            "time.sleep(2)\nready()\nm = recv()\nopen({}, 'w').close()\n\
+             send({{'type': 'done', 'id': m['id'], 'result': {{'svg': None, 'error': None}}}})\n\
+             serve_runs()",
+            ran.py()
+        ),
+    );
+    let client = client_for(scry_server_with(fake.config(), fast_options(30))).await;
+    {
+        let call = client.call_tool(whiteboard_call("slow", "x = 1"));
+        tokio::pin!(call);
+        tokio::select! {
+            r = &mut call => panic!("the call finished during startup: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+        }
+        // Dropped: rmcp sends notifications/cancelled.
+    }
+    // Startup takes 2s; give the cancelled call time to (wrongly) run.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(!ran.exists(), "a cancelled call ran its cell");
+    let r = call(&client, "slow", "x = 2").await;
+    eprintln!("SANITY {r}");
+    assert!(ran.exists(), "sanity: an uncancelled call runs");
+    drop(client);
 }

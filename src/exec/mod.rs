@@ -138,13 +138,16 @@ pub enum Outcome {
         cause: InterruptCause,
         traceback: Option<String>,
     },
-    /// The cell ignored SIGINT past the grace period, so the worker and its
-    /// process group were SIGKILLed. The notebook is dead; its state is lost.
-    /// (Also when the cell couldn't even be delivered in that time: a worker
-    /// that stopped reading its channel.)
+    /// The cell was sent SIGINT and didn't finish within the grace period,
+    /// so the worker and its process group were SIGKILLed. The notebook is
+    /// dead; its state is lost.
     Killed {
         cause: InterruptCause,
         grace: Duration,
+        /// Whether the whole cell reached the worker. `false`: the worker
+        /// had stopped reading its channel, so the cell never started (and
+        /// did not "ignore" SIGINT).
+        delivered: bool,
     },
     /// The worker exited on its own (`os._exit`, a segfault, the OOM killer)
     /// during the cell or just before it was delivered. The notebook is

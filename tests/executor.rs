@@ -474,7 +474,12 @@ async fn cell_ignoring_sigint_is_killed_with_its_process_group_then_restarted() 
                 print('child', child.pid, flush=True)\n\
                 while True: pass\n";
     let out = run_with(&ex, "stubborn", code, Duration::from_secs(1)).await;
-    let Outcome::Killed { cause, grace } = out.outcome.clone() else {
+    let Outcome::Killed {
+        cause,
+        grace,
+        delivered: true,
+    } = out.outcome.clone()
+    else {
         panic!("expected killed, got {out:#?}");
     };
     assert_eq!(cause, InterruptCause::Deadline(Duration::from_secs(1)));
@@ -1098,9 +1103,10 @@ async fn a_cell_that_cannot_be_delivered_still_hits_its_deadline() {
     match &out.outcome {
         Outcome::Killed {
             cause: InterruptCause::Deadline(_),
+            delivered: false,
             ..
         } => {}
-        other => panic!("expected killed after the deadline, got {other:?}"),
+        other => panic!("expected killed undelivered after the deadline, got {other:?}"),
     }
     assert!(!pid_exists(pid), "the worker was killed and reaped");
     assert!(out.outcome.notebook_died());
