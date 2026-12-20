@@ -516,7 +516,8 @@ way the output gets a note saying what happened and where the full image is
 archived (or that there is no archive). `whiteboard_list` fits its
 thumbnails to the same budget. At most 100 displayed objects per cell are
 kept (each may carry several MIME types), and text over 64 KiB is cut in the
-result (whole in the archive).
+result (whole in the archive). Notices are bounded too: at most 100 per cell,
+each cut to 64 KiB and 1 MiB in all, with one more saying what was dropped.
 
 **Result.** Text content (cell id, loadout, notices, stdout, stderr, each
 output, the board, the error last) and image content, plus

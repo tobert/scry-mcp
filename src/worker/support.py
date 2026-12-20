@@ -41,6 +41,9 @@ _BINARY = frozenset({"image/png", "image/jpeg"})
 
 # More display() calls than this in one cell are counted and dropped.
 MAX_OUTPUTS = 100
+# More notices than this in one cell are counted and dropped. (Their total
+# size is bounded again when the result is encoded.)
+MAX_NOTICES = 100
 
 
 def make_sandbox_builtins(allowed, blocked):
@@ -85,6 +88,7 @@ class _Cell:
         self.notices = []
         self.shown = []  # objects displayed this cell (kept alive, compared by identity)
         self.dropped = 0
+        self.dropped_notices = 0
         self.svg = None
 
 
@@ -106,10 +110,18 @@ def end_cell():
             f"{cell.dropped} more display() output(s) were dropped: a cell shows at most "
             f"{MAX_OUTPUTS}."
         )
+    if cell.dropped_notices:
+        cell.notices.append(
+            f"{cell.dropped_notices} more notice(s) were dropped: a cell keeps at most "
+            f"{MAX_NOTICES}."
+        )
     return cell.outputs, cell.notices, cell.svg
 
 
 def _notice(text):
+    if len(_cell.notices) >= MAX_NOTICES:
+        _cell.dropped_notices += 1
+        return
     _cell.notices.append(str(text))
 
 

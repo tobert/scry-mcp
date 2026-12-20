@@ -429,6 +429,42 @@ display(Svg(), Png(), Jpeg(), Md(), Tex(), Js(), Html(), Plain(), Broken())
     rig.done().await;
 }
 
+/// A cell that floods notices (many, and big ones) gets a bounded result
+/// with a summary, and its worker survives.
+#[tokio::test]
+async fn a_flood_of_notices_is_bounded_and_the_notebook_lives() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let rig = Rig::new(worker_config(), options()).await;
+    let r = rig
+        .run(
+            "flood",
+            "for i in range(5000):\n    scry.notice(f'n{i}')\nx = 1",
+        )
+        .await;
+    assert!(!is_error(&r), "{r}");
+    let notices = sc(&r)["notices"].as_array().unwrap();
+    assert!(notices.len() <= 101, "{}", notices.len());
+    assert_eq!(notices[0], "n0");
+    let last = notices.last().unwrap().as_str().unwrap();
+    assert!(last.contains("4900 more notice(s) were dropped"), "{last}");
+    // Over the frame limit in total, each under the per-notice cap.
+    let r = rig
+        .run(
+            "flood",
+            "for i in range(1100):\n    scry.notice('y' * 65000)\nx += 1",
+        )
+        .await;
+    assert!(!is_error(&r), "{r}");
+    assert!(
+        sc(&r)["notices"].to_string().contains("were dropped"),
+        "{}",
+        sc(&r)["notices"]
+    );
+    let r = rig.run("flood", "x").await;
+    assert_eq!(sc(&r)["result"], "2", "the same namespace: {r}");
+    rig.done().await;
+}
+
 #[tokio::test]
 async fn svg_in_python_publishes_the_notebooks_board() {
     let _wd = Watchdog::new(WATCHDOG);
