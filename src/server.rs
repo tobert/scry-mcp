@@ -20,7 +20,7 @@ use crate::board::{
     AppState, Board, BoardEvent, BoardEventType, SharedState, Snapshot, validate_board_name,
 };
 use crate::display::{self, Budget, Output, Usage};
-use crate::exec::{ExecError, Executor, Namespace, RunRequest, SANDBOX_BLOCKED_BUILTINS};
+use crate::exec::{Dropped, ExecError, Executor, Namespace, RunRequest, SANDBOX_BLOCKED_BUILTINS};
 use crate::loadout::{LoadoutSet, Status};
 use crate::render;
 use base64::Engine;
@@ -763,6 +763,34 @@ impl ScryServer {
         (state.history.last_cell, before)
     }
 
+    /// Stop `notebook`'s worker because of `why` (a close, or a requested
+    /// restart), and record `why` for the next namespace. Runs as a task
+    /// of its own that owns the call's lease: the executor's teardown goes
+    /// on if the call is dropped, and so does the record of why, before
+    /// the next call on the notebook gets in. The lease comes back if the
+    /// call is still there.
+    async fn drop_notebook_for(
+        &self,
+        notebook: &str,
+        why: Fresh,
+        lease: BoardOpGuard,
+    ) -> (Result<Dropped, ExecError>, BoardOpGuard) {
+        let server = self.clone();
+        let name = notebook.to_string();
+        let task = self.in_flight.spawn(async move {
+            let dropped = server.executor.drop_notebook(&name).await;
+            if dropped.is_ok() {
+                server.mark_fresh(&name, why);
+            }
+            (dropped, lease)
+        });
+        match task.await {
+            Ok(r) => r,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => panic!("a notebook's teardown task was cancelled: {e}"),
+        }
+    }
+
     /// The notebook's namespace is gone, because of `why`; the next one
     /// this server creates is new for that reason.
     fn mark_fresh(&self, notebook: &str, why: Fresh) {
@@ -1150,7 +1178,7 @@ impl ScryServer {
         // The lease moves into each blocking archive write and comes back
         // (`archive_write`), so a call dropped mid-write keeps the notebook
         // until the write is done.
-        let board_op = tokio::select! {
+        let mut board_op = tokio::select! {
             biased;
             _ = ct.cancelled() => return cancelled_before_running(noun, &name),
             guard = self.board_ops.lock(&name) => guard,
@@ -1192,12 +1220,17 @@ impl ScryServer {
         }
         let mut lead = Vec::new();
         if call.restart {
-            if bound.is_some()
-                && let Err(e) = self.executor.drop_notebook(&name).await
-            {
-                return error_result(format!("could not restart {noun} '{name}': {e}"));
+            if bound.is_some() {
+                let (dropped, lease) = self
+                    .drop_notebook_for(&name, Fresh::Requested, board_op)
+                    .await;
+                board_op = lease;
+                if let Err(e) = dropped {
+                    return error_result(format!("could not restart {noun} '{name}': {e}"));
+                }
+            } else {
+                self.mark_fresh(&name, Fresh::Requested);
             }
-            self.mark_fresh(&name, Fresh::Requested);
             lead.push(match &bound {
                 Some(old) if *old != loadout => format!(
                     "Restarted as requested: a fresh namespace on loadout '{loadout}' (it was \
@@ -1843,7 +1876,7 @@ impl ScryServer {
     // `ct` is the client's cancellation of the call.
     async fn close_notebook(&self, name: String, ct: &CancellationToken) -> CallToolResult {
         let _in_flight = self.in_flight.token();
-        let _op = tokio::select! {
+        let op = tokio::select! {
             biased;
             _ = ct.cancelled() => return error_result(format!(
                 "Cancelled by the client before notebook '{name}' was closed. Nothing changed."
@@ -1865,11 +1898,11 @@ impl ScryServer {
             }
             return error_result(msg);
         };
-        let dropped = match self.executor.drop_notebook(&name).await {
+        let (dropped, _op) = self.drop_notebook_for(&name, Fresh::Closed, op).await;
+        let dropped = match dropped {
             Ok(d) => d,
             Err(e) => return error_result(format!("could not close notebook '{name}': {e}")),
         };
-        self.mark_fresh(&name, Fresh::Closed);
         let kept = match self.archive() {
             Some(a) => format!(
                 "Its archive is kept: cell log {}, outputs in {}.",
@@ -1884,11 +1917,11 @@ impl ScryServer {
             ""
         };
         let stopped = match dropped {
-            crate::exec::Dropped::Released => {
+            Dropped::Released => {
                 tracing::info!(notebook = %name, "notebook closed");
                 "its worker was stopped and its slot freed; its Python state is gone. ".to_string()
             }
-            crate::exec::Dropped::Lingering => {
+            Dropped::Lingering => {
                 tracing::warn!(notebook = %name, "notebook closed; its worker lingers");
                 format!(
                     "its worker was killed (SIGKILL) and its Python state is gone, but the \
@@ -1899,7 +1932,7 @@ impl ScryServer {
             }
             // Gone between the check above and the drop (another close,
             // or shutdown): nothing of it is left.
-            crate::exec::Dropped::Absent => {
+            Dropped::Absent => {
                 "its worker was already gone; its Python state is gone. ".to_string()
             }
         };
@@ -2916,6 +2949,82 @@ mod tests {
         .await;
         assert!(released.is_ok(), "released once reaped");
         executor.shutdown(Duration::from_secs(5)).await;
+    }
+
+    /// A close or a restart whose call is dropped while its worker is torn
+    /// down still records why the next namespace is new: the teardown goes
+    /// on without the call, and so does the record of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_close_or_restart_dropped_during_teardown_keeps_its_reason() {
+        use crate::exec::{WorkerConfig, WorkerExecutor};
+        use std::os::unix::fs::PermissionsExt;
+        const PRELUDE: &str = include_str!("../tests/common/fake_worker_prelude.py");
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("fake-worker.py");
+        std::fs::write(&script, format!("{PRELUDE}ready()\nserve_runs()\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let python = |restart: bool| CellCall {
+            tool: Tool::Python,
+            notebook: "n".into(),
+            code: "x = 1".into(),
+            loadout: None,
+            restart,
+            timeout: Duration::from_secs(30),
+            size: None,
+            alt: String::new(),
+        };
+        for restart in [false, true] {
+            let (stall, stalled) = tokio::sync::watch::channel(false);
+            let mut config = WorkerConfig::new(&script);
+            config.hooks.stall_reap = Some(stalled);
+            config.hooks.reap_timeout = Some(Duration::from_secs(60));
+            let executor = Arc::new(WorkerExecutor::new(config));
+            let server = ScryServer::new(
+                AppState::new(None),
+                executor.clone(),
+                ServerOptions::default(),
+            );
+            let first = spawn_call(&server, python(false)).await.unwrap();
+            assert_eq!(first.is_error, Some(false), "{}", text_of(&first));
+
+            // The worker's teardown stalls (it isn't reaped); the call
+            // waiting on it is dropped meanwhile.
+            stall.send_replace(true);
+            let waiter = if restart {
+                spawn_call(&server, python(true))
+            } else {
+                let server = server.clone();
+                tokio::spawn(async move {
+                    server
+                        .close_notebook("n".into(), &CancellationToken::new())
+                        .await
+                })
+            };
+            assert!(
+                eventually(|| executor.notebook_loadout("n").is_none()).await,
+                "teardown started"
+            );
+            waiter.abort();
+            assert!(waiter.await.unwrap_err().is_cancelled());
+            stall.send_replace(false);
+            assert!(
+                eventually(|| executor.notebooks().is_empty()
+                    && server.board_ops.locks.lock().unwrap().is_empty())
+                .await,
+                "torn down"
+            );
+
+            let next = spawn_call(&server, python(false)).await.unwrap();
+            let text = text_of(&next);
+            let why = if restart {
+                "a restart was requested (restart: true)"
+            } else {
+                "it was closed (notebook_close)"
+            };
+            assert!(text.contains(why), "restart={restart}: {text}");
+            assert!(!text.contains("scry was restarted"), "{text}");
+            executor.shutdown(Duration::from_secs(5)).await;
+        }
     }
 
     /// The last step of saving a version (syncing its directory after the
