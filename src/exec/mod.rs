@@ -42,6 +42,21 @@ pub const SAFE_MODULES: &[&str] = &[
 pub const SANDBOX_BLOCKED_BUILTINS: &[&str] =
     &["open", "exec", "eval", "compile", "input", "breakpoint"];
 
+/// Refuse a preload binding the notebook runtime reserves: a dunder name
+/// (`__builtins__` would replace the sandboxed builtins, `__name__` or
+/// `__scry_post_cell__` would change how cells run). `alias` is the
+/// `as` name; without one, `module`'s top-level package is bound.
+pub fn check_preload_binding(module: &str, alias: Option<&str>) -> Result<(), String> {
+    let binds = alias.unwrap_or_else(|| module.split('.').next().unwrap_or(module));
+    if binds.len() > 4 && binds.starts_with("__") && binds.ends_with("__") {
+        return Err(format!(
+            "it binds {binds:?}, and dunder names are reserved for the notebook runtime \
+             (binding __builtins__ would replace the sandboxed builtins)"
+        ));
+    }
+    Ok(())
+}
+
 /// Resource limits a worker sets on itself before it starts Python.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Rlimits {

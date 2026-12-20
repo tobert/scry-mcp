@@ -462,8 +462,12 @@ cpu_seconds = 600              # RLIMIT_CPU: total CPU for the worker's life
 ```
 
 Validation is strict: an unknown key, a malformed preload, a duplicate
-binding, a missing prelude, a bad name, or a `SKILL.md` without front matter
-stops startup with an error naming the file. A loadout directory with
+binding, a preload that binds a dunder name (`builtins as __builtins__` would
+replace the sandboxed builtins), a missing prelude, a bad name, or a
+`SKILL.md` without front matter stops startup with an error naming the file.
+The executor refuses dunder bindings in any notebook spec too, and under the
+sandbox a worker whose preload or prelude replaced `__builtins__` refuses to
+start (the loadout is listed unavailable). A loadout directory with
 neither file is an error too; stray non-directories are skipped with a
 warning.
 

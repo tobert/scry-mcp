@@ -19,7 +19,7 @@ use rmcp::service::RunningService;
 use rmcp::{RoleClient, ServiceExt};
 use scry_mcp::archive::{Archive, encode_name};
 use scry_mcp::board::AppState;
-use scry_mcp::exec::{ExecError, Executor, WorkerConfig, WorkerExecutor};
+use scry_mcp::exec::{ExecError, Executor, NotebookSpec, WorkerConfig, WorkerExecutor};
 use scry_mcp::loadout::{LoadoutSet, Status};
 use scry_mcp::server::{ScryServer, ServerOptions};
 use serde_json::{Value, json};
@@ -690,6 +690,18 @@ async fn open_imports_are_refused_under_the_sandbox() {
     }
     assert!(ex.probe(spec).await.unwrap_err().contains("--no-sandbox"));
 
+    // A spec that rebinds __builtins__ would replace the sandboxed
+    // builtins: refused by the executor, however the spec was built.
+    let spec = Arc::new(NotebookSpec {
+        preload: vec![("builtins".into(), Some("__builtins__".into()))],
+        ..NotebookSpec::stdlib()
+    });
+    match ex.create_with("b", spec.clone()).await {
+        Err(ExecError::Request(msg)) => assert!(msg.contains("__builtins__"), "{msg}"),
+        other => panic!("expected a refusal: {other:?}"),
+    }
+    assert!(ex.probe(spec).await.unwrap_err().contains("__builtins__"));
+
     // Without the sandbox it is just Python.
     let rig = Rig::new(open_config(), options()).await;
     let r = rig
@@ -698,6 +710,41 @@ async fn open_imports_are_refused_under_the_sandbox() {
     assert!(!is_error(&r), "{r}");
     assert_eq!(sc(&r)["result"], "True");
     rig.done().await;
+}
+
+/// A loadout's prelude that rebinds `__builtins__` would turn the sandbox
+/// off for every cell: the worker refuses to start it.
+#[tokio::test]
+async fn a_prelude_cannot_replace_the_sandboxed_builtins() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("rebind");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: rebind\ndescription: Rebinds builtins.\n---\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("loadout.toml"), "prelude = \"prelude.py\"\n").unwrap();
+    // A copy: the same names, but no longer the sandbox's own object.
+    std::fs::write(
+        dir.join("prelude.py"),
+        "__builtins__ = dict(__builtins__) if isinstance(__builtins__, dict) else \
+         vars(__builtins__)\n",
+    )
+    .unwrap();
+    let set = probed(tmp.path(), &worker_config()).await;
+    match set.status("rebind", true) {
+        Some(Status::Unavailable(why)) => assert!(why.contains("__builtins__"), "{why}"),
+        other => panic!("expected the loadout to be unavailable: {other:?}"),
+    }
+    // Without the sandbox there is nothing to protect.
+    let set = probed(tmp.path(), &open_config()).await;
+    assert!(
+        matches!(set.status("rebind", false), Some(Status::Available)),
+        "{:?}",
+        set.status("rebind", false)
+    );
 }
 
 #[tokio::test]

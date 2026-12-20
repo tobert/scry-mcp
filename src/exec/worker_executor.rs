@@ -1175,6 +1175,19 @@ fn check_spec(config: &WorkerConfig, spec: &NotebookSpec) -> Result<(), String> 
     if config.sandbox && spec.allow.is_none() {
         return Err(crate::loadout::open_refusal(&spec.loadout));
     }
+    // Checked however the spec was built (not only for parsed loadouts).
+    for (module, alias) in &spec.preload {
+        super::check_preload_binding(module, alias.as_deref()).map_err(|e| {
+            format!(
+                "loadout '{}': preload {module}{}: {e}",
+                spec.loadout,
+                alias
+                    .as_ref()
+                    .map(|a| format!(" as {a}"))
+                    .unwrap_or_default()
+            )
+        })?;
+    }
     Ok(())
 }
 

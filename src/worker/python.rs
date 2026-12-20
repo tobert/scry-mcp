@@ -91,7 +91,7 @@ pub fn create_notebook(py: Python<'_>, setup: &Setup<'_>) -> Result<Notebook, St
             .into_any(),
     };
     globals
-        .set_item("__builtins__", builtins)
+        .set_item("__builtins__", &builtins)
         .and_then(|()| globals.set_item("__name__", "__main__"))
         .and_then(|()| {
             support
@@ -106,10 +106,27 @@ pub fn create_notebook(py: Python<'_>, setup: &Setup<'_>) -> Result<Notebook, St
             .append((module, alias.as_deref()))
             .map_err(|e| fail("building the preload list", e))?;
     }
+    // The namespace's builtins are the sandbox: nothing the loadout runs
+    // may replace them (the server refuses such preloads too; this is the
+    // check on what was actually bound).
+    let builtins_kept = |after: &str| -> Result<(), String> {
+        let now = globals
+            .get_item("__builtins__")
+            .map_err(|e| fail("checking the namespace's builtins", e))?;
+        match now {
+            Some(b) if b.is(&builtins) => Ok(()),
+            _ if !setup.sandbox => Ok(()),
+            _ => Err(format!(
+                "the loadout's {after} replaced the namespace's __builtins__, which would turn \
+                 the sandbox off; refusing to start it"
+            )),
+        }
+    };
     support
         .getattr("preload")
         .and_then(|f| f.call1((&globals, specs)))
         .map_err(|e| fail("preloading the loadout's modules", e))?;
+    builtins_kept("preload")?;
     if let Some((label, code)) = setup.prelude {
         let error = support
             .getattr("run_prelude")
@@ -119,6 +136,7 @@ pub fn create_notebook(py: Python<'_>, setup: &Setup<'_>) -> Result<Notebook, St
             let tb: String = error.extract().unwrap_or_else(|e: PyErr| e.to_string());
             return Err(format!("the loadout's prelude {label} failed:\n{tb}"));
         }
+        builtins_kept(&format!("prelude {label}"))?;
     }
     flush_python_streams(py);
     Ok(Notebook {
