@@ -1335,6 +1335,16 @@ async fn tools_carry_annotations_titles_and_the_loadout_enum() {
             ),
             "{code_doc}"
         );
+        // Only numbered cells have ids: errors before that (bad arguments, a
+        // worker that won't start, a cancel before the cell ran) don't.
+        for cell_tool in ["python", "whiteboard"] {
+            let desc = rig.tool(cell_tool).description.as_deref().unwrap();
+            assert!(!desc.contains("Every result names"), "{desc}");
+            assert!(
+                desc.contains("before it got a number"),
+                "{cell_tool}: {desc}"
+            );
+        }
         let close = rig.tool("notebook_close").annotations.clone().unwrap();
         assert_eq!(
             (close.destructive_hint, close.idempotent_hint),

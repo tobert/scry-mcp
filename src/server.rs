@@ -561,8 +561,10 @@ impl ScryServer {
                  default loadout ({default}) when new. {posture} Each board runs in its own \
                  Python worker process; a cell running longer than {timeout}s is interrupted \
                  (KeyboardInterrupt), and if it doesn't stop the worker is killed and the \
-                 board's Python state is lost (the next call says so). Every result names its \
-                 cell as `Cell: <board>#<n>`."
+                 board's Python state is lost (the next call says so). A result for a cell \
+                 that got a number names it first as `Cell: <board>#<n>`; an error before it \
+                 got a number (bad arguments, a worker that won't start, a cancel before the \
+                 cell ran) has none."
             )
             .into(),
         );
@@ -962,7 +964,7 @@ impl ScryServer {
         (w, h): (u32, u32),
         cell: u64,
         at: chrono::DateTime<Utc>,
-    ) -> Result<(Option<SavedVersion>, BoardOpGuard), (String, Option<BoardOpGuard>)> {
+    ) -> Result<(Option<SavedVersion>, BoardOpGuard), (SaveFailure, Option<BoardOpGuard>)> {
         let Some(archive) = self.options.archive.clone() else {
             return Ok((None, lease));
         };
@@ -981,7 +983,7 @@ impl ScryServer {
             alt.to_string(),
         );
         let (saved, lease) = archive_write(lease, move || {
-            archive.save_board_version(&NewVersion {
+            let saved = archive.save_board_version(&NewVersion {
                 board: &name,
                 svg: &svg,
                 png: &png,
@@ -992,10 +994,22 @@ impl ScryServer {
                 published_at: at,
                 notebook: &name,
                 cell,
-            })
+            });
+            // Written but maybe not durable is not "not saved".
+            match saved {
+                Ok(saved) => Ok(Ok(saved)),
+                Err(e) => match e.downcast::<crate::archive::Unsynced>() {
+                    Ok(unsynced) => Ok(Err(unsynced.to_string())),
+                    Err(e) => Err(e),
+                },
+            }
         })
-        .await?;
-        Ok((Some(saved), lease))
+        .await
+        .map_err(|(e, lease)| (SaveFailure::NotSaved(e), lease))?;
+        match saved {
+            Ok(saved) => Ok((Some(saved), lease)),
+            Err(e) => Err((SaveFailure::Unsynced(e), Some(lease))),
+        }
     }
 
     /// Validate, render and archive what a cell displayed. Returns the
@@ -1545,12 +1559,22 @@ impl ScryServer {
             .await
         {
             Ok(saved) => saved,
-            Err((e, lease)) => {
+            Err((SaveFailure::NotSaved(e), lease)) => {
                 tracing::error!(board = %name, "board version NOT saved: {e}");
                 let msg = format!(
                     "ARCHIVE ERROR: the cell ran and its SVG rendered, but saving it as a new \
                      version of board '{name}' failed: {e}. The new image was NOT saved and the \
                      board was NOT updated; it still shows its previous image."
+                );
+                return (Err(BoardFailure::Archive(msg)), lease);
+            }
+            Err((SaveFailure::Unsynced(e), lease)) => {
+                tracing::error!(board = %name, "board version written but not synced: {e}");
+                let msg = format!(
+                    "ARCHIVE ERROR: the cell ran and its SVG rendered, and saving it as a new \
+                     version of board '{name}' did not complete: {e}. The board was NOT \
+                     updated here (it still shows its previous image), but the version is on \
+                     disk and may appear after a restart."
                 );
                 return (Err(BoardFailure::Archive(msg)), lease);
             }
@@ -1946,7 +1970,7 @@ impl ServerHandler for ScryServer {
 
 const WHITEBOARD_DESCRIPTION: &str = "Execute Python code to generate SVG visuals on a named board. Call svg('<svg>...</svg>') in your code to set the board's SVG content, which gets rendered to PNG automatically. Variables persist between calls to the same board. Optional `alt` parameter provides accessible text — embedded as <desc> in the SVG and as iTXt metadata in the PNG, and surfaced last in tool output for easy copy/paste. Returns the rendered PNG image and, when a gallery runs, where to view the board.";
 
-const PYTHON_DESCRIPTION: &str = "Run Python in a named, persistent notebook, Jupyter-style. Variables, imports and functions persist between calls to the same notebook. If the last statement is an expression its value is shown (end it with `;` to hide it); display(obj) shows rich output through the _repr_*_ protocol (PNG, JPEG, SVG, Markdown, LaTeX, JSON; HTML is archived, not shown); svg('<svg>...</svg>') publishes the notebook's board (rendered to PNG, shown in the gallery). A notebook is bound to a loadout (a preloaded module set) when first used: pass `loadout` then. Naming a different loadout later is an error; restart: true starts the notebook over (fresh namespace, archive kept), on a new loadout if you name one. Results start with `Cell: <notebook>#<n>` and carry structuredContent (stdout, stderr, result, outputs, board, error). Close notebooks you are done with (notebook_close) to free their worker.";
+const PYTHON_DESCRIPTION: &str = "Run Python in a named, persistent notebook, Jupyter-style. Variables, imports and functions persist between calls to the same notebook. If the last statement is an expression its value is shown (end it with `;` to hide it); display(obj) shows rich output through the _repr_*_ protocol (PNG, JPEG, SVG, Markdown, LaTeX, JSON; HTML is archived, not shown); svg('<svg>...</svg>') publishes the notebook's board (rendered to PNG, shown in the gallery). A notebook is bound to a loadout (a preloaded module set) when first used: pass `loadout` then. Naming a different loadout later is an error; restart: true starts the notebook over (fresh namespace, archive kept), on a new loadout if you name one. A result for a cell that got a number starts with `Cell: <notebook>#<n>` and carries structuredContent (stdout, stderr, result, outputs, board, error); an error before it got a number (bad arguments, a worker that won't start, a cancel before the cell ran) has neither. Close notebooks you are done with (notebook_close) to free their worker.";
 
 /// What [`ScryServer::execute`] hands to the task that runs the numbered
 /// part of a cell call.
@@ -1975,6 +1999,14 @@ struct BoardTarget<'a> {
     new_record: bool,
     cell: u64,
     hook_code: Option<&'a str>,
+}
+
+/// Why [`ScryServer::archive_version`] failed.
+enum SaveFailure {
+    /// Nothing was committed.
+    NotSaved(String),
+    /// Committed (on disk) but not synced: it may appear after a restart.
+    Unsynced(String),
 }
 
 /// Why a board wasn't published.
@@ -2730,6 +2762,27 @@ mod tests {
         .await;
         assert!(released.is_ok(), "released once reaped");
         executor.shutdown(Duration::from_secs(5)).await;
+    }
+
+    /// The last step of saving a version (syncing its directory after the
+    /// metadata is in place) fails: the version's files are there, so the
+    /// result must not say it wasn't saved, but that it may appear after a
+    /// restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_final_sync_says_the_version_may_appear_after_a_restart() {
+        let (tmp, server) = held_server(ArchiveHold::CommitSync, Held::Fail);
+        let r = spawn_call(&server, drawing("UNSYNCED")).await.unwrap();
+        let text = text_of(&r);
+        assert_eq!(r.is_error, Some(true), "{text}");
+        assert!(text.contains("ARCHIVE ERROR"), "{text}");
+        assert!(!text.contains("NOT saved"), "{text}");
+        assert!(text.contains("may appear after a restart"), "{text}");
+        assert!(
+            tmp.path().join("state/boards/b/v000001.json").exists(),
+            "the metadata is in place"
+        );
+        let board = server.state.boards.read().await.get("b").map(|b| b.version);
+        assert_eq!(board, Some(0), "not published: the save didn't complete");
     }
 
     async fn futures_poll_once<F: std::future::Future + Unpin>(f: &mut F) -> Option<F::Output> {

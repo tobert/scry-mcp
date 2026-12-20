@@ -30,8 +30,10 @@
 //! metadata is not loaded. Each cell entry is one `write` of one line on an
 //! `O_APPEND` descriptor, then `fdatasync`; a failed write is truncated
 //! away. A torn last line found at startup (a crash mid-append) is logged
-//! as an error and moved aside into `cells.jsonl.torn-<offset>-<time>`; earlier
-//! entries are untouched. Anything else unreadable stops startup with an
+//! as an error: if it is a whole entry missing only its newline, the
+//! newline is added and the entry kept; otherwise it is moved aside into
+//! `cells.jsonl.torn-<offset>-<time>` and truncated away. Earlier entries
+//! are untouched. Anything else unreadable stops startup with an
 //! error naming the file: scry won't append to a log it can't read.
 //!
 //! Names on disk ([`encode_name`]) are an injective encoding of the board
@@ -377,6 +379,8 @@ pub(crate) enum Held {
     Gate(Arc<crate::exec::hooks::Gate>),
     /// Panic, as a bug in the writer would.
     Panic,
+    /// Fail there, as an I/O error would.
+    Fail,
 }
 
 /// Where [`Archive::hold`] stops a write. Tests only.
@@ -387,6 +391,9 @@ pub(crate) enum ArchiveHold {
     SaveVersion,
     /// The cell log is open; the entry is not yet written.
     AppendCell,
+    /// A board version's metadata is renamed into place; its directory is
+    /// not yet synced. ([`Held::Fail`] fails that sync.)
+    CommitSync,
 }
 
 impl std::fmt::Debug for Archive {
@@ -433,27 +440,33 @@ fn ensure_dir_at(dir: &OwnedFd, name: &str, path: &Path) -> anyhow::Result<Owned
 
 /// The names in `dir`, without `.` and `..`.
 fn list_dir(dir: &OwnedFd, path: &Path) -> anyhow::Result<Vec<String>> {
+    let (names, odd) = list_names(dir, path)?;
+    for name in odd {
+        tracing::warn!("ignoring {}/{name}: not a name scry writes", path.display());
+    }
+    Ok(names)
+}
+
+/// The names in `dir` (sorted), and separately, lossily, those that
+/// aren't UTF-8 (never names scry writes).
+fn list_names(dir: &OwnedFd, path: &Path) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     let entries = rustix::fs::Dir::read_from(dir)
         .with_context(|| format!("cannot list {}", path.display()))?;
-    let mut names = Vec::new();
+    let (mut names, mut odd) = (Vec::new(), Vec::new());
     for entry in entries {
         let entry = entry.with_context(|| format!("cannot list {}", path.display()))?;
         let name = entry.file_name().to_bytes();
         if name == b"." || name == b".." {
             continue;
         }
-        let Ok(name) = std::str::from_utf8(name) else {
-            tracing::warn!(
-                "ignoring {}/{}: not a name scry writes",
-                path.display(),
-                String::from_utf8_lossy(name)
-            );
-            continue;
-        };
-        names.push(name.to_string());
+        match std::str::from_utf8(name) {
+            Ok(name) => names.push(name.to_string()),
+            Err(_) => odd.push(String::from_utf8_lossy(name).into_owned()),
+        }
     }
     names.sort();
-    Ok(names)
+    odd.sort();
+    Ok((names, odd))
 }
 
 /// Read regular file `name` in `dir`; `None` if it doesn't exist.
@@ -519,6 +532,32 @@ fn version_file(version: u64, ext: &str) -> String {
     format!("v{version:06}.{ext}")
 }
 
+/// [`Archive::save_board_version`]'s error when the version was written
+/// and committed (its metadata is in place) but syncing its directory
+/// failed: it is on disk, and may or may not survive a crash. A scry that
+/// restarts without a crash loads it.
+#[derive(Debug)]
+pub struct Unsynced {
+    pub version: u64,
+    pub meta: PathBuf,
+    pub cause: String,
+}
+
+impl std::fmt::Display for Unsynced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "version {} was written ({} is in place), but syncing its directory failed ({}), \
+             so it may not survive a crash",
+            self.version,
+            self.meta.display(),
+            self.cause
+        )
+    }
+}
+
+impl std::error::Error for Unsynced {}
+
 impl Archive {
     /// Open the state dir at `path` (created 0700, parents too, if missing),
     /// lock it, and load what it holds. The path gets the same checks as a
@@ -541,9 +580,12 @@ impl Archive {
         let format_path = root.join(FORMAT_FILE);
         let partial_format = format!("{TMP_PREFIX}{FORMAT_FILE}");
         if read_at(&dir, FORMAT_FILE, &format_path)?.is_none() {
-            let foreign: Vec<_> = list_dir(&dir, &root)?
+            // A name that isn't UTF-8 is never ours: foreign too.
+            let (names, odd) = list_names(&dir, &root)?;
+            let foreign: Vec<_> = names
                 .into_iter()
                 .filter(|n| n != LOCK_FILE && *n != partial_format)
+                .chain(odd)
                 .collect();
             if !foreign.is_empty() {
                 bail!(
@@ -605,7 +647,7 @@ impl Archive {
 
     /// Tests only: the first write to reach `at` does what the hold says.
     #[cfg(test)]
-    fn hold(&self, at: ArchiveHold) {
+    fn hold(&self, at: ArchiveHold) -> anyhow::Result<()> {
         let held = {
             let mut hold = self.hold.lock().unwrap();
             match &*hold {
@@ -616,8 +658,10 @@ impl Archive {
         match held {
             Some(Held::Gate(gate)) => gate.pass(),
             Some(Held::Panic) => panic!("test hold: the archive writer panics at {at:?}"),
+            Some(Held::Fail) => bail!("test hold: an I/O error at {at:?}"),
             None => {}
         }
+        Ok(())
     }
 
     /// The state dir.
@@ -720,7 +764,7 @@ impl Archive {
             *v
         };
         #[cfg(test)]
-        self.hold(ArchiveHold::SaveVersion);
+        self.hold(ArchiveHold::SaveVersion)?;
         let (svg_name, png_name, meta_name) = (
             version_file(version, "svg"),
             version_file(version, "png"),
@@ -749,7 +793,19 @@ impl Archive {
         let mut json = serde_json::to_vec_pretty(&meta).expect("version metadata serializes");
         json.push(b'\n');
         write_atomic(&dir, &meta_name, &json, &saved.meta)?;
-        fsync_dir(&dir, &board_path)?;
+        // The version is committed (its metadata is in place); only its
+        // durability is in question if this fails.
+        let synced = Ok(());
+        #[cfg(test)]
+        let synced = synced.and_then(|()| self.hold(ArchiveHold::CommitSync));
+        if let Err(e) = synced.and_then(|()| fsync_dir(&dir, &board_path)) {
+            return Err(Unsynced {
+                version,
+                meta: saved.meta.clone(),
+                cause: format!("{e:#}"),
+            }
+            .into());
+        }
         Ok(saved)
     }
 
@@ -791,7 +847,7 @@ impl Archive {
         line.push(b'\n');
         let mut file = File::from(fd);
         #[cfg(test)]
-        self.hold(ArchiveHold::AppendCell);
+        self.hold(ArchiveHold::AppendCell)?;
         if let Err(e) = file.write_all(&line).and_then(|()| file.sync_data()) {
             // Don't leave a partial line for the next entry to run into.
             let undo = rustix::fs::ftruncate(&file, before).and_then(|()| rustix::fs::fsync(&file));

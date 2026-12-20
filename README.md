@@ -22,7 +22,7 @@ its own listener.
 
 **`whiteboard_list`** — List all boards, including those loaded from the archive, with thumbnails, versions, URLs, and metadata.
 
-Every cell result starts with its cell id, `Cell: <notebook>#<n>` (also in the result's `_meta` as `scry/cell`, with the loadout), so clients sharing a server can tell whose cell is whose.
+Every result for a numbered cell starts with its cell id, `Cell: <notebook>#<n>` (also in the result's `_meta` as `scry/cell`, with the loadout), so clients sharing a server can tell whose cell is whose. (Errors before a cell gets a number, such as bad arguments, a worker that won't start, or a cancel before the cell ran, have none.)
 
 ## Requirements
 
@@ -119,8 +119,8 @@ both verbs:
 > gallery flags `--address`/`--port` are replaced by `--gallery tcp:HOST:PORT`.
 > **`--output-dir` is removed.** It wrote only each board's latest image, and
 > boards with similar names overwrote each other's files. The archive keeps
-> every version under `STATE/boards/`, and every result names its files
-> (`PNG:` / `SVG:` lines). Pass `--state-dir PATH` instead (`serve` archives by
+> every version under `STATE/boards/`, and every result that publishes a
+> board names its files (`PNG:` / `SVG:` lines). Pass `--state-dir PATH` instead (`serve` archives by
 > default). `--output-dir` now fails at startup with a message saying so.
 
 ### Serving on a Unix socket
@@ -335,9 +335,10 @@ before its JSON, which commits it, is written. Each cell entry is a single
 append followed by `fdatasync`. If a write fails, the tool call fails and
 says what was not saved. If a version can't be saved, the board isn't
 updated, so the board never shows something the archive doesn't have. At
-startup, a log whose last line was torn by a crash is cut back to its last
-complete entry. The torn bytes are kept in
-`cells.jsonl.torn-<offset>-<time>` and the log reports an error. Leftover temporary files are removed, and a
+startup, a log whose last line was torn by a crash is repaired: a whole
+entry missing only its newline gets the newline and is kept; anything else is
+cut back to the last complete entry, with the torn bytes kept in
+`cells.jsonl.torn-<offset>-<time>`. Either way the log reports an error. Leftover temporary files are removed, and a
 version without its JSON is ignored. Anything else that can't be read stops
 startup with an error naming the file, rather than appending to a log scry
 doesn't understand.

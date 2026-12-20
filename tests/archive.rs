@@ -216,6 +216,20 @@ fn a_foreign_directory_is_not_taken_over() {
     assert!(!tmp.path().join("lock").exists());
 }
 
+/// A name that isn't UTF-8 is never one scry wrote: the directory is
+/// foreign, not empty.
+#[test]
+fn a_directory_with_only_a_non_utf8_name_is_foreign() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = private_dir();
+    let odd = std::ffi::OsStr::from_bytes(b"data-\xff");
+    std::fs::write(tmp.path().join(odd), "mine").unwrap();
+    let err = format!("{:#}", Archive::open(tmp.path()).err().expect("not empty"));
+    assert!(err.contains("not a scry archive"), "{err}");
+    assert!(err.contains("data-"), "names it: {err}");
+    assert!(!tmp.path().join("format").exists());
+}
+
 /// A first start that died between writing `format`'s temporary file and
 /// renaming it must not leave a directory scry then calls foreign.
 #[test]
