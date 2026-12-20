@@ -402,6 +402,43 @@ async fn raw_http_checks_method_origin_and_host() {
     assert_eq!(elsewhere.status, 404, "MCP lives only at /mcp");
 }
 
+/// A refused request still gets its 403 when the client is still sending
+/// the body as the server answers: the server reads and discards the rest
+/// before closing. A body larger than the socket buffers makes that
+/// certain; `raw_http_checks_method_origin_and_host` used to hit it at
+/// random under load, when its small body (a write of its own) arrived
+/// after the server had answered and closed.
+#[tokio::test]
+async fn a_refused_post_is_answered_while_its_body_is_still_coming() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _wd = Watchdog::new(WATCHDOG);
+    let dir = private_dir();
+    let socket = dir.path().join("mcp.sock");
+    let _serve = ServeProcess::start(&socket, &[]).await;
+    // 8 MiB, sent with the head in one write.
+    let big = 8 << 20;
+    let mut request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\n\
+         Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+         Content-Length: {big}\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    request.resize(request.len() + big, b' ');
+    let mut s = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let io = async {
+        s.write_all(&request).await?;
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await?;
+        Ok::<_, std::io::Error>(raw)
+    };
+    let raw = tokio::time::timeout(SERVE_DEADLINE, io)
+        .await
+        .expect("timed out")
+        .expect("the client could send its whole request and read the answer");
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 403 "), "{text}");
+}
+
 // --- socket lifecycle and safety -------------------------------------------------
 
 fn serve_cmd(socket: &Path) -> Command {
