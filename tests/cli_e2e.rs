@@ -42,7 +42,14 @@ async fn stdio_verb_serves_mcp() {
             .collect();
         assert_eq!(
             names,
-            ["notebook_close", "python", "whiteboard", "whiteboard_list"]
+            [
+                "notebook_close",
+                "python",
+                "whiteboard_delete",
+                "whiteboard_list",
+                "whiteboard_view",
+                "whiteboard_write",
+            ]
         );
 
         let result = to_json(

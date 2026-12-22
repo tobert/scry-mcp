@@ -1,6 +1,6 @@
 ---
 name: svg
-description: Draw with code. Python's standard library (math, random, colorsys, itertools, ...) preloaded for generating SVG by hand and publishing it as a board with svg(). The default loadout, and the one the whiteboard tool uses.
+description: Draw with code. Python's standard library (math, random, colorsys, itertools, ...) preloaded for generating SVG by hand and publishing it as a board with svg(). The default loadout, and the one whiteboard_write uses.
 ---
 
 # svg: hand-written SVG from Python
@@ -23,12 +23,15 @@ sandbox on, these are also the only modules `import` accepts.
   the last call wins. A cell that doesn't call it, or that raises
   an error, leaves the board as it was.
 - Set `width` and `height` on the root `<svg>` element and include
-  `xmlns="http://www.w3.org/2000/svg"`. Through the `whiteboard` tool,
+  `xmlns="http://www.w3.org/2000/svg"`. Through the `whiteboard_write` tool,
   `WIDTH` and `HEIGHT` hold the size asked for; use them
   for the root element, since the board takes the SVG's own size.
 - Escape text you put in markup: `&` must be `&amp;`, `<` must be `&lt;`.
   `--` is not allowed inside `<!-- comments -->`. Malformed XML is
   rejected with the parser's line and column.
+- `whiteboard_view` shows a board again without running anything, and with
+  `source: true` returns the code that drew it, so you can pick a drawing up
+  after a restart. `whiteboard_list` lists boards; `whiteboard_delete` removes one.
 - Variables persist between calls to the same notebook, so build helpers
   once (a palette, a `rect()` function) and reuse them.
 - `display(obj)` and a bare expression on the last line show values as

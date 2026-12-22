@@ -16,6 +16,7 @@
 //!     v000001.svg              the published SVG (with <desc> if alt was given)
 //!     v000001.png              its rendering
 //!     v000001.json             metadata; written last, so it commits the version
+//!     deleted                  present once the board has been deleted
 //!   notebooks/<enc(notebook)>/
 //!     cells.jsonl              one JSON object per cell, appended
 //!     outputs/<cell>-<k>.<ext> what cell <cell> displayed, item <k>, one
@@ -40,7 +41,14 @@
 //! or notebook name; the real name is kept in the metadata and checked
 //! against the directory name on load.
 //!
-//! Nothing is ever deleted. To prune, stop scry and delete files yourself.
+//! Deleting a board (`whiteboard_delete`) writes its `deleted` marker: the
+//! highest version number reserved for it then. The board is hidden while
+//! its latest committed version is no higher, so the next version written
+//! brings it back by being committed, with no second step a crash could
+//! interrupt. Numbers continue past the marker.
+//!
+//! Nothing is ever deleted from disk. To prune, stop scry and delete files
+//! yourself.
 
 use crate::board::{Board, Snapshot};
 use crate::exec::{Captured, DisplayKind, Outcome};
@@ -71,6 +79,8 @@ pub const NOTEBOOKS_DIR: &str = "notebooks";
 pub const CELL_LOG: &str = "cells.jsonl";
 /// A notebook's display outputs, in `notebooks/<enc>/`.
 pub const OUTPUTS_DIR: &str = "outputs";
+/// A deleted board's marker, in `boards/<enc>/`.
+pub const DELETED_FILE: &str = "deleted";
 /// Temporary files start with this; encoded names never do.
 const TMP_PREFIX: &str = ".tmp.";
 /// Earlier versions kept in memory per board (the gallery's history). The
@@ -183,7 +193,7 @@ pub struct VersionMeta {
 
 impl VersionMeta {
     /// Make `width` and `height` those of `png`, the version's image: older
-    /// versions of scry recorded `whiteboard`'s canvas instead. The file on
+    /// versions of scry recorded the canvas asked for instead. The file on
     /// disk stays as it is.
     pub fn take_image_size(&mut self, png: &[u8]) {
         match crate::display::image_dimensions(png, "image/png") {
@@ -195,6 +205,15 @@ impl VersionMeta {
             ),
         }
     }
+}
+
+/// A board's `deleted` marker.
+#[derive(Debug, Serialize, Deserialize)]
+struct DeletionMarker {
+    board: String,
+    /// Versions up to this one are deleted.
+    version: u64,
+    deleted_at: DateTime<Utc>,
 }
 
 /// A board version as published, to write.
@@ -220,31 +239,32 @@ pub struct SavedVersion {
     pub meta: PathBuf,
 }
 
-/// How a cell ended, as logged. The first six are the executor's outcomes.
+// How a cell ended, as logged. The first six are the executor's outcomes.
+// (`//`: these are in an outputSchema.)
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CellStatus {
     Ok,
-    /// The cell raised.
+    // The cell raised.
     Error,
-    /// Interrupted (SIGINT) and stopped within the grace period; the
-    /// namespace survived.
+    // Interrupted (SIGINT) and stopped within the grace period; the
+    // namespace survived.
     Interrupted,
-    /// Interrupted, didn't stop, worker killed; the namespace is gone.
+    // Interrupted, didn't stop, worker killed; the namespace is gone.
     Killed,
-    /// Killed while still being sent to a worker that had stopped reading:
-    /// the cell never started.
+    // Killed while still being sent to a worker that had stopped reading:
+    // the cell never started.
     NotDelivered,
-    /// The worker exited on its own; the namespace is gone.
+    // The worker exited on its own; the namespace is gone.
     Crashed,
-    /// The worker broke the protocol and was killed; the cell may have run.
+    // The worker broke the protocol and was killed; the cell may have run.
     WorkerFailed,
-    /// The executor refused or couldn't start the cell (e.g. the worker
-    /// couldn't be restarted). Nothing ran.
+    // The executor refused or couldn't start the cell (e.g. the worker
+    // couldn't be restarted). Nothing ran.
     NotRun,
-    /// The client cancelled the call after the cell was handed to the
-    /// executor. If it had started it was interrupted; its output was not
-    /// captured.
+    // The client cancelled the call after the cell was handed to the
+    // executor. If it had started it was interrupted; its output was not
+    // captured.
     Cancelled,
 }
 
@@ -319,7 +339,9 @@ pub struct CellEntry {
     pub stdout_truncated_bytes: u64,
     pub stderr: String,
     pub stderr_truncated_bytes: u64,
-    /// The board version this cell published, if any.
+    /// The board version this cell published, if any. With an
+    /// `archive_error`, it may be one that was written but not synced, and so
+    /// not shown until a restart.
     pub board_version: Option<BoardRef>,
     /// This cell was the first to run in its namespace (no earlier cell
     /// ran there): the notebook's first cell in this server process, or the
@@ -335,7 +357,8 @@ pub struct CellEntry {
     /// cells ran on the stdlib set the `svg` loadout has now.)
     #[serde(default)]
     pub loadout: Option<String>,
-    /// The tool that ran the cell (`python`, `whiteboard`).
+    /// The tool that ran the cell (`python`, `whiteboard_write`; older
+    /// logs say `whiteboard`).
     #[serde(default)]
     pub tool: Option<String>,
     /// What the cell displayed.
@@ -371,6 +394,8 @@ pub struct Loaded {
     /// current, up to [`MEMORY_HISTORY`] earlier ones as history.
     pub boards: Vec<Board>,
     pub notebooks: HashMap<String, NotebookHistory>,
+    /// Deleted boards (not in `boards`): the last version each had.
+    pub deleted: HashMap<String, u64>,
 }
 
 /// An open, locked state dir. Writes are blocking: call them from
@@ -379,9 +404,13 @@ pub struct Archive {
     root: PathBuf,
     /// The state dir, opened for reading (so it can be fsynced).
     dir: OwnedFd,
-    /// Per board (by encoded name): the highest version number with any file
-    /// on disk. New versions take the next one, so nothing is overwritten.
+    /// Per board (by encoded name): the highest version number reserved,
+    /// whether or not its files were all written, or covered by its deletion
+    /// marker. New versions take the next one, so nothing is overwritten.
     versions: Mutex<HashMap<String, u64>>,
+    /// Per board (by encoded name): the last version committed by a save
+    /// that then failed to sync. Not shown here, but a restart may show it.
+    unsynced: Mutex<HashMap<String, u64>>,
     _lock: File,
     /// Tests only: what the first write to reach a point does there.
     #[cfg(test)]
@@ -574,6 +603,28 @@ impl std::fmt::Display for Unsynced {
 
 impl std::error::Error for Unsynced {}
 
+/// [`Archive::delete_board`]'s error when the marker is in place but
+/// syncing its directory failed: the board is deleted unless a crash
+/// loses the marker.
+#[derive(Debug)]
+pub struct UnsyncedDelete {
+    pub version: u64,
+    pub cause: String,
+}
+
+impl std::fmt::Display for UnsyncedDelete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the deletion was written but syncing its directory failed ({}), so the board \
+             may reappear after a crash",
+            self.cause
+        )
+    }
+}
+
+impl std::error::Error for UnsyncedDelete {}
+
 impl Archive {
     /// Open the state dir at `path` (created 0700, parents too, if missing),
     /// lock it, and load what it holds. The path gets the same checks as a
@@ -652,13 +703,21 @@ impl Archive {
             root,
             dir,
             versions: Mutex::new(HashMap::new()),
+            unsynced: Mutex::default(),
             _lock: lock,
             #[cfg(test)]
             hold: Mutex::new(None),
         };
-        let boards = archive.load_boards()?;
+        let (boards, deleted) = archive.load_boards()?;
         let notebooks = archive.load_notebooks()?;
-        Ok((archive, Loaded { boards, notebooks }))
+        Ok((
+            archive,
+            Loaded {
+                boards,
+                notebooks,
+                deleted,
+            },
+        ))
     }
 
     /// Tests only: the first write to reach `at` does what the hold says.
@@ -766,7 +825,8 @@ impl Archive {
     /// The SVG and PNG are durable before the metadata that commits them is
     /// written.
     pub fn save_board_version(&self, v: &NewVersion<'_>) -> anyhow::Result<SavedVersion> {
-        let enc = encode_name(v.board);
+        let board = v.board;
+        let enc = encode_name(board);
         let boards_path = self.root.join(BOARDS_DIR);
         let board_path = boards_path.join(&enc);
         let boards = ensure_dir_at(&self.dir, BOARDS_DIR, &boards_path)?;
@@ -776,7 +836,13 @@ impl Archive {
         let version = {
             let mut versions = self.versions.lock().unwrap();
             let v = versions.entry(enc.clone()).or_insert(0);
-            *v += 1;
+            *v = v.checked_add(1).with_context(|| {
+                format!(
+                    "board {:?} has no version number left after {v}; look for a stray file in {}",
+                    board,
+                    board_path.display()
+                )
+            })?;
             *v
         };
         #[cfg(test)]
@@ -815,6 +881,7 @@ impl Archive {
         #[cfg(test)]
         let synced = synced.and_then(|()| self.hold(ArchiveHold::CommitSync));
         if let Err(e) = synced.and_then(|()| fsync_dir(&dir, &board_path)) {
+            self.unsynced.lock().unwrap().insert(enc, version);
             return Err(Unsynced {
                 version,
                 meta: saved.meta.clone(),
@@ -823,6 +890,42 @@ impl Archive {
             .into());
         }
         Ok(saved)
+    }
+
+    /// The last version of `board` that was committed here but not synced
+    /// ([`Unsynced`]), if any: a restart may show it.
+    pub fn unsynced_version(&self, board: &str) -> Option<u64> {
+        let unsynced = self.unsynced.lock().unwrap();
+        unsynced.get(&encode_name(board)).copied()
+    }
+
+    /// Durably mark board `board` deleted. Its versions stay on disk.
+    /// Returns the highest version number the marker covers.
+    pub fn delete_board(&self, board: &str) -> anyhow::Result<u64> {
+        let enc = encode_name(board);
+        let boards_path = self.root.join(BOARDS_DIR);
+        let board_path = boards_path.join(&enc);
+        let boards = ensure_dir_at(&self.dir, BOARDS_DIR, &boards_path)?;
+        let dir = ensure_dir_at(&boards, &enc, &board_path)?;
+        // Every number reserved, committed or not: a version that is on
+        // disk but was never published must not bring the board back.
+        let version = *self.versions.lock().unwrap().entry(enc).or_insert(0);
+        let mut json = serde_json::to_vec(&DeletionMarker {
+            board: board.to_string(),
+            version,
+            deleted_at: Utc::now(),
+        })
+        .expect("deletion markers serialize");
+        json.push(b'\n');
+        write_atomic(&dir, DELETED_FILE, &json, &board_path.join(DELETED_FILE))?;
+        if let Err(e) = fsync_dir(&dir, &board_path) {
+            return Err(UnsyncedDelete {
+                version,
+                cause: format!("{e:#}"),
+            }
+            .into());
+        }
+        Ok(version)
     }
 
     /// Durably append `entry` to its notebook's cell log: one `write` of one
@@ -885,10 +988,12 @@ impl Archive {
         Ok(log_path)
     }
 
-    fn load_boards(&self) -> anyhow::Result<Vec<Board>> {
+    /// Every live board, and each deleted one's last version.
+    fn load_boards(&self) -> anyhow::Result<(Vec<Board>, HashMap<String, u64>)> {
         let boards_path = self.root.join(BOARDS_DIR);
         let boards_dir = ensure_dir_at(&self.dir, BOARDS_DIR, &boards_path)?;
         let mut boards = Vec::new();
+        let mut deleted = HashMap::new();
         let mut versions = self.versions.lock().unwrap();
         for enc in list_dir(&boards_dir, &boards_path)? {
             let board_path = boards_path.join(&enc);
@@ -906,6 +1011,9 @@ impl Archive {
                     remove_partial(&dir, &name, &board_path)?;
                     continue;
                 }
+                if name == DELETED_FILE {
+                    continue;
+                }
                 match parse_version_file(&name) {
                     Some((n, ext)) => files.entry(n).or_default().push(ext.to_string()),
                     None => tracing::warn!(
@@ -915,13 +1023,22 @@ impl Archive {
                 }
             }
             let max_file = files.keys().next_back().copied().unwrap_or(0);
-            versions.insert(enc.clone(), max_file);
-            if let Some(board) = load_board(&dir, &enc, &board_path, &files)? {
-                boards.push(board);
+            let marker = read_marker(&dir, &enc, &board_path)?;
+            let marked = marker.as_ref().map_or(0, |m| m.version);
+            versions.insert(enc.clone(), max_file.max(marked));
+            let board = load_board(&dir, &enc, &board_path, &files)?;
+            match (marker, board) {
+                // A newer version is a rewrite: the marker is history.
+                (Some(m), Some(board)) if board.version > m.version => boards.push(board),
+                (Some(m), _) => {
+                    deleted.insert(m.board, m.version);
+                }
+                (None, Some(board)) => boards.push(board),
+                (None, None) => {}
             }
         }
         boards.sort_by_key(|b| b.created_at);
-        Ok(boards)
+        Ok((boards, deleted))
     }
 
     fn load_notebooks(&self) -> anyhow::Result<HashMap<String, NotebookHistory>> {
@@ -1066,6 +1183,76 @@ impl ArchiveReader {
         read_meta(&dir, &enc, &board_path, version)
     }
 
+    /// The code of cell `cell` of `notebook`, which published version
+    /// `version` of the board of that name; `Ok(Err(why))` if the log
+    /// doesn't have it.
+    pub fn cell_code(
+        &self,
+        notebook: &str,
+        cell: u64,
+        version: u64,
+    ) -> anyhow::Result<Result<String, String>> {
+        /// The fields of a [`CellEntry`] needed here.
+        #[derive(Deserialize)]
+        struct Line {
+            cell: u64,
+            code: String,
+            board_version: Option<BoardRef>,
+        }
+        let enc = encode_name(notebook);
+        let log_path = self.root.join(NOTEBOOKS_DIR).join(&enc).join(CELL_LOG);
+        let missing = || {
+            Ok(Err(format!(
+                "there is no cell log at {}",
+                log_path.display()
+            )))
+        };
+        let open = open_dir_at(&self.dir, NOTEBOOKS_DIR)
+            .and_then(|notebooks| open_dir_at(&notebooks, &enc))
+            .and_then(|dir| {
+                rustix::fs::openat(
+                    &dir,
+                    CELL_LOG,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+            });
+        let file = match open {
+            Ok(fd) => File::from(fd),
+            Err(rustix::io::Errno::NOENT) => return missing(),
+            Err(e) => {
+                return Err(e).with_context(|| format!("cannot open {}", log_path.display()));
+            }
+        };
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            reader
+                .read_until(b'\n', &mut line)
+                .with_context(|| format!("cannot read {}", log_path.display()))?;
+            // The end, or a line another call is still appending.
+            if line.last() != Some(&b'\n') {
+                break;
+            }
+            let entry: Line = serde_json::from_slice(&line)
+                .with_context(|| format!("bad line in {}", log_path.display()))?;
+            // A number can be given out again after a lost entry, so the
+            // cell must also say it published this version.
+            if entry.cell == cell
+                && entry
+                    .board_version
+                    .is_some_and(|b| b.board == notebook && b.version == version)
+            {
+                return Ok(Ok(entry.code));
+            }
+        }
+        Ok(Err(format!(
+            "the cell log {} has no entry for cell {notebook}#{cell} publishing this version",
+            log_path.display()
+        )))
+    }
+
     /// A committed version's metadata and one of its files; `None` if the
     /// version isn't committed or the file is gone (pruned by hand).
     pub fn read(
@@ -1086,6 +1273,33 @@ impl ArchiveReader {
         let name = version_file(version, part.ext());
         Ok(read_at(&dir, &name, &board_path.join(&name))?.map(|bytes| (meta, bytes)))
     }
+}
+
+/// A board's deletion marker, if it has one.
+fn read_marker(
+    dir: &OwnedFd,
+    enc: &str,
+    board_path: &Path,
+) -> anyhow::Result<Option<DeletionMarker>> {
+    let path = board_path.join(DELETED_FILE);
+    let Some(bytes) = read_at(dir, DELETED_FILE, &path)? else {
+        return Ok(None);
+    };
+    let marker: DeletionMarker = serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "{} is not a valid deletion marker; refusing to guess. Fix or remove it.",
+            path.display()
+        )
+    })?;
+    if encode_name(&marker.board) != enc {
+        bail!(
+            "{} names board {:?}, which belongs in {}, not {enc}",
+            path.display(),
+            marker.board,
+            encode_name(&marker.board)
+        );
+    }
+    Ok(Some(marker))
 }
 
 /// A version's metadata, checked against its directory (`enc`) and number;
@@ -1191,6 +1405,7 @@ fn load_board(
             alt: meta.alt,
             timestamp: meta.published_at,
             version: meta.version,
+            source: None,
         })
         .collect();
     history.reverse();
@@ -1204,6 +1419,7 @@ fn load_board(
         created_at: latest.board_created_at,
         updated_at: latest.published_at,
         version: latest.version,
+        source: None,
         history,
     }))
 }
@@ -1492,6 +1708,34 @@ mod tests {
         }
         // A short name can't produce the long form.
         assert!(!encode_name("a~b").contains('~'));
+    }
+
+    /// Wrapping round would overwrite version 1.
+    #[test]
+    fn version_numbers_run_out_instead_of_wrapping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (archive, _) = Archive::open(&tmp.path().join("state")).unwrap();
+        archive
+            .versions
+            .lock()
+            .unwrap()
+            .insert("b".into(), u64::MAX);
+        let err = archive
+            .save_board_version(&NewVersion {
+                board: "b",
+                svg: "<svg/>",
+                png: b"png",
+                alt: "",
+                width: 1,
+                height: 1,
+                board_created_at: Utc::now(),
+                published_at: Utc::now(),
+                notebook: "b",
+                cell: 1,
+            })
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("no version number"), "{err:#}");
+        assert_eq!(archive.versions.lock().unwrap()["b"], u64::MAX);
     }
 
     #[test]

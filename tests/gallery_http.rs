@@ -11,9 +11,11 @@ use rmcp::model::ProtocolVersion;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use scry_mcp::board::{AppState, Board, BoardsView, GalleryLocation, SharedState};
 use scry_mcp::gallery::{APP_JS, BoundGallery, GallerySpec, PAGE_CSP, RunningGallery, SVG_CSP};
+use scry_mcp::server::{ScryServer, ServerOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 
 const SCRIPTED_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><script>alert(document.cookie)</script><rect width="4" height="4"/></svg>"#;
 
@@ -33,6 +35,7 @@ fn state_with_board(location: GalleryLocation) -> SharedState {
             updated_at: now,
             version: 1,
             history: Vec::new(),
+            source: None,
         },
     );
     state
@@ -521,10 +524,16 @@ async fn stop_closes_keep_alive_and_sse_connections() {
         closed_within(&mut sse, Duration::from_secs(1)).await,
         "the SSE stream outlived stop()"
     );
-    assert!(
-        tokio::net::TcpStream::connect(&addr).await.is_err(),
-        "the listener is closed"
-    );
+    // Another test's worker, forked just now, holds a copy of the listening
+    // socket until it execs (well under a millisecond).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::net::TcpStream::connect(&addr).await.is_ok() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the listener is still open"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// Each SSE stream holds a permit for its whole life; past the cap the
@@ -1361,4 +1370,86 @@ async fn a_permalink_shows_the_images_size() {
     let body = page.text();
     assert!(body.contains("200x100"), "{body}");
     assert!(!body.contains("800x600"), "{body}");
+}
+
+/// A deleted board leaves the index and its live page, live pages hear
+/// about it, and its permalinks still work.
+#[tokio::test]
+async fn a_deleted_board_leaves_the_gallery_but_keeps_its_permalinks() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = private_dir();
+    let (archive, _) = Archive::open(&tmp.path().join("state")).unwrap();
+    let archive = Arc::new(archive);
+    let spec: GallerySpec = "tcp:127.0.0.1:0".parse().unwrap();
+    let bound = BoundGallery::bind(&spec).await.expect("bind gallery");
+    let addr = bound.local_authority().unwrap();
+    let state = AppState::new(Some(bound.location().clone()));
+    let _g = bound.serve(BoardsView::new(&state).with_archive(archive.reader().unwrap()));
+    let server = ScryServer::new(
+        state,
+        Arc::new(executor(worker_config())),
+        ServerOptions {
+            archive: Some(archive),
+            ..ServerOptions::default()
+        },
+    );
+    let client = client_config(ProtocolVersion::V_2025_11_25)
+        .serve(spawn_server(server))
+        .await
+        .expect("initialize");
+    let r = client
+        .call_tool(whiteboard_call("doomed", VALID_SVG_CODE))
+        .await
+        .unwrap();
+    assert!(!is_error(&to_json(&r)));
+
+    let mut sse = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let host = [("Host", "localhost")];
+    assert_eq!(
+        request_keep_open(&mut sse, "GET", "/gallery/events", &host).await,
+        200
+    );
+    let r = client
+        .call_tool(tool_call(
+            "whiteboard_delete",
+            serde_json::json!({"name": "doomed"}),
+        ))
+        .await
+        .unwrap();
+    assert!(!is_error(&to_json(&r)));
+    let mut seen = String::new();
+    while !seen.contains("Deleted") {
+        let mut buf = [0u8; 1024];
+        let n = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::AsyncReadExt::read(&mut sse, &mut buf),
+        )
+        .await
+        .expect("no event for the deletion")
+        .unwrap();
+        assert!(n > 0, "stream closed: {seen}");
+        seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    assert!(seen.contains("doomed"), "{seen}");
+
+    let index = get(&addr, "/gallery/", "localhost").await;
+    assert!(!index.text().contains("doomed"), "{}", index.text());
+    for live in ["", "/png", "/svg"] {
+        let r = get(&addr, &format!("/gallery/board/doomed{live}"), "localhost").await;
+        assert_eq!(r.status, 404, "{live}");
+    }
+    for kept in ["", "/png", "/svg"] {
+        let r = get(
+            &addr,
+            &format!("/gallery/board/doomed/v/1{kept}"),
+            "localhost",
+        )
+        .await;
+        assert_eq!(r.status, 200, "{kept}");
+        if kept.is_empty() {
+            assert!(!r.text().contains("Latest version"), "{}", r.text());
+            assert!(r.text().contains("board deleted"), "{}", r.text());
+        }
+    }
+    client.cancel().await.expect("cancel");
 }

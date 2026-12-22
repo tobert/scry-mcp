@@ -11,43 +11,42 @@ use rmcp::model::{CallToolResult, ContentBlock};
 use schemars::JsonSchema;
 use serde::Serialize;
 
-/// `structuredContent` of every `python` result for a cell that got a
-/// number. The tool's `outputSchema` is generated from this type.
+// `structuredContent` of every `python` result for a cell that got a
+// number. The tool's `outputSchema` is generated from this type, so `///`
+// comments on these types are schema descriptions every client pays for:
+// use `//` unless a model needs the line.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct PythonResult {
     pub cell: CellInfo,
-    /// The cell was the first to run in its namespace (first cell, or
-    /// after a restart, a close, or its worker dying). When the namespace
-    /// is not the one your last result ran in, `notices` starts with a
-    /// note that says why, even if a cancelled cell ran in it first.
+    /// First cell in a fresh Python namespace; `notices` says why if yours was lost.
     pub new_namespace: bool,
     pub stdout: String,
     pub stderr: String,
-    /// Bytes of output dropped over the per-stream cap.
+    // Bytes of output dropped over the per-stream cap.
     pub truncated: Truncated,
-    /// The last expression's value as text (`text/plain`), if it had one.
+    // The last expression's value as text (`text/plain`), if it had one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
-    /// Every representation of everything displayed, in display order.
+    // Every representation of everything displayed, in display order.
     pub outputs: Vec<OutputInfo>,
-    /// The board the cell published with `svg()`, if it did.
+    // The board the cell published with `svg()`, if it did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub board: Option<BoardInfo>,
-    /// What went wrong: the traceback, or scry's explanation.
+    // What went wrong: the traceback, or scry's explanation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Notes for the model: a new namespace (first, as in the text),
-    /// dropped or downscaled outputs, archive problems.
+    // Notes for the model: a new namespace (first, as in the text),
+    // dropped or downscaled outputs, archive problems.
     pub notices: Vec<String>,
     pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CellInfo {
-    /// `<notebook>#<n>`.
+    // `<notebook>#<n>`.
     pub id: String,
     pub notebook: String,
-    /// The cell's number in its notebook (continues across restarts).
+    // The cell's number in its notebook (continues across restarts).
     pub n: u64,
     pub status: CellStatus,
     pub loadout: String,
@@ -59,18 +58,18 @@ pub struct Truncated {
     pub stderr_bytes: u64,
 }
 
-/// One representation of one displayed object.
+// One representation of one displayed object.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct OutputInfo {
-    /// Which displayed object (1-based); its representations share it.
+    // Which displayed object (1-based); its representations share it.
     pub index: usize,
     pub kind: DisplayKind,
     pub mime: String,
-    /// The text, for text types except SVG (cut at 64 KiB; the archive has all
-    /// of it).
+    // The text, for text types except SVG (cut at 64 KiB; the archive has all
+    // of it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// Where it is saved, if this instance archives.
+    // Where it is saved, if this instance archives.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archive_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,9 +77,9 @@ pub struct OutputInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
     pub bytes: u64,
-    /// scry's PNG rendering of the object's SVG.
+    // scry's PNG rendering of the object's SVG.
     pub rendered: bool,
-    /// Shown in the result (an image block, or the object's text).
+    // Shown in the result (an image block, or the object's text).
     pub inline: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -96,12 +95,12 @@ pub struct BoardInfo {
     pub svg_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub png_path: Option<String>,
-    /// Where the board can be viewed (its latest version), when a gallery
-    /// runs.
+    // Where the board can be viewed (its latest version), when a gallery
+    // runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gallery: Option<String>,
-    /// Where this version can be viewed for good, when a gallery runs and
-    /// the version was archived.
+    // Where this version can be viewed for good, when a gallery runs and
+    // the version was archived.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permalink: Option<String>,
     pub inline: bool,
@@ -268,11 +267,8 @@ pub fn namespace_notice(
         Some(_) => String::new(),
         None => " This instance has no archive, so earlier cells are not kept.".into(),
     };
-    let kept = if noun == "board" {
-        " The board's last rendered image is kept."
-    } else {
-        " Its board, if it has one, is kept."
-    };
+    // True of a board that was deleted, too.
+    let kept = " Its board, if it has one, is unaffected.";
     let why = match reset {
         Reset::Died(reason) => match since {
             None => {

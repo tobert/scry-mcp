@@ -25,8 +25,8 @@ both verbs:
       --exec-timeout <EXEC_TIMEOUT>  Seconds a cell may run before it is interrupted [default: 30]
       --max-workers <MAX_WORKERS>    Most notebooks at once; each has its own Python worker process [default: 16]
       --loadouts <DIR>               A directory of loadouts (repeatable; later ones win). See docs/notebooks.md
-      --default-loadout <NAME>       The loadout of a new notebook when a call names none, and of every new
-                                     whiteboard board [default: svg]
+      --default-loadout <NAME>       The loadout of a new notebook when a call names none, and of every board
+                                     `whiteboard_write` creates [default: svg]
 ```
 
 > **Upgrading:** earlier versions served MCP on stdio with no verb. Existing
@@ -53,8 +53,8 @@ when the session ends, with or without an error.
 
 **One process, one namespace.** Every client connected to the socket shares
 the same boards and the same Python state. One agent can read and change what
-another ran. The server instructions and the `whiteboard` tool description say
-so and name the socket, so a model knows before its first call. To keep work
+another ran. The server instructions say so and name the socket, and every tool
+description repeats the warning, so a model knows before its first call. To keep work
 apart, run another `scry-mcp serve` on another socket. **Don't put private
 material (secrets, credentials, personal data) on a shared instance.**
 

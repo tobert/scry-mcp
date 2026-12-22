@@ -3,7 +3,7 @@
 scry archives; agents recall; scry never restores. With an archive, every
 board version and every cell is written to disk as it happens, and loaded
 again when scry starts. The gallery and `whiteboard_list` show archived
-boards right away, even before their notebooks are used. **Python state is
+boards (except deleted ones) right away, even before their notebooks are used. **Python state is
 never brought back.** After a restart, a board's next call runs in a new,
 empty namespace, and its result says so: it names the board's cell log and
 how many earlier cells it holds, so the agent can re-run what it needs. The
@@ -38,6 +38,7 @@ STATE/
   boards/<name>/v000001.png   its rendering
   boards/<name>/v000001.json  board name, version, size, alt, timestamps,
                               and the notebook and cell that produced it
+  boards/<name>/deleted       present once the board has been deleted
   notebooks/<name>/cells.jsonl  one JSON object per cell
   notebooks/<name>/outputs/<cell>-<k>.<ext>
                               what cell <cell> displayed, output <k>: .png
@@ -56,14 +57,25 @@ and continuing across restarts), the code, stdout and stderr as captured
 (with truncated byte counts), a status (`ok`, `error`, `interrupted`,
 `killed`, `not_delivered`, `crashed`, `worker_failed`, `not_run`,
 `cancelled`), the error or traceback, any SVG or archive error, the board
-version it published, whether it was the first cell to run in its namespace
+version it published (or wrote without a final sync), whether it was the first cell to run in its namespace
 (and why the previous worker died, if that namespace replaced one), the sandbox setting, start and
-finish times, and duration, plus the tool (`python` or `whiteboard`), the
-notebook's loadout, and a reference for every display output (index, kind
+finish times, and duration, plus the tool (`python` or `whiteboard_write`;
+older logs say `whiteboard`), the notebook's loadout, and a reference for every display output (index, kind
 `display` or `result`, MIME type, file under `outputs/`, size, image
 dimensions, and up to 4 KiB of the plain-text form). A cancelled cell's
 output isn't captured. Entries written before loadouts (without those
 fields) still load.
+
+**Deleted boards.** `whiteboard_delete` removes nothing from disk. It writes
+`boards/<name>/deleted` (temporary file, fsync, rename, directory fsync),
+holding the board name, the highest version number reserved so far and the
+time. The board is hidden while its latest committed version is no higher than
+that number. Writing to the board again needs no second step: the new
+version's JSON commits it and the board is back, so a crash at any point either
+leaves it deleted or shows the rewrite. Numbering continues past the marker.
+Permalinks and `whiteboard_view` with a version number still read every
+version. To undelete by hand, stop scry and remove the `deleted` file. An
+older scry ignores the marker (with a warning) and shows the board.
 
 Two known gaps with cell ids: an id is `board#n`, and board names may
 contain `#`, so read the notebook and number from `_meta` (`scry/cell`) or

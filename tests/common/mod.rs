@@ -82,12 +82,20 @@ pub fn client_config(version: rmcp::model::ProtocolVersion) -> ClientConfig {
     .with_protocol_version(version)
 }
 
-/// Build a `tools/call` for `whiteboard`.
+/// Build a `tools/call` for `whiteboard_write`.
 pub fn whiteboard_call(name: &str, code: &str) -> CallToolRequestParams {
     let Value::Object(args) = json!({ "name": name, "code": code }) else {
         unreachable!("json! object literal is an object");
     };
-    CallToolRequestParams::new("whiteboard").with_arguments(args)
+    CallToolRequestParams::new("whiteboard_write").with_arguments(args)
+}
+
+/// Build a `tools/call` for any tool from a JSON object of arguments.
+pub fn tool_call(tool: &'static str, args: Value) -> CallToolRequestParams {
+    let Value::Object(args) = args else {
+        panic!("{tool} arguments must be a JSON object: {args}");
+    };
+    CallToolRequestParams::new(tool).with_arguments(args)
 }
 
 /// Build a `tools/call` for `python` from a JSON object of arguments.

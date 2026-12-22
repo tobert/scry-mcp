@@ -2,7 +2,7 @@ use crate::archive::ArchiveReader;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::{RwLock, broadcast};
 
 /// An earlier version of a board, kept in memory (the latest
@@ -15,6 +15,16 @@ pub struct Snapshot {
     pub alt: String,
     pub timestamp: DateTime<Utc>,
     pub version: u64,
+    /// The cell that drew it, kept only without an archive (with one, the
+    /// cell log has it).
+    pub source: Option<Source>,
+}
+
+/// The cell that drew a board version.
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub cell: u64,
+    pub code: Arc<str>,
 }
 
 /// A board: it exists once something has been published to it, and `width`
@@ -33,6 +43,9 @@ pub struct Board {
     /// The current image's version: 1 for the first published. With an
     /// archive, its number on disk.
     pub version: u64,
+    /// The cell that drew the current image; `None` for one loaded from
+    /// the archive, whose cell log has it.
+    pub source: Option<Source>,
     pub history: Vec<Snapshot>,
 }
 
@@ -46,10 +59,15 @@ pub struct BoardEvent {
 pub enum BoardEventType {
     Created,
     Updated,
+    Deleted,
 }
 
 pub struct AppState {
     pub boards: RwLock<HashMap<String, Board>>,
+    /// Deleted boards: the last version each had, so writing to the name
+    /// again continues from it. Change it only under `boards`' write lock,
+    /// so a reader holding the read lock sees the two agree.
+    pub deleted: Mutex<HashMap<String, u64>>,
     pub event_tx: broadcast::Sender<BoardEvent>,
     /// Where the gallery listens, if it runs; used to tell models where a
     /// board can be viewed.
@@ -90,7 +108,12 @@ impl GalleryLocation {
 
     /// Where board `name` can be viewed; it shows the latest version.
     pub fn board_ref(&self, name: &str) -> String {
-        self.link(&format!("/gallery/board/{}", url_encode(name)))
+        self.link(&Self::board_path(name))
+    }
+
+    /// Board `name`'s path in any gallery.
+    pub fn board_path(name: &str) -> String {
+        format!("/gallery/board/{}", url_encode(name))
     }
 
     /// Where version `version` of board `name` can be viewed, for good:
@@ -145,7 +168,7 @@ impl BoardsView {
     /// Run `f` with a shared borrow of every board, under the store's read
     /// lock. Keep `f` short: copy out what you need (`svg`/`png` are `Arc`s)
     /// and build pages after it returns, so readers never hold up a
-    /// whiteboard call publishing its board.
+    /// cell publishing its board.
     pub async fn read<R>(&self, f: impl FnOnce(&HashMap<String, Board>) -> R) -> R {
         f(&*self.state.boards.read().await)
     }
@@ -209,6 +232,7 @@ impl AppState {
         let (event_tx, _) = broadcast::channel(64);
         Arc::new(AppState {
             boards: RwLock::new(HashMap::new()),
+            deleted: Mutex::default(),
             event_tx,
             gallery,
         })
