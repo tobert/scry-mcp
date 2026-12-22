@@ -60,7 +60,7 @@ Ask for a picture:
 
 > Use scry's plot loadout to chart the first 20 Fibonacci numbers on a log scale.
 
-The model calls `whiteboard` with code like this:
+The model calls `whiteboard_write` with code like this:
 
 ```python
 parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}">']
@@ -77,13 +77,15 @@ which refreshes itself as boards change.
 
 | Tool | What it does |
 |---|---|
-| `whiteboard` `{name, code, width?, height?, alt?}` | Run Python that calls `svg(markup)`, and publish the result on board `name`. `WIDTH` and `HEIGHT` are 800x600 unless given; the board takes the SVG's own size. |
+| `whiteboard_write` `{name, code, width?, height?, alt?}` | Run Python that calls `svg(markup)`, and publish the result on board `name`. `WIDTH` and `HEIGHT` are 800x600 unless given; the board takes the SVG's own size. |
+| `whiteboard_view` `{name, version?, source?}` | Look at a board without running anything: its image and details, an older version if asked, and with `source` the Python that drew it. |
+| `whiteboard_list` | One line per board, most recently updated first. |
+| `whiteboard_delete` `{name}` | Hide a board from the list and gallery. With an archive its versions and permalinks are kept, and drawing on the name brings it back; without one its images are lost. |
 | `python` `{notebook, code, loadout?, timeout_s?, restart?}` | Run a cell, Jupyter-style: the last expression is shown, `display(obj)` shows rich output, and `svg(markup)` publishes the notebook's board. Returns structured content too. |
-| `whiteboard_list` | List every board with its details, and thumbnails up to the inline image limit. |
 | `notebook_close` `{notebook}` | Stop a notebook's Python worker and free its slot. Its board and archive stay. |
 
 A board and a notebook with the same name share one Python namespace, so a model
-can compute with `python` and draw with `whiteboard`.
+can compute with `python` and draw with `whiteboard_write`.
 
 Only `svg()` publishes to a board. A matplotlib figure comes back as an image in
 the tool result, and doesn't appear in the gallery.
@@ -144,7 +146,7 @@ links to archived versions: see
 
 ## Examples
 
-Claude drew these with the `whiteboard` tool.
+Claude drew these with the `whiteboard_write` tool (then named `whiteboard`).
 
 <img src="images/example-generative.png" alt="A golden-ratio spirograph" width="800">
 

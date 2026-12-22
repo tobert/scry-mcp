@@ -44,7 +44,7 @@ cargo clippy --all-targets
 | Path | What it holds |
 |---|---|
 | `src/main.rs`, `src/cli.rs` | Thin CLI over the library; verbs, startup, shutdown |
-| `src/server.rs`, `src/server/report.rs` | MCP tools, descriptions, results |
+| `src/server.rs`, `src/server/` | MCP tools, descriptions, results |
 | `src/loadout.rs`, `loadouts/` | Loadout parsing and probing; the built-ins |
 | `src/exec/` | `Executor` trait, worker processes, protocol frames, spawner thread |
 | `src/worker/` | The hidden `worker` verb: Python, signals, `support.py` |
@@ -65,6 +65,7 @@ Amy made these. Ask before changing one.
   don't try to bring an interpreter back exactly". Never replay cells or restore
   Python state.
 - **Keep everything.** scry never deletes from the archive. Pruning is manual.
+  `whiteboard_delete` only writes a marker.
 - **A bare `scry-mcp` prints help and exits non-zero.** Serving takes a verb.
 - **Linux-only for now, by implementation rather than design.** "leave space for
   macos". Keep OS-specific calls in the files `docs/porting.md` lists, behind the
@@ -72,16 +73,25 @@ Amy made these. Ask before changing one.
 
 ## Tools and results
 
-- `tools/list` order: `notebook_close`, `python`, `whiteboard`, `whiteboard_list`.
-- Keep `whiteboard`'s parameters and behavior; models know it. It is a cell on
-  notebook `name` through the same path as `python` (`ScryServer::execute`). `alt`
-  is embedded as `<desc>` in the SVG and as an iTXt Description chunk in the PNG.
+- `tools/list` order: `notebook_close`, `python`, `whiteboard_delete`,
+  `whiteboard_list`, `whiteboard_view`, `whiteboard_write`.
+- `whiteboard_write` is a cell on notebook `name` through the same path as
+  `python` (`ScryServer::execute`). `alt` is embedded as `<desc>` in the SVG and as
+  an iTXt Description chunk in the PNG. Its result doesn't repeat the SVG.
+- `whiteboard_view` and `whiteboard_list` (`src/server/boards.rs`) only read. They
+  take no lease and never start a worker, so they can't wait behind a cell; disk
+  reads go in `spawn_blocking`.
+- Schema prose costs every client context. `tools/list` for a default private
+  stdio server stays under 6 KB (`tools_list_fits_the_prose_budget`). A
+  description is one to three plain sentences. In the types behind the
+  `outputSchema`, use `//` unless a model needs the line.
 - `python` returns `structuredContent` matching its declared `outputSchema`
   (`server::PythonResult`).
-- Descriptions and instructions are computed from config in `ScryServer::new`:
-  sandbox state, archive state and place, and who shares the instance
-  (`server::Instance`). Never tell a model something the config makes untrue.
-- `python` and `whiteboard` are annotated destructive and open-world whatever the
+- Descriptions and instructions are computed from config in `ScryServer::new`.
+  Sandbox, archive and sharing posture is stated once, in the instructions; on a
+  shared instance (`server::Instance`) each tool description also carries one
+  short warning. Never tell a model something the config makes untrue.
+- `python` and `whiteboard_write` are annotated destructive and open-world whatever the
   sandbox says, because allowed libraries can write files and use the network.
 - SVG is checked as well-formed XML before rendering, so an unescaped `&` or a `--`
   in a comment gets a clear parse error. Entity declarations are refused in the
@@ -93,6 +103,10 @@ Amy made these. Ask before changing one.
   (`render::Raster::notes`), but not when the author's list had a generic family.
 - A board record exists only once something is published to it, and its size is the
   image's. `width` and `height` only set `WIDTH` and `HEIGHT` in the cell.
+- `whiteboard_delete` takes the notebook's lease, and the marker write and the
+  removal from memory run in one task, so a dropped call can't split them. It
+  doesn't touch the worker. `AppState::deleted` (changed only under the board
+  store's write lock) keeps the highest version each deletion covers.
 - `src/display.rs` fits images to kaijutsu's inline budget: 5 MiB per image, 12 MiB
   and 8 images per result. It downscales or omits, always with a note naming the
   archived original.
@@ -173,6 +187,10 @@ Amy made these. Ask before changing one.
   (`socket::open_private_dir`) and an flock on `STATE/lock`.
 - Order: save the version, publish it in memory, then append the cell entry. A
   failed write fails the tool call and says what wasn't saved.
+- `boards/<enc>/deleted` records the highest version number reserved when the
+  board was deleted. A board is hidden while its latest committed version is no
+  higher, so committing a new version is what brings it back. Don't add a step
+  that removes the marker.
 - Older versions recorded the canvas as the board's size. Anything that shows a size
   from `VersionMeta` must call `take_image_size` first.
 - Files are temp + fsync + rename + directory fsync, with a version's JSON last

@@ -1,6 +1,6 @@
 # Notebooks, loadouts and the python tool
 
-Each notebook (every `whiteboard` board is one) is a persistent Python
+Each notebook (every board is one) is a persistent Python
 namespace running in **its own worker process** (`scry-mcp worker`, an
 internal verb the server spawns). The server process itself never starts
 Python; it renders SVG, archives, and serves the gallery. Workers are
@@ -19,7 +19,7 @@ and holds up later calls to that board meanwhile.
 Output written to stdout or stderr, by Python, C extensions, or
 subprocesses, is returned with the result (up to 1 MiB per stream; the rest
 is counted and reported as truncated). Standard input is `/dev/null`.
-Every namespace has `display`, `svg` and `scry` (see below); `whiteboard`
+Every namespace has `display`, `svg` and `scry` (see below); `whiteboard_write`
 cells also get `WIDTH` and `HEIGHT` (from the call, default 800x600). A board
 takes its SVG's own size.
 
@@ -47,8 +47,8 @@ Each has a `SKILL.md` written for models and runnable `examples/`
 **Availability.** At startup scry starts one worker per loadout, in
 parallel, runs its preload and prelude, and stops it. A loadout whose
 modules don't import (or whose prelude fails) stays listed, marked
-UNAVAILABLE with the error, in the server instructions and the `python`
-description; using it is an error that repeats the reason. The `loadout`
+UNAVAILABLE with the error in the server instructions, and marked in the
+`python` tool's `loadout` parameter; using it is an error that repeats the reason. The `loadout`
 parameter's schema lists only the loadouts usable here. An unknown or
 unavailable `--default-loadout` stops startup. Probing costs one worker
 start per loadout at startup (on our machine, in parallel: about 25 ms for
@@ -111,6 +111,27 @@ start (the loadout is listed unavailable). A loadout directory with
 neither file is an error too; stray non-directories are skipped with a
 warning.
 
+## Boards
+
+Four tools work on boards.
+
+- `whiteboard_write {name, code, width?, height?, alt?}` is a cell on notebook
+  `name` whose `svg()` output becomes the board.
+- `whiteboard_view {name, version?, source?}` returns a board's image, version,
+  size, alt text, update time and links. It runs nothing, starts no worker and
+  doesn't wait for a running cell. An older `version` comes from memory, or
+  from the archive. `source: true` adds the Python of the cell that drew that
+  version (from the cell log after a restart, or says why it can't). A cell may
+  rely on names that earlier cells defined.
+- `whiteboard_list` gives one line of text per board, most recently updated
+  first, without images.
+- `whiteboard_delete {name}` removes a board from the list, the gallery index
+  and its live page. It waits for a running cell on the notebook, and leaves
+  the worker and its Python state alone. With an archive, every version and
+  permalink is kept and stays viewable by number (see
+  [archive.md](archive.md)); without one the images are gone. Writing to the
+  name again continues from the next version number.
+
 ## The python tool
 
 A `python` call runs `code` in notebook `notebook` (created on first use,
@@ -165,8 +186,8 @@ carries at most 8 images, at most 5 MiB each (kaijutsu's per-image limit)
 and 12 MiB in all (the board image first). An image over 5 MiB is
 downscaled to fit; images beyond the count or total are left out. Either
 way the output gets a note saying what happened and where the full image is
-archived (or that there is no archive). `whiteboard_list` fits its
-thumbnails to the same budget. At most 100 displayed objects per cell are
+archived (or that there is no archive). `whiteboard_view`'s image fits the
+same budget. At most 100 displayed objects per cell are
 kept (each may carry several MIME types), and text over 64 KiB is cut in the
 result (whole in the archive). Notices are bounded too: at most 100 per cell,
 each cut to 64 KiB and 1 MiB in all, with one more saying what was dropped.
@@ -207,12 +228,12 @@ container for real isolation.
   module can be imported, and files, network, and subprocesses are
   available.
 
-Either way the `python` and `whiteboard` tools are annotated
+Either way the `python` and `whiteboard_write` tools are annotated
 `destructiveHint` and `openWorldHint`: the sandbox doesn't stop a cell from
 changing files or contacting other systems.
 
-The tool description and server instructions state which mode is active, so
-models aren't told something untrue.
+The server instructions state which mode is active, so models aren't told
+something untrue.
 
 ## Timeouts, interrupts, and restarts
 

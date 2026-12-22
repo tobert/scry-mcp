@@ -31,7 +31,7 @@ view of the board store. Hardening:
   streams (past that `/gallery/events` answers 503), and 10 seconds to send a
   request head or, on an idle keep-alive connection, the next one. Pages are
   built after copying what they need out of the board store, so a slow reader
-  never holds up a whiteboard call.
+  never holds up a cell.
 
 With an archive, every version has a permalink:
 `/gallery/board/NAME/v/N` (a page), `/gallery/board/NAME/v/N/png` and
@@ -43,6 +43,9 @@ permalink. Tool results that publish an archived version carry it (a
 `structuredContent`). A name is looked up only through the archive's own name
 encoding, never as a path, and only versions whose metadata is written are
 served; anything else is 404, as are all permalinks when there is no archive.
+
+A board removed with `whiteboard_delete` leaves the index, and its live page
+and raw files answer 404; open pages reload. Its permalinks keep working.
 
 The gallery shows every board to anyone who can reach it. Bind TCP galleries to
 loopback (scry logs a warning otherwise).
