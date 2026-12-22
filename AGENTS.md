@@ -35,7 +35,7 @@ cargo clippy --all-targets
   `XDG_CONFIG_HOME` at an empty path so your own loadouts don't leak in.
 - `rmcp_311` is rmcp 3.11.0, kaijutsu's deployed version, from its git tag. Cargo
   allows one semver-compatible version of a crate per source, so it can't come from
-  crates.io beside 3.16. Keep that test until kaijutsu's deployed builds move on.
+  crates.io beside 3.17. Keep that test until kaijutsu's deployed builds move on.
 - Loadout tests skip when a package (matplotlib, scipy, ...) isn't installed. Check
   the output before you call the `plot` or `science` paths tested.
 
@@ -46,6 +46,7 @@ cargo clippy --all-targets
 | `src/main.rs`, `src/cli.rs` | Thin CLI over the library; verbs, startup, shutdown |
 | `src/server.rs`, `src/server/` | MCP tools, descriptions, results |
 | `src/loadout.rs`, `loadouts/` | Loadout parsing and probing; the built-ins |
+| `src/skills.rs` | Loadouts as MCP skills and resources |
 | `src/exec/` | `Executor` trait, worker processes, protocol frames, spawner thread |
 | `src/worker/` | The hidden `worker` verb: Python, signals, `support.py` |
 | `src/render.rs`, `src/display.rs` | SVG checks and rendering; output handling and image budget |
@@ -125,6 +126,10 @@ Amy made these. Ask before changing one.
 - A loadout is a directory that is also a valid Agent Skill: `SKILL.md`,
   `loadout.toml`, optional `prelude.py` and `examples/*.py`. Built-ins are compiled
   in with `include_str!`.
+- `src/skills.rs` serves the usable ones as `skill://scry/<name>/SKILL.md` plus
+  their examples, through the Skills extension and as plain resources. Reads look a
+  URI up in a fixed map, never on disk. An unusable loadout has no skill, but the
+  instructions still list it with its reason.
 - A new built-in needs examples and an entry in `BUILTINS`; a unit test compares
   that list to the tree, and `tests/runtime.rs` runs every example.
 - User loadouts come from `$XDG_CONFIG_HOME/scry/loadouts` and `--loadouts DIR`.

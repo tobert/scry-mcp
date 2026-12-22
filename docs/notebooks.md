@@ -70,8 +70,10 @@ Loadouts are directories in `$XDG_CONFIG_HOME/scry/loadouts/` (default
 `~/.config/scry/loadouts/`) and in each `--loadouts DIR`. Later sources
 replace earlier loadouts of the same name, built-ins included; scry logs
 each replacement. The format is also a valid
-[Agent Skill](https://agentskills.io/specification), so a loadout can be
-served as a skill:
+[Agent Skill](https://agentskills.io/specification), and scry serves each one that
+can run as `skill://scry/<name>/SKILL.md` with its examples, as an MCP skill and as
+plain resources. `resources/list` lists only the guides, so name your examples in
+them.
 
 ```
 mystack/

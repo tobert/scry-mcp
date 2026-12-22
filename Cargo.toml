@@ -12,7 +12,7 @@ keywords = ["mcp", "svg", "python", "visualization"]
 categories = ["graphics", "visualization", "development-tools"]
 
 [dependencies]
-rmcp = { version = "3.16", features = ["server", "macros", "transport-io", "schemars", "transport-streamable-http-server"] }
+rmcp = { version = "3.17", features = ["server", "skill-digest", "macros", "transport-io", "schemars", "transport-streamable-http-server"] }
 # No auto-initialize: only the hidden `worker` verb starts an interpreter, via
 # Python::initialize(). An accidental Python::attach in the server panics.
 pyo3 = "0.30"
@@ -54,10 +54,10 @@ serde_yaml_ng = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [dev-dependencies]
-rmcp = { version = "3.16", features = ["client", "transport-child-process", "transport-streamable-http-client-unix-socket"] }
+rmcp = { version = "3.17", features = ["client", "transport-child-process", "transport-streamable-http-client-unix-socket"] }
 # kaijutsu's deployed builds use rmcp 3.11.0; tests/serve_uds.rs drives scry
 # with that exact client too. Cargo allows only one semver-compatible version
-# of a crate per source, so a crates.io `=3.11.0` can't sit beside 3.16; the
+# of a crate per source, so a crates.io `=3.11.0` can't sit beside 3.17; the
 # rmcp-v3.11.0 release tag from git is a separate source and can.
 rmcp_311 = { package = "rmcp", git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "165f8fd514afb8f6d1be3e86260ee9abfce58541", default-features = false, features = ["client", "transport-streamable-http-client-unix-socket"] }
 tempfile = "3"

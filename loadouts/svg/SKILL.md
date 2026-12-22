@@ -83,5 +83,5 @@ parts.append('</svg>')
 svg("".join(parts))
 ```
 
-See the examples for a diagram with boxes sized to their labels, and a seeded
-generative pattern.
+Examples: `examples/labelled_boxes.py` (a diagram whose boxes are sized to their
+labels) and `examples/seeded_pattern.py` (a generative pattern).

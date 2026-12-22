@@ -27,5 +27,6 @@ pub mod loadout;
 pub mod mcp_http;
 pub mod render;
 pub mod server;
+pub mod skills;
 pub mod socket;
 pub mod worker;

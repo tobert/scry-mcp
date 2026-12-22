@@ -26,6 +26,7 @@ use crate::display::{self, Budget, Output, Usage};
 use crate::exec::{Dropped, ExecError, Executor, Namespace, RunRequest, SANDBOX_BLOCKED_BUILTINS};
 use crate::loadout::{LoadoutSet, Status};
 use crate::render;
+use crate::skills::{Skills, guide_uri};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
@@ -34,12 +35,14 @@ use report::{CellReport, Reset, error_result, failure_summary, namespace_notice}
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, Implementation, MetaObject, ServerCapabilities, ServerConfig,
+    CallToolResult, ContentBlock, GetSkillRequestParams, GetSkillResult, Implementation,
+    ListResourcesResult, ListSkillsResult, MetaObject, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
     ToolAnnotations,
 };
 use rmcp::schemars;
 use rmcp::service::RequestContext;
-use rmcp::{RoleServer, ServerHandler};
+use rmcp::{ErrorData, RoleServer, ServerHandler};
 use rmcp::{tool, tool_handler, tool_router};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -349,6 +352,7 @@ pub struct ScryServer {
     executor: Arc<dyn Executor>,
     options: ServerOptions,
     instructions: Arc<str>,
+    skills: Arc<Skills>,
     /// Shared by every clone, so every client of the instance.
     board_ops: Arc<BoardOps>,
     /// Every tool call in progress that touches a notebook (shared by every
@@ -769,11 +773,21 @@ impl ScryServer {
         compact_schema(&mut output, false);
         py.output_schema = Some(Arc::new(output));
 
+        let skills = Skills::new(loadouts, sandboxed);
+        // Not offered if the default loadout can't run.
+        let guide = guide_uri(default);
+        let guide = match skills.read(&guide) {
+            Ok(_) => format!(
+                "Read the guide {guide} before your first drawing (as a skill or a resource); \
+                 other available loadouts have one too. "
+            ),
+            Err(_) => String::new(),
+        };
         let instructions = format!(
             "Scry is a whiteboard: `whiteboard_write` runs Python that calls svg(markup) and \
              returns the rendered PNG; write again to revise. In a cell, scry.measure(text, size) \
              gives the width, height and ascent text will have, and scry.inspect(markup) every \
-             drawn element's box. `whiteboard_view`, \
+             drawn element's box. {guide}`whiteboard_view`, \
              `whiteboard_list` and `whiteboard_delete` look after boards.\n\
              `python` runs a cell in a named, persistent namespace with its own worker process \
              (a board is the notebook of the same name). The last expression is shown, \
@@ -793,6 +807,7 @@ impl ScryServer {
             executor,
             options,
             instructions: instructions.into(),
+            skills: skills.into(),
             board_ops: Arc::default(),
             in_flight: TaskTracker::new(),
             notebooks: Arc::default(),
@@ -2036,9 +2051,46 @@ impl ServerHandler for ScryServer {
         // `supported_protocol_versions()` (all KNOWN_VERSIONS), answering
         // `initialize` for 2025-11-25 and older and `server/discover` for
         // 2026-07-28. See tests/mcp_in_process.rs.
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .enable_skills()
+            .build();
+        ServerConfig::new(capabilities)
             .with_server_info(server_info)
             .with_instructions(self.instructions.to_string())
+    }
+
+    async fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, ErrorData> {
+        Ok(ListSkillsResult::with_all_items(self.skills.list()))
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, ErrorData> {
+        self.skills.get(&request.uri)
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        Ok(ListResourcesResult::with_all_items(self.skills.resources()))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        self.skills.read(&request.uri).map(Into::into)
     }
 }
 
