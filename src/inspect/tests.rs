@@ -201,6 +201,10 @@ fn ordinary_drawings_get_no_notes() {
             r##"<rect x="199" y="40" width="2" height="120" fill="#999"/><text x="200" y="100" text-anchor="middle">label</text>"##,
         ),
         (
+            "a label on a clipped box over an older one",
+            r##"<clipPath id="c"><rect width="400" height="200"/></clipPath><rect x="185" y="80" width="30" height="40" fill="red"/><g clip-path="url(#c)"><rect x="100" y="60" width="200" height="80" fill="#eee"/></g><text x="200" y="105" text-anchor="middle">on a box</text>"##,
+        ),
+        (
             "a shape hidden by the panel over it",
             r##"<rect x="180" y="80" width="40" height="40" fill="red"/><rect x="100" y="60" width="200" height="80" fill="#eee"/><text x="200" y="105" text-anchor="middle">on the panel</text>"##,
         ),
@@ -241,6 +245,16 @@ fn inspect_lists_only_what_shows() {
     ))
     .unwrap();
     assert_eq!(items.len(), 1, "{items:#?}");
+}
+
+/// Past the limit on shapes, what a label is on isn't known.
+#[test]
+fn labels_after_too_many_shapes_are_not_compared_with_old_ones() {
+    let marks = r#"<rect x="1" y="1" width="2" height="2" fill="red"/>"#.repeat(MAX_SHAPES);
+    let n = notes(&format!(
+        r##"<rect x="185" y="80" width="30" height="40" fill="red"/>{marks}<rect x="100" y="60" width="200" height="80" fill="#eee"/><text x="200" y="105" text-anchor="middle">on a box</text>"##
+    ));
+    assert_eq!(n, Vec::<String>::new());
 }
 
 /// Every pair here overlaps: two million notes, if each were written out.

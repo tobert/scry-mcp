@@ -1,6 +1,9 @@
 use crate::board::html_escape;
 use crate::error::ScryError;
 use std::collections::{BTreeSet, HashMap};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use usvg::{FontResolver, fontdb};
@@ -404,16 +407,35 @@ fn guarded_images(refused: Arc<AtomicBool>) -> usvg::ImageHrefResolver<'static> 
         // Read once, so what is checked is what is loaded. As text/plain,
         // usvg goes by the content.
         resolve_string: Box::new(move |href, options, resolvers| {
-            let path = options.get_abs_path(std::path::Path::new(href));
-            // Not a device or a pipe, which may never end.
-            if !std::fs::metadata(&path).ok()?.is_file() {
-                return None;
-            }
-            let data = std::fs::read(path).ok()?;
+            let path = options.get_abs_path(Path::new(href));
+            let data = read_image_file(&path)?;
             check_file("text/plain", &data)
                 .then(|| load_file("text/plain", Arc::new(data), options, resolvers))?
         }),
     }
+}
+
+/// Largest image file an SVG can link to, in bytes.
+const MAX_IMAGE_FILE: u64 = 64 << 20;
+
+/// The contents of a linked image. `None` if it can't be read, is too large,
+/// or isn't a regular file: a device or pipe may never end. What is checked is
+/// the open file, so swapping the path changes nothing, and opening doesn't
+/// wait for a pipe's writer.
+fn read_image_file(path: &Path) -> Option<Vec<u8>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_IMAGE_FILE {
+        return None;
+    }
+    let mut data = Vec::new();
+    // It may still be growing.
+    file.take(MAX_IMAGE_FILE + 1).read_to_end(&mut data).ok()?;
+    (data.len() as u64 <= MAX_IMAGE_FILE).then_some(data)
 }
 
 /// Whether an embedded document declares entities, or is gzipped (SVGZ), so
@@ -1085,17 +1107,40 @@ mod tests {
         }
     }
 
-    /// An endless or blocking file must not hang the render or fill memory.
+    /// An endless, blocking or huge file must not hang the render or fill
+    /// memory.
     #[test]
-    fn image_hrefs_must_be_regular_files() {
-        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="9" height="9"><image width="9" height="9" xlink:href="/dev/zero"/></svg>"#;
-        let (sent, done) = std::sync::mpsc::channel();
-        std::thread::spawn(move || sent.send(rasterize(svg).is_ok()));
-        assert_eq!(
-            done.recv_timeout(std::time::Duration::from_millis(500)),
-            Ok(true),
-            "drawn without the image"
-        );
+    fn image_hrefs_must_be_regular_files_of_a_sane_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .unwrap();
+        let huge = dir.path().join("huge");
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(MAX_IMAGE_FILE + 1).unwrap();
+        for path in [Path::new("/dev/zero"), &fifo, &huge] {
+            assert!(read_image_file(path).is_none(), "{}", path.display());
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><image width="9" height="9" href="{}"/></svg>"#,
+                path.display()
+            );
+            let (sent, done) = std::sync::mpsc::channel();
+            std::thread::spawn(move || sent.send(rasterize(&svg).is_ok()));
+            assert_eq!(
+                done.recv_timeout(std::time::Duration::from_secs(2)),
+                Ok(true),
+                "{} is left out",
+                path.display()
+            );
+        }
+        file.set_len(5).unwrap();
+        assert_eq!(read_image_file(&huge), Some(vec![0; 5]));
     }
 
     #[test]

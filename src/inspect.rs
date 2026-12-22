@@ -192,6 +192,13 @@ struct Label {
     behind: usize,
 }
 
+/// Something a label may be on.
+struct Shape {
+    at: Rect,
+    /// Cut by a clip path or mask, so what shows of it isn't known.
+    cut: bool,
+}
+
 /// Problems with text that a viewer would see, one sentence each: cut off by
 /// the canvas, wider than the shape it labels, or over other text. A wrong
 /// note costs more than a missed one, so doubtful cases are left out.
@@ -217,8 +224,12 @@ pub(crate) fn check(tree: &usvg::Tree) -> Vec<String> {
     }
     inside.truncate(MAX_LABELS);
     // The canvas edges are already checked against a full-size background.
-    let background = |s: &Rect| s.width() >= w * 0.98 && s.height() >= h * 0.98;
+    let background = |s: &Shape| !s.cut && s.at.width() >= w * 0.98 && s.at.height() >= h * 0.98;
     for label in &inside {
+        // Past the limit, the shape it is on may be one that was left out.
+        if label.behind == MAX_SHAPES {
+            continue;
+        }
         let behind = shapes[..label.behind].iter().filter(|s| !background(s));
         if let Some(note) = past_shape(label, behind) {
             add(&|| note.clone());
@@ -241,9 +252,16 @@ pub(crate) fn check(tree: &usvg::Tree) -> Vec<String> {
     notes
 }
 
-fn find_labels(group: &usvg::Group, labels: &mut Vec<Label>, shapes: &mut Vec<Rect>) {
-    // What a clip path or mask leaves of its contents isn't worked out here.
-    if group.opacity().get() == 0.0 || group.clip_path().is_some() || group.mask().is_some() {
+fn find_labels(group: &usvg::Group, labels: &mut Vec<Label>, shapes: &mut Vec<Shape>) {
+    if group.opacity().get() == 0.0 {
+        return;
+    }
+    if group.clip_path().is_some() || group.mask().is_some() {
+        if shapes.len() < MAX_SHAPES
+            && let Some(at) = group.abs_bounding_box()
+        {
+            shapes.push(Shape { at, cut: true });
+        }
         return;
     }
     for node in group.children() {
@@ -256,7 +274,7 @@ fn find_labels(group: &usvg::Group, labels: &mut Vec<Label>, shapes: &mut Vec<Re
                     && holds_a_label(p.data())
                     && let Some(at) = p.abs_bounding_box()
                 {
-                    shapes.push(at);
+                    shapes.push(Shape { at, cut: false });
                 }
             }
             Node::Text(t) => {
@@ -344,16 +362,22 @@ fn past_canvas(label: &Label, w: f32, h: f32) -> Option<String> {
 
 /// Against the last shape drawn behind the label's middle that is big enough
 /// to be meant for it, not a divider or a thin bar.
-fn past_shape<'a>(label: &Label, behind: impl Iterator<Item = &'a Rect>) -> Option<String> {
+fn past_shape<'a>(label: &Label, behind: impl Iterator<Item = &'a Shape>) -> Option<String> {
     let ink = label.ink;
     if !(label.square && label.column) {
         return None;
     }
     let (x, y) = (ink.x() + ink.width() / 2.0, ink.y() + ink.height() / 2.0);
     let shape = behind
-        .filter(|s| s.left() < x && x < s.right() && s.top() < y && y < s.bottom())
-        .filter(|s| s.height() >= ink.height() && s.width() * 3.0 >= ink.width())
+        .filter(|Shape { at, .. }| {
+            at.left() < x && x < at.right() && at.top() < y && y < at.bottom()
+        })
+        .filter(|s| s.cut || (s.at.height() >= ink.height() && s.at.width() * 3.0 >= ink.width()))
         .last()?;
+    if shape.cut {
+        return None;
+    }
+    let shape = shape.at;
     let text = quote(&label.text);
     let wider = ink.width() - shape.width();
     let past = (shape.left() - ink.left()).max(ink.right() - shape.right());
@@ -372,13 +396,13 @@ fn past_shape<'a>(label: &Label, behind: impl Iterator<Item = &'a Rect>) -> Opti
 
 /// Not the same text twice, which is how shadows and outlines are drawn.
 fn overlaps(a: &Label, b: &Label) -> bool {
-    if !(a.square && b.square && a.whole && b.whole) || a.text == b.text {
+    if !(a.square && b.square && a.whole && b.whole) {
         return false;
     }
     let w = a.ink.right().min(b.ink.right()) - a.ink.left().max(b.ink.left());
     let h = a.ink.bottom().min(b.ink.bottom()) - a.ink.top().max(b.ink.top());
     let area = |r: Rect| r.width() * r.height();
-    w > 0.0 && h > 0.0 && w * h > OVERLAP * area(a.ink).min(area(b.ink))
+    w > 0.0 && h > 0.0 && w * h > OVERLAP * area(a.ink).min(area(b.ink)) && a.text != b.text
 }
 
 #[cfg(test)]
