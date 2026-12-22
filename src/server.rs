@@ -3165,6 +3165,42 @@ mod tests {
         assert!(text_of(&r).contains("already deleted"), "{}", text_of(&r));
     }
 
+    /// A save that failed before it was committed left nothing a restart
+    /// could show: there is no board to delete, and a deleted one stays so.
+    /// Deleting a live board names the version it showed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_save_leaves_nothing_to_delete() {
+        let (tmp, server) = held_server(ArchiveHold::SaveVersion, Held::Fail);
+        let ct = CancellationToken::new();
+        let fail_next = || {
+            let archive = server.archive().unwrap();
+            *archive.hold.lock().unwrap() = Some((ArchiveHold::SaveVersion, Held::Fail));
+        };
+        let r = spawn_call(&server, drawing("FAILS")).await.unwrap();
+        assert!(text_of(&r).contains("NOT saved"), "{}", text_of(&r));
+        let r = server.delete("b".into(), &ct).await;
+        assert_eq!(r.is_error, Some(true), "{}", text_of(&r));
+        assert!(
+            text_of(&r).contains("no board named 'b'"),
+            "{}",
+            text_of(&r)
+        );
+        assert!(!tmp.path().join("state/boards/b/deleted").exists());
+
+        // Version 2 is shown; version 3 fails.
+        let r = spawn_call(&server, drawing("SHOWN")).await.unwrap();
+        assert_eq!(r.is_error, Some(false), "{}", text_of(&r));
+        fail_next();
+        spawn_call(&server, drawing("FAILS")).await.unwrap();
+        let r = server.delete("b".into(), &ct).await;
+        assert!(text_of(&r).contains("(was version 2)"), "{}", text_of(&r));
+
+        fail_next();
+        spawn_call(&server, drawing("FAILS")).await.unwrap();
+        let r = server.delete("b".into(), &ct).await;
+        assert!(text_of(&r).contains("already deleted"), "{}", text_of(&r));
+    }
+
     async fn futures_poll_once<F: std::future::Future + Unpin>(f: &mut F) -> Option<F::Output> {
         use std::task::Poll;
         std::future::poll_fn(|cx| match std::pin::Pin::new(&mut *f).poll(cx) {

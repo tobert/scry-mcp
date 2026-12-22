@@ -57,7 +57,7 @@ and continuing across restarts), the code, stdout and stderr as captured
 (with truncated byte counts), a status (`ok`, `error`, `interrupted`,
 `killed`, `not_delivered`, `crashed`, `worker_failed`, `not_run`,
 `cancelled`), the error or traceback, any SVG or archive error, the board
-version it published, whether it was the first cell to run in its namespace
+version it published (or wrote without a final sync), whether it was the first cell to run in its namespace
 (and why the previous worker died, if that namespace replaced one), the sandbox setting, start and
 finish times, and duration, plus the tool (`python` or `whiteboard_write`;
 older logs say `whiteboard`), the notebook's loadout, and a reference for every display output (index, kind

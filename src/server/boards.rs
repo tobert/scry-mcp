@@ -395,7 +395,8 @@ impl ScryServer {
                 // restart may show it: the deletion has to cover it.
                 let uncovered = self
                     .archive()
-                    .is_some_and(|a| a.last_version(&name) > deleted.unwrap_or(0));
+                    .and_then(|a| a.unsynced_version(&name))
+                    .is_some_and(|v| v > deleted.unwrap_or(0));
                 if !uncovered {
                     return error_result(if deleted.is_some() {
                         format!("board '{name}' is already deleted.")

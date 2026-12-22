@@ -408,6 +408,9 @@ pub struct Archive {
     /// whether or not its files were all written, or covered by its deletion
     /// marker. New versions take the next one, so nothing is overwritten.
     versions: Mutex<HashMap<String, u64>>,
+    /// Per board (by encoded name): the last version committed by a save
+    /// that then failed to sync. Not shown here, but a restart may show it.
+    unsynced: Mutex<HashMap<String, u64>>,
     _lock: File,
     /// Tests only: what the first write to reach a point does there.
     #[cfg(test)]
@@ -700,6 +703,7 @@ impl Archive {
             root,
             dir,
             versions: Mutex::new(HashMap::new()),
+            unsynced: Mutex::default(),
             _lock: lock,
             #[cfg(test)]
             hold: Mutex::new(None),
@@ -877,6 +881,7 @@ impl Archive {
         #[cfg(test)]
         let synced = synced.and_then(|()| self.hold(ArchiveHold::CommitSync));
         if let Err(e) = synced.and_then(|()| fsync_dir(&dir, &board_path)) {
+            self.unsynced.lock().unwrap().insert(enc, version);
             return Err(Unsynced {
                 version,
                 meta: saved.meta.clone(),
@@ -887,11 +892,11 @@ impl Archive {
         Ok(saved)
     }
 
-    /// The highest version number reserved for `board`; 0 if none. A
-    /// restart may show any version up to it that its marker doesn't cover.
-    pub fn last_version(&self, board: &str) -> u64 {
-        let versions = self.versions.lock().unwrap();
-        versions.get(&encode_name(board)).copied().unwrap_or(0)
+    /// The last version of `board` that was committed here but not synced
+    /// ([`Unsynced`]), if any: a restart may show it.
+    pub fn unsynced_version(&self, board: &str) -> Option<u64> {
+        let unsynced = self.unsynced.lock().unwrap();
+        unsynced.get(&encode_name(board)).copied()
     }
 
     /// Durably mark board `board` deleted. Its versions stay on disk.
