@@ -181,6 +181,22 @@ pub struct VersionMeta {
     pub cell: u64,
 }
 
+impl VersionMeta {
+    /// Make `width` and `height` those of `png`, the version's image: older
+    /// versions of scry recorded `whiteboard`'s canvas instead. The file on
+    /// disk stays as it is.
+    pub fn take_image_size(&mut self, png: &[u8]) {
+        match crate::display::image_dimensions(png, "image/png") {
+            Ok(size) => (self.width, self.height) = size,
+            Err(e) => tracing::warn!(
+                "board {:?} version {}: cannot read its PNG's size ({e}); using the metadata's",
+                self.board,
+                self.version
+            ),
+        }
+    }
+}
+
 /// A board version as published, to write.
 pub struct NewVersion<'a> {
     pub board: &'a str,
@@ -720,7 +736,7 @@ impl Archive {
             }
             let path = out_path.join(name);
             // Archived bytes are never replaced. A cell number is reused
-            // only after a lost cell log entry (see README).
+            // only after a lost cell log entry (see docs/archive.md).
             if path.symlink_metadata().is_ok() {
                 bail!(
                     "refusing to replace archived output {} (was this cell number used \
@@ -1164,9 +1180,10 @@ fn load_board(
         }
     }
     let mut found = found.into_iter();
-    let Some((latest, svg, png)) = found.next() else {
+    let Some((mut latest, svg, png)) = found.next() else {
         return Ok(None);
     };
+    latest.take_image_size(&png);
     let mut history: Vec<Snapshot> = found
         .map(|(meta, svg, png)| Snapshot {
             svg,

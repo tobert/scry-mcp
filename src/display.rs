@@ -243,11 +243,14 @@ pub fn prepare(cell: u64, items: Vec<DisplayItem>) -> Vec<Output> {
                             out.valid = false;
                             out.add_note(format!("{e}; not rendered."));
                         }
-                        Ok(()) if !has_raster => match render::svg_to_png(&svg) {
-                            Ok(png) => {
+                        Ok(()) if !has_raster => match render::rasterize(&svg) {
+                            Ok(render::Raster { png, notes }) => {
                                 let (w, h) = image_dimensions(&png, "image/png")
                                     .expect("our own renderer writes valid PNG");
                                 out.add_note("Shown as its PNG rendering.");
+                                for note in notes {
+                                    out.add_note(note);
+                                }
                                 outputs.push(out);
                                 outputs.push(Output {
                                     index,
@@ -531,6 +534,30 @@ mod tests {
         );
         assert_eq!(out.len(), 3);
         assert!(out.iter().all(|o| !o.rendered));
+        let shown: Vec<_> = out.iter().filter(|o| o.inline).map(|o| &o.mime).collect();
+        assert_eq!(shown, ["image/png"]);
+    }
+
+    #[test]
+    fn a_doctype_svg_beside_a_png_shows_the_png_without_a_note() {
+        let svg = format!(
+            "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \
+             \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n{SVG}"
+        );
+        let out = prepare(
+            1,
+            vec![item(
+                DisplayKind::Result,
+                vec![
+                    MimeData::text("image/svg+xml", &svg),
+                    MimeData::bytes("image/png", png(4, 3, false)),
+                ],
+            )],
+        );
+        assert!(
+            out.iter().all(|o| o.note.is_none() && !o.rendered),
+            "{out:#?}"
+        );
         let shown: Vec<_> = out.iter().filter(|o| o.inline).map(|o| &o.mime).collect();
         assert_eq!(shown, ["image/png"]);
     }

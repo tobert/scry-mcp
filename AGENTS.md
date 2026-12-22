@@ -1,186 +1,243 @@
-# Scry MCP
+# Working on scry-mcp
 
-scry-mcp is an MCP built in rust: a Python notebook runtime with SVG boards. Tools (tools/list
-order): `notebook_close`, `python`, `whiteboard`, `whiteboard_list`. `python {notebook, code,
-loadout?, timeout_s?, restart?}` runs a cell Jupyter-style (last expression displayed, rich
-`display()`, `svg()` publishes the notebook's board) and returns `structuredContent` matching
-its declared `outputSchema` (`server::PythonResult`). `whiteboard` keeps its exact parameters
-and behavior (models know it) but is a cell on notebook `name` through the same path
-(`ScryServer::execute`); an optional `alt` parameter is embedded as `<desc>` in the SVG and
-as an iTXt Description chunk in the PNG.
+scry is a whiteboard and scratch space for models, served over MCP. Python is how
+a model draws on it: a cell builds SVG, scry renders it to PNG, and the model sees
+the result. Judge a change by whether it makes drawing, looking and revising
+easier. The notebook runtime, loadouts and archive serve that.
 
-Loadouts (`src/loadout.rs`, built-ins in `loadouts/`, compiled in with `include_str!`) are
-directories that are also valid Agent Skills: `SKILL.md` (front matter `name`,
-`description`; docs for a model) + `loadout.toml` (preload, imports allowlist|open, allow,
-prelude, env, rlimits) + optional `prelude.py` and `examples/*.py`. Every built-in example is
-run by `tests/runtime.rs`; a new built-in needs examples and an entry in `BUILTINS`
-(a unit test compares it to the tree). User loadouts come from
-`$XDG_CONFIG_HOME/scry/loadouts` and `--loadouts DIR`, override by name (logged), and are
-validated strictly: a malformed one stops startup naming the file. `cli::probe_loadouts`
-starts one worker per loadout at startup (parallel) and records `Available` or
-`Unavailable(reason)`; unavailable loadouts stay listed with the reason, never hidden.
-Under the sandbox the allowlist is `allow` plus preload top-level names, and
-`imports = "open"` is refused (both in `LoadoutSet::status` and in
-`WorkerExecutor::check_spec`, so no caller can skip it). A notebook is bound to its loadout
-at creation (`Executor::notebook_loadout`); naming another is an error unless
-`restart: true`. Tests that spawn the binary use `common::scry_command()`, which points
-`XDG_CONFIG_HOME` at an empty path so the user's loadouts never leak in.
+User documentation is in `README.md` and `docs/` (`notebooks.md`, `serving.md`,
+`gallery.md`, `archive.md`, `porting.md`). This file holds what you need to change
+the code without breaking a decision. When behavior changes, update the matching
+`docs/` page.
 
-Display (`src/worker/support.py` in the worker, `src/display.rs` in the server): the worker
-turns objects into MIME bundles (registered formatters, `_repr_mimebundle_`, IPython
-`_repr_*_`, `repr`) and sends them in the Done frame (bytes as base64); loadout preludes hook
-`__scry_post_cell__` (the `plot` loadout displays and closes figures there; Rust knows
-nothing about matplotlib). The server validates and renders SVG outputs, archives every
-output under `notebooks/<enc>/outputs/<cell>-<k>.<ext>`, and fits images to kaijutsu's
-inline budget (5 MiB per image, 12 MiB and 8 images per result; downscale or omit, always
-with a note naming the archived original).
+## Build and test
 
-Run it with a verb: `scry-mcp stdio` serves MCP on stdin/stdout; `scry-mcp serve` serves
-MCP over Streamable HTTP at `/mcp` on a Unix socket (`--socket`, default
-`$XDG_RUNTIME_DIR/scry/mcp.sock`; no fallback if unset). A bare `scry-mcp` prints help and
-exits non-zero. There is no TCP listener for MCP, on purpose (Amy: "never. let someone talk
-us into it later"); don't add one.
+```sh
+cargo build
+cargo test                      # everything
+cargo test --test runtime       # one integration file
+cargo clippy --all-targets
+```
 
-`serve` (`src/cli.rs`, `src/mcp_http.rs`) runs rmcp's `StreamableHttpService` stateless with
-JSON responses. Its factory hands out clones of one `ScryServer`, so every client of the socket
-shares one namespace (Amy: "a scry process has one namespace"); never build fresh state per
-request or per client. `mcp_http::request_guard` enforces our Host/Origin policy before rmcp
-(any Origin → 403; exactly one loopback Host; absolute-form authority must match Host); rmcp's
-checks alone let repeated Hosts, `localhost:abc` and foreign absolute-form targets reach tools
-(shown by the canary test in `tests/serve_uds.rs`). `src/socket.rs` holds the socket rules
-shared with `unix:` galleries: the path is walked from `/` with `O_PATH|O_NOFOLLOW` (no
-symlinks, no `..`; every ancestor root- or euid-owned and not group/world-writable unless
-sticky), the parent dir is ours and not group/world-writable (created 0700), everything after
-goes through the dir fd (`*at` calls; bind/connect via `/proc/self/fd/N/NAME`), `PATH.lock` is
-flocked for the process lifetime (makes check-unlink-bind race-free), the socket is 0600, a
-peer whose `SO_PEERCRED` uid isn't our euid gets 403, a live socket means refuse to start, a
-stale one is replaced, a non-socket is never touched, the given path must fit `sockaddr_un`
-(checked before anything is created, since the `/proc` alias would bind anyway), the
-`SocketGuard` is armed right after bind from an `fstatat` that needs no new fd, and the socket
-is unlinked only if it is still our inode. The instructions and whiteboard description state the instance
-posture (`server::Instance`: shared + socket path, or private stdio), the sandbox state, and
-the archive (on and where, or off).
+- Write the failing test first.
+- `tests/` drives `ScryServer` in-process over `tokio::io::duplex`, and the real
+  binary over stdio and the Unix socket (`serve_uds.rs` uses rmcp's unix-socket
+  client, the code path kaijutsu uses). `tests/common` has `ServeProcess` and a
+  hand-rolled HTTP/1.1 client (`http_unix`/`http_tcp`) for header-level tests.
+- Tests that run Python must use the real binary as the worker:
+  `WorkerConfig::new(env!("CARGO_BIN_EXE_scry-mcp"))`. In a test, `current_exe()`
+  is the test harness, so executor tests belong in `tests/`, not in lib unit tests.
+  The exception is failures a real process can't produce on demand (a worker stuck
+  in the kernel after SIGKILL). Those use the `cfg(test)` hooks in
+  `src/exec/hooks.rs`, from `src/exec/worker_executor/tests.rs`, with fake workers
+  built from `tests/common/fake_worker_prelude.py`.
+- Tests that spawn the binary use `common::scry_command()`, which points
+  `XDG_CONFIG_HOME` at an empty path so your own loadouts don't leak in.
+- `rmcp_311` is rmcp 3.11.0, kaijutsu's deployed version, from its git tag. Cargo
+  allows one semver-compatible version of a crate per source, so it can't come from
+  crates.io beside 3.16. Keep that test until kaijutsu's deployed builds move on.
+- Loadout tests skip when a package (matplotlib, scipy, ...) isn't installed. Check
+  the output before you call the `plot` or `science` paths tested.
 
-The archive (`src/archive.rs`, `--state-dir`; `serve` defaults to
-`$XDG_STATE_HOME/scry/<socket-stem>-<hash8>`, `stdio` to none) writes every published board
-version and every cell through to disk and loads it at startup. Amy: "the gallery can view,
-and the mcp can recall, but we don't try to bring an interpreter back exactly". Never replay
-or restore Python state; a notebook's first answered result in a namespace the model hasn't
-seen says so and names its cell log. Namespaces are executor state (`Executor::namespace`: a
-process-unique id, restart reason, first delivered cell), not part of one `RunOutput`, so a
-change seen only by a cancelled call (the server `settle`s it before logging) is reported by
-the next answered call; the server tracks what it has told the model (`NotebookState::told`),
-and a notice counts as told only when `execute` hands its result to a live, uncancelled
-request (`Ack`, committed under the lease), not when the cell finishes. Retention is "keep everything" with manual pruning. The state dir gets the socket
-path rules (`socket::open_private_dir`) and an flock on `STATE/lock` (a second process exits
-with an error). Board/notebook names go on disk through `archive::encode_name` (injective;
-the real name lives in the metadata). Writes are temp+fsync+rename+dir fsync, and a
-version's JSON is written last. Cell entries are a single `O_APPEND` write plus `fdatasync`.
-An archive write failure fails the tool call and says what wasn't saved. Write-through
-order: version saved, then published in memory, then the cell entry. Every cell gets an id
-`<notebook>#<n>` (text `Cell:` line plus `_meta["scry/cell"]`), numbered per notebook and
-continuing from the log. `--output-dir` is removed (a hidden flag that errors with
-directions). The flock belongs to the open file description, and a forked child holds a
-copy until exec, so in-process tests that reopen an archive retry briefly
-(`tests/archive.rs::reopen`); separate processes don't share descriptors.
+## Where things are
 
-Both listeners run on `src/http_serve.rs`, our own accept loop (not `axum::serve`): every
-connection task lives in a `JoinSet`, so `stop()` really closes keep-alive and SSE connections
-and `Drop` aborts them. Both verbs stop through one `cli::Runtime::shutdown` (the gallery and
-`Executor::shutdown` concurrently, then in-flight tool calls; keep them concurrent so Python
-doesn't wait out the gallery's grace) on success, error and signals; keep `?` out
-of the span between `Runtime::start` and it. Cell calls (both tools) hold a per-notebook lease
-(`server::BoardOps`, holders counted under its mutex) from binding and create to publish (and
-the cell log append); the lease moves into every blocking archive write
-(`server::archive_write`) and comes back when it's done, so a dropped call can't release its
-notebook mid-write. Once a cell is numbered, the rest of the call (`ScryServer::run_numbered`)
-runs in a task of its own (tracked by `in_flight`) that owns the lease: a dropped call fires
-its `stop` token, which cancels the cell like a client cancellation, and the task still
-publishes what it saved and logs the cell. Stopping a worker for `notebook_close` or
-`restart: true` runs the same way (`drop_notebook_for`), so the reason for the next namespace
-is recorded even if the call is dropped mid-teardown. Every post-execution response goes through
-`CellReport`, and every response for a numbered cell goes through `ScryServer::conclude`,
-which logs it.
+| Path | What it holds |
+|---|---|
+| `src/main.rs`, `src/cli.rs` | Thin CLI over the library; verbs, startup, shutdown |
+| `src/server.rs`, `src/server/report.rs` | MCP tools, descriptions, results |
+| `src/loadout.rs`, `loadouts/` | Loadout parsing and probing; the built-ins |
+| `src/exec/` | `Executor` trait, worker processes, protocol frames, spawner thread |
+| `src/worker/` | The hidden `worker` verb: Python, signals, `support.py` |
+| `src/render.rs`, `src/display.rs` | SVG checks and rendering; output handling and image budget |
+| `src/board.rs`, `src/archive.rs` | Board store; on-disk archive |
+| `src/gallery.rs`, `src/mcp_http.rs`, `src/http_serve.rs` | Gallery; MCP over HTTP; the accept loop both use |
+| `src/socket.rs`, `src/authority.rs` | Socket path rules; `Host` rules |
 
-The gallery (`--gallery tcp:HOST:PORT|unix:PATH`, `src/gallery.rs`) has its own listener and
-router, with `GalleryLimits` (connections, SSE streams, header timeout). Its state is
-`board::BoardsView`, a read-only view of the board store with no path to the executor, plus
-(with an archive) an `archive::ArchiveReader`, which can only read committed board versions
-by name (through `encode_name`, never a path from user input). It
-allows GET/HEAD only, checks `Host` against loopback names, the bind host, `--gallery-host`
-names and the `--gallery-url` host with the same
-`src/authority.rs` rules as MCP (one Host, u16 port, absolute-form must match), and sends a CSP
-on every response. Pages load `/gallery/app.js` and `/gallery/style.css`, so keep inline script
-and inline event handlers out of them. Raw SVG gets `SVG_CSP` (sandbox). Handlers copy what
-they need out of the board store (`svg`/`png` are `Arc`s) and build pages after releasing its
-lock. Permalinks (`/gallery/board/{name}/v/{n}`, `/png`, `/svg`) are served from the archive in
-`spawn_blocking`; their pages load no script (a version never changes). `--gallery-url` makes
-`GalleryLocation::Public`, so tool results link through it (`Gallery:` for the live board,
-`Permalink:` for the archived version just saved). It must be at path `/`: pages use
-root-relative links. Behind `tailscale serve` use a TCP loopback gallery: a TCP target passes
-the browser's Host through; a `unix:` target would be dialed by root-run tailscaled, which the
-socket's peer-uid check refuses (README "Sharing the gallery over Tailscale").
+## Decisions to keep
 
-The server negotiates both the 2025-11-25 `initialize` handshake and the 2026-07-28 stateless
-`server/discover` lifecycle; don't pin a protocol version in `get_info()`.
+Amy made these. Ask before changing one.
 
-The crate is a library (`src/lib.rs`) plus a thin CLI (`src/main.rs`, verbs in `src/cli.rs`).
-Integration tests in `tests/` drive `ScryServer` in-process over `tokio::io::duplex` and the
-real binary over stdio and over the Unix socket (`tests/serve_uds.rs`, using rmcp's
-unix-socket client, the code path kaijutsu uses). `rmcp_311` is rmcp 3.11.0 (kaijutsu's
-deployed version) pulled from its git release tag. Cargo allows only one semver-compatible
-version of a crate per source, so it can't come from crates.io beside 3.16. Keep that test
-until kaijutsu's deployed builds move on. `tests/common` has `ServeProcess` and a hand-rolled
-HTTP/1.1 client (`http_unix`/`http_tcp`) for header-level tests.
+- **No TCP listener for MCP.** "never. let someone talk us into it later"
+- **"a scry process has one namespace."** `serve` hands out clones of one
+  `ScryServer`. Never build state per request or per client. To partition, run
+  another process.
+- **Archive, don't restore.** "the gallery can view, and the mcp can recall, but we
+  don't try to bring an interpreter back exactly". Never replay cells or restore
+  Python state.
+- **Keep everything.** scry never deletes from the archive. Pruning is manual.
+- **A bare `scry-mcp` prints help and exits non-zero.** Serving takes a verb.
+- **Linux-only for now, by implementation rather than design.** "leave space for
+  macos". Keep OS-specific calls in the files `docs/porting.md` lists, behind the
+  functions those files already expose.
 
-Python never runs in the server process; pyo3's `auto-initialize` is off, so an accidental
-`Python::attach` there panics. Each notebook has its own worker
-process: the hidden `scry-mcp worker` verb (`src/worker/`). The server talks to it through the
-`Executor` trait (`src/exec/mod.rs`), implemented by `WorkerExecutor`
-(`src/exec/worker_executor.rs`). Protocol frames (`src/exec/protocol.rs`) travel on a
-socketpair passed as the worker's fd 0, which the worker moves to a private close-on-exec fd
-before Python starts, then points fd 0 at /dev/null. The worker's fds 1 and 2 are pipes the
-server reads, so cell output can't corrupt the protocol and survives a crash. Interrupts are
-`sigqueue(SIGINT, cell_id)`; the worker's own SA_SIGINFO handler (`src/worker/signals.rs`) trips
-Python's KeyboardInterrupt only for the running cell. After a grace period the server SIGKILLs
-the worker's process group. Only the task driving a cell ever signals or reaps its worker;
-`interrupt()`, client cancellation and dropped `run()` futures just notify that task. This
-keeps signals from reaching a reaped (and possibly reused) pid. Workers are forked from one long-lived thread
-(`src/exec/spawner.rs`) because PDEATHSIG follows the forking *thread*. A requester that gives up
-(shutdown, spawn timeout) drops its `Pending`: a queued job is skipped, and a child forked for
-nobody is SIGKILLed with its group, then reaped. Until a forked child is a `Worker`, `Forked`
-owns it with the spawn claim: a setup failure kills the group and reaps it (or records it
-lingering) before the claim ends, so the name is never freed while a process may remain.
+## Tools and results
 
-Integration tests that run Python must use the real binary as the worker:
-`WorkerConfig::new(env!("CARGO_BIN_EXE_scry-mcp"))` (see tests/common). In a test,
-`current_exe()` is the test harness, so executor tests belong in `tests/`, not lib unit tests.
-The exception: failure paths a real process can't produce on demand (a worker stuck in the
-kernel after SIGKILL) use `cfg(test)` hooks (`src/exec/hooks.rs`), so those tests are unit tests
-in `src/exec/worker_executor/tests.rs`, with fake workers built from
-`tests/common/fake_worker_prelude.py`.
+- `tools/list` order: `notebook_close`, `python`, `whiteboard`, `whiteboard_list`.
+- Keep `whiteboard`'s parameters and behavior; models know it. It is a cell on
+  notebook `name` through the same path as `python` (`ScryServer::execute`). `alt`
+  is embedded as `<desc>` in the SVG and as an iTXt Description chunk in the PNG.
+- `python` returns `structuredContent` matching its declared `outputSchema`
+  (`server::PythonResult`).
+- Descriptions and instructions are computed from config in `ScryServer::new`:
+  sandbox state, archive state and place, and who shares the instance
+  (`server::Instance`). Never tell a model something the config makes untrue.
+- `python` and `whiteboard` are annotated destructive and open-world whatever the
+  sandbox says, because allowed libraries can write files and use the network.
+- SVG is checked as well-formed XML before rendering, so an unescaped `&` or a `--`
+  in a comment gets a clear parse error. Entity declarations are refused in the
+  document and in embedded SVG images; usvg would expand them without a size limit.
+  `render::guarded_images` must cover every type usvg's own resolver parses as SVG.
+- `fonts/` is compiled in and loaded before system fonts, so `sans-serif` and
+  `monospace` look the same everywhere (`serif` uses the system's, if any). The
+  result says when a font is swapped or a character is in no font
+  (`render::Raster::notes`), but not when the author's list had a generic family.
+- A board record exists only once something is published to it, and its size is the
+  image's. `width` and `height` only set `WIDTH` and `HEIGHT` in the cell.
+- `src/display.rs` fits images to kaijutsu's inline budget: 5 MiB per image, 12 MiB
+  and 8 images per result. It downscales or omits, always with a note naming the
+  archived original.
+- Don't pin a protocol version in `get_info()`. The server negotiates both the
+  2025-11-25 `initialize` handshake and the 2026-07-28 `server/discover` lifecycle.
 
-A worker not reaped within `REAP_TIMEOUT` of SIGKILL *lingers*: a background task keeps waiting,
-and its notebook's name and slot stay reserved until it is reaped. `shutdown()` reports such
-notebooks as `abandoned`, never `closed`.
+## Loadouts
 
-SVGs are validated as well-formed XML before rendering, so model mistakes like
-unescaped `&` or `--` inside comments fail with a clear XML parse error rather
-than a cryptic renderer error.
+- A loadout is a directory that is also a valid Agent Skill: `SKILL.md`,
+  `loadout.toml`, optional `prelude.py` and `examples/*.py`. Built-ins are compiled
+  in with `include_str!`.
+- A new built-in needs examples and an entry in `BUILTINS`; a unit test compares
+  that list to the tree, and `tests/runtime.rs` runs every example.
+- User loadouts come from `$XDG_CONFIG_HOME/scry/loadouts` and `--loadouts DIR`.
+  They override by name (logged). A malformed one stops startup, naming the file.
+- `cli::probe_loadouts` starts one worker per loadout at startup. An unavailable
+  loadout stays listed with its reason, never hidden.
+- Under the sandbox the allowlist is `allow` plus preloaded top-level names.
+  `imports = "open"` is refused in both `LoadoutSet::status` and
+  `WorkerExecutor::check_spec`, so no caller can skip it.
+- A notebook is bound to its loadout at creation (`Executor::notebook_loadout`).
+  Naming another is an error unless `restart: true`.
+- Library-specific display belongs in a prelude (`__scry_post_cell__`,
+  `scry.register_formatter`). Rust knows nothing about matplotlib.
 
-The sandbox is on by default and off with `--no-sandbox`. It is advisory: it prevents mistakes
-but is not a security measure. Use virtual machines or containers for real isolation. It
-replaces the notebook namespace's `__import__` with an allowlist check that delegates to the
-real importer, and stubs out open/exec/eval/compile/input/breakpoint. Nothing process-wide is
-touched, so libraries import normally. The tool description and server instructions state the
-posture, computed from config, and `python`/`whiteboard` are annotated destructive and
-open-world whatever the sandbox says (it is advisory: allowed libraries can write files and
-reach the network). Cells get `--exec-timeout` seconds (default 30;
-`python` may pass `timeout_s` up to 3600) before SIGINT. `--max-workers` (default 16) caps
-notebooks; `notebook_close` frees a slot (`Executor::drop_notebook` returns `Dropped`; a
-lingering worker keeps the slot, and the result says so).
+## Workers
 
+- Python never runs in the server process. pyo3's `auto-initialize` is off, so a
+  stray `Python::attach` there panics. Each notebook has its own `scry-mcp worker`.
+- Protocol frames travel on a socketpair passed as fd 0. The worker moves it to a
+  private close-on-exec fd before Python starts, then points fd 0 at /dev/null. Fds
+  1 and 2 are pipes the server reads, so cell output can't corrupt the protocol and
+  survives a crash.
+- Interrupts are `sigqueue(SIGINT, cell_id)`. The worker's own SA_SIGINFO handler
+  (`src/worker/signals.rs`) raises KeyboardInterrupt only for the running cell.
+  After a grace period the server SIGKILLs the process group.
+- Only the task driving a cell signals or reaps its worker. `interrupt()`, client
+  cancellation and dropped `run()` futures notify that task. This keeps signals from
+  reaching a reaped, possibly reused pid.
+- Workers are forked from one long-lived thread (`src/exec/spawner.rs`) because
+  PDEATHSIG follows the forking *thread*. A requester that gives up drops its
+  `Pending`: a queued job is skipped, and a child forked for nobody is killed with
+  its group and reaped. Until a child is a `Worker`, `Forked` owns it with the spawn
+  claim, so a setup failure never frees the name while a process may remain.
+- A worker not reaped within `REAP_TIMEOUT` of SIGKILL *lingers*: a background task
+  keeps waiting, and its name and slot stay reserved. `shutdown()` reports it as
+  `abandoned`, never `closed`. `Executor::drop_notebook` returns `Dropped`, and the
+  `notebook_close` result says when a slot is still taken.
+- The sandbox replaces the namespace's `__import__` with an allowlist check that
+  calls the real importer, and stubs out open/exec/eval/compile/input/breakpoint.
+  Touch nothing process-wide, so libraries keep importing normally. It is advisory.
 
-Linux-only for now, by implementation rather than by design (Amy: "leave space for macos").
-OS-specific calls live in the files `docs/porting.md` lists; keep new ones there, behind the
-functions those files already expose.
+## Cell calls, leases and dropped requests
+
+- Cell calls hold a per-notebook lease (`server::BoardOps`, holders counted under
+  its mutex) from binding and creation through publishing and the cell log append.
+  The lease moves into each blocking archive write (`server::archive_write`) and
+  comes back when it's done, so a dropped call can't release its notebook mid-write.
+- Once a cell is numbered, `ScryServer::run_numbered` runs in its own task (tracked
+  by `in_flight`) that owns the lease. Dropping the call fires its `stop` token,
+  which cancels the cell like a client cancellation. The task still publishes what
+  it saved and logs the cell. Stopping a worker for `notebook_close` or
+  `restart: true` works the same way (`drop_notebook_for`), so the reason for the
+  next namespace is always recorded.
+- Every post-execution response goes through `CellReport`, and every response for a
+  numbered cell goes through `ScryServer::conclude`, which logs it.
+- Namespaces are executor state (`Executor::namespace`: a process-unique id, restart
+  reason, first delivered cell), not part of one `RunOutput`. A change seen only by a
+  cancelled call (the server `settle`s it before logging) is reported by the next
+  answered call. `NotebookState::told` tracks what the model knows. A notice counts
+  as told only when `execute` hands its result to a live, uncancelled request
+  (`Ack`, committed under the lease), not when the cell finishes.
+
+## Archive
+
+- `--state-dir`; `serve` defaults to `$XDG_STATE_HOME/scry/<socket-stem>-<hash8>`,
+  `stdio` to none. The directory gets the socket path rules
+  (`socket::open_private_dir`) and an flock on `STATE/lock`.
+- Order: save the version, publish it in memory, then append the cell entry. A
+  failed write fails the tool call and says what wasn't saved.
+- Older versions recorded the canvas as the board's size. Anything that shows a size
+  from `VersionMeta` must call `take_image_size` first.
+- Files are temp + fsync + rename + directory fsync, with a version's JSON last
+  because it commits the version. Cell entries are one `O_APPEND` write plus
+  `fdatasync`.
+- Names go on disk through `archive::encode_name` (injective). The real name is in
+  the metadata. Outputs are `notebooks/<enc>/outputs/<cell>-<k>.<ext>`.
+- Every cell gets an id `<notebook>#<n>` (the `Cell:` line and
+  `_meta["scry/cell"]`), continuing from the log after a restart.
+- The flock belongs to the open file description, and a forked child holds a copy
+  until exec. In-process tests that reopen an archive retry briefly
+  (`tests/archive.rs::reopen`).
+- `--output-dir` is a hidden flag that errors with directions.
+
+## MCP over the Unix socket
+
+- `serve` runs rmcp's `StreamableHttpService` stateless with JSON responses.
+- `mcp_http::request_guard` applies our Host and Origin rules before rmcp: any
+  Origin gets 403, exactly one loopback Host is required, and an absolute-form
+  authority must match it. rmcp's own checks let repeated Hosts, `localhost:abc` and
+  foreign absolute-form targets through (see the canary in `tests/serve_uds.rs`).
+- `src/socket.rs` holds the rules shared with `unix:` galleries. The module comment
+  lists them all, and `docs/serving.md` explains them. In short:
+  - The path is walked from `/` with `O_PATH|O_NOFOLLOW`: no symlinks, no `..`.
+    Every ancestor is root- or euid-owned and not group/world-writable unless
+    sticky. The parent is ours, and created 0700 if missing.
+  - After that, everything goes through the directory fd (`*at` calls; bind and
+    connect via `/proc/self/fd/N/NAME`). The given path must fit `sockaddr_un`,
+    checked before anything is created.
+  - `PATH.lock` stays flocked for the process lifetime, which makes
+    check-unlink-bind race-free. A live socket means refuse to start, a stale one is
+    replaced, and a non-socket is never touched.
+  - The socket is 0600, and a peer whose `SO_PEERCRED` uid isn't our euid gets 403.
+  - `SocketGuard` is armed right after bind, from an `fstatat` that needs no new fd.
+    The socket is unlinked only if it is still our inode.
+
+## Listeners and shutdown
+
+- Both listeners run on `src/http_serve.rs`, not `axum::serve`. Every connection
+  task lives in a `JoinSet`, so `stop()` really closes keep-alive and SSE
+  connections, and `Drop` aborts them.
+- Both verbs stop through `cli::Runtime::shutdown` on success, error and signals: the
+  gallery and `Executor::shutdown` concurrently, then in-flight tool calls. Keep them
+  concurrent so Python doesn't wait out the gallery's grace. Keep `?` out of the span
+  between `Runtime::start` and it.
+
+## Gallery
+
+- `--gallery tcp:HOST:PORT|unix:PATH` has its own listener, router and
+  `GalleryLimits` (connections, SSE streams, header timeout). Its state is
+  `board::BoardsView`, read-only with no path to the executor, plus an
+  `archive::ArchiveReader` that reads committed versions by name through
+  `encode_name`, never a path from user input.
+- GET and HEAD only. `Host` is checked with the same `src/authority.rs` rules as MCP,
+  against loopback names, the bind host, `--gallery-host` and the `--gallery-url`
+  host.
+- Every response has a CSP. Pages load `/gallery/app.js` and `/gallery/style.css`, so
+  keep inline script and inline event handlers out. Raw SVG gets `SVG_CSP`
+  (sandboxed).
+- Copy what a handler needs out of the board store (`svg` and `png` are `Arc`s) and
+  build the page after releasing its lock.
+- Permalinks (`/gallery/board/{name}/v/{n}`, plus `/png` and `/svg`) come from the
+  archive in `spawn_blocking`. Their pages load no script, since a version never
+  changes.
+- `--gallery-url` makes `GalleryLocation::Public`, so tool results link through it.
+  It must be at path `/`, because pages use root-relative links. Behind `tailscale
+  serve` use a TCP loopback gallery: root-run tailscaled would fail the `unix:`
+  socket's peer-uid check (`docs/gallery.md`).

@@ -1332,3 +1332,33 @@ async fn stdio_without_an_archive_has_no_permalink() {
         .await
         .expect("timed out");
 }
+
+/// A version whose metadata records a canvas rather than its image's size
+/// (older versions of scry did): its page says the image's.
+#[tokio::test]
+async fn a_permalink_shows_the_images_size() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = private_dir();
+    let (archive, _) = Archive::open(&tmp.path().join("state")).unwrap();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"/>"#;
+    archive
+        .save_board_version(&NewVersion {
+            board: "demo board",
+            svg,
+            png: &scry_mcp::render::rasterize(svg).unwrap().png,
+            alt: "",
+            width: 800,
+            height: 600,
+            board_created_at: Utc::now(),
+            published_at: Utc::now(),
+            notebook: "demo board",
+            cell: 1,
+        })
+        .unwrap();
+    let (_g, addr) = archived_gallery(&archive).await;
+    let page = get(&addr, "/gallery/board/demo%20board/v/1", "localhost").await;
+    assert_eq!(page.status, 200, "{}", page.text());
+    let body = page.text();
+    assert!(body.contains("200x100"), "{body}");
+    assert!(!body.contains("800x600"), "{body}");
+}

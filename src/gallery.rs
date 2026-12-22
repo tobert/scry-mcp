@@ -956,10 +956,17 @@ async fn version_page(
     State(state): State<GalleryState>,
     Path((name, version)): Path<(String, String)>,
 ) -> Response {
-    let (meta, svg) = match archived_version(&state, name, &version, VersionPart::Svg).await {
-        Ok(found) => found,
+    let (mut meta, svg) =
+        match archived_version(&state, name.clone(), &version, VersionPart::Svg).await {
+            Ok(found) => found,
+            Err(response) => return response,
+        };
+    match archived_version(&state, name, &version, VersionPart::Png).await {
+        Ok((_, png)) => meta.take_image_size(&png),
+        // Pruned by hand: the page still shows what is left.
+        Err(response) if response.status() == StatusCode::NOT_FOUND => {}
         Err(response) => return response,
-    };
+    }
     let name_html = html_escape(&meta.board);
     let name_url = url_encode(&meta.board);
     let v = meta.version;

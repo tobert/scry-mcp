@@ -39,6 +39,7 @@ use rmcp::service::RequestContext;
 use rmcp::{RoleServer, ServerHandler};
 use rmcp::{tool, tool_handler, tool_router};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -52,9 +53,10 @@ pub struct WhiteboardParams {
     /// Python code to execute. Replaced in the published schema by one that
     /// names the default loadout's preloads.
     pub code: String,
-    /// Board width in pixels (default 800)
+    /// WIDTH in the cell, in pixels (default 800). The board takes the
+    /// SVG's own size.
     pub width: Option<u32>,
-    /// Board height in pixels (default 600)
+    /// HEIGHT in the cell, in pixels (default 600)
     pub height: Option<u32>,
     /// Optional alt text describing the visual. Embedded as <desc> in the SVG
     /// and as an iTXt Description chunk in the PNG. Surfaced last in the tool
@@ -521,8 +523,9 @@ struct CellCall {
     loadout: Option<String>,
     restart: bool,
     timeout: Duration,
-    /// `whiteboard`'s board size (also `WIDTH`/`HEIGHT` in the cell).
-    size: Option<(u32, u32)>,
+    /// `whiteboard`'s canvas: `WIDTH`/`HEIGHT` in the cell. The board's size
+    /// is the published image's, whatever these are.
+    canvas: Option<(u32, u32)>,
     alt: String,
 }
 
@@ -614,7 +617,7 @@ impl ScryServer {
                          A new board uses the default loadout ({default}); preimported: \
                          {preimported}. A board first used by `python` keeps that notebook's \
                          loadout.\n\
-                         WIDTH and HEIGHT are preset to board dimensions.\n\
+                         WIDTH and HEIGHT are preset to `width` and `height`.\n\
                          What else can be imported depends on the loadout and the server's \
                          sandbox setting, stated in the tool description."
                     ),
@@ -947,37 +950,12 @@ impl ScryServer {
         self.in_flight.clone()
     }
 
-    /// Make sure board `name` has a record. Returns whether this call made
-    /// it.
-    async fn ensure_board(&self, name: &str, w: u32, h: u32) -> bool {
-        let mut boards = self.state.boards.write().await;
-        if boards.contains_key(name) {
-            return false;
-        }
-        let now = Utc::now();
-        boards.insert(
-            name.to_string(),
-            Board {
-                name: name.to_string(),
-                width: w,
-                height: h,
-                svg: Arc::from(""),
-                png: Arc::from(&[][..]),
-                alt: String::new(),
-                created_at: now,
-                updated_at: now,
-                version: 0,
-                history: Vec::new(),
-            },
-        );
-        true
-    }
-
     /// Make `rendered` the board's current image, pushing the old one to
-    /// history. Called under the board's operation lock, after
-    /// [`Self::ensure_board`], so the record exists. `saved` is the
-    /// archived version, if there is an archive; otherwise versions are
-    /// numbered in memory. Returns the version number.
+    /// history; the first publish creates the board (there is no board
+    /// record until then). Called under the board's operation lock. `saved`
+    /// is the archived version, if there is an archive; otherwise versions
+    /// are numbered in memory. Returns the version number and whether this
+    /// created the board.
     async fn publish(
         &self,
         name: &str,
@@ -986,33 +964,46 @@ impl ScryServer {
         (w, h): (u32, u32),
         saved: Option<&SavedVersion>,
         at: chrono::DateTime<Utc>,
-    ) -> u64 {
+    ) -> (u64, bool) {
         const MAX_HISTORY: usize = crate::archive::MEMORY_HISTORY;
         let mut boards = self.state.boards.write().await;
-        let board = boards
-            .get_mut(name)
-            .expect("the board record is created before publishing, under the same lock");
-        if !board.svg.is_empty() {
-            if board.history.len() >= MAX_HISTORY {
-                board.history.remove(0);
+        let (board, created) = match boards.entry(name.to_string()) {
+            Entry::Vacant(slot) => {
+                let board = slot.insert(Board {
+                    name: name.to_string(),
+                    width: w,
+                    height: h,
+                    svg: rendered.svg.clone(),
+                    png: rendered.png.clone(),
+                    alt: alt.to_string(),
+                    created_at: at,
+                    updated_at: at,
+                    version: 0,
+                    history: Vec::new(),
+                });
+                (board, true)
             }
-            let old = Snapshot {
-                svg: std::mem::replace(&mut board.svg, Arc::from("")),
-                png: std::mem::replace(&mut board.png, Arc::from(&[][..])),
-                alt: std::mem::take(&mut board.alt),
-                timestamp: board.updated_at,
-                version: board.version,
-            };
-            board.history.push(old);
-        }
-        board.svg = rendered.svg.clone();
-        board.png = rendered.png.clone();
-        board.alt = alt.to_string();
-        board.width = w;
-        board.height = h;
-        board.updated_at = at;
+            Entry::Occupied(slot) => {
+                let board = slot.into_mut();
+                if board.history.len() >= MAX_HISTORY {
+                    board.history.remove(0);
+                }
+                let old = Snapshot {
+                    svg: std::mem::replace(&mut board.svg, rendered.svg.clone()),
+                    png: std::mem::replace(&mut board.png, rendered.png.clone()),
+                    alt: std::mem::replace(&mut board.alt, alt.to_string()),
+                    timestamp: board.updated_at,
+                    version: board.version,
+                };
+                board.history.push(old);
+                board.width = w;
+                board.height = h;
+                board.updated_at = at;
+                (board, false)
+            }
+        };
         board.version = saved.map_or(board.version + 1, |s| s.version);
-        board.version
+        (board.version, created)
     }
 
     /// Durably save `rendered` as the next version of board `name`, if this
@@ -1039,8 +1030,9 @@ impl ScryServer {
             .read()
             .await
             .get(name)
-            .map(|b| b.created_at)
-            .expect("the board record is created before publishing, under the same lock");
+            // A board's first version: [`Self::publish`] creates it with
+            // the same `at`, under the same lock.
+            .map_or(at, |b| b.created_at);
         let (name, svg, png, alt) = (
             name.to_string(),
             rendered.svg.clone(),
@@ -1281,10 +1273,6 @@ impl ScryServer {
         } else if tool == Tool::Python {
             lead.push(format!("Loadout: {loadout}"));
         }
-        let new_record = match call.size {
-            Some((w, h)) => self.ensure_board(&name, w, h).await,
-            None => false,
-        };
         if let Some(hook) = &self.options.hook {
             hook(HookPoint::Created, &name, &call.code).await;
         }
@@ -1305,7 +1293,6 @@ impl ScryServer {
             call,
             loadout,
             lead,
-            new_record,
             lease: board_op,
             ct: ct.clone(),
             stop,
@@ -1343,7 +1330,6 @@ impl ScryServer {
             call,
             loadout,
             lead,
-            new_record,
             lease: board_op,
             ct,
             stop,
@@ -1383,7 +1369,7 @@ impl ScryServer {
 
         let hook_code = self.options.hook.as_ref().map(|_| call.code.clone());
         let mut request = RunRequest::new(call.code, call.timeout).with_label(&cell_id);
-        if let Some((w, h)) = call.size {
+        if let Some((w, h)) = call.canvas {
             request = request.with_global("WIDTH", w).with_global("HEIGHT", h);
         }
         // A client cancellation (or a dropped call) drops the run, which
@@ -1480,8 +1466,6 @@ impl ScryServer {
             let target = BoardTarget {
                 name: &name,
                 alt: &call.alt,
-                size: call.size,
-                new_record,
                 cell,
                 hook_code: hook_code.as_deref(),
             };
@@ -1506,6 +1490,7 @@ impl ScryServer {
                         board: name.clone(),
                         version: p.version,
                     });
+                    notices.extend(p.rendered.notes.iter().cloned());
                     published = Some(p);
                 }
                 Err(BoardFailure::Svg(msg)) => {
@@ -1618,7 +1603,7 @@ impl ScryServer {
         let name = target.name;
         // Validation, <desc>, rasterizing and PNG metadata are CPU-bound:
         // off the async threads. (resvg has no complexity budget of its own;
-        // the 8192px cap bounds the pixmap, not the work. See README.)
+        // the 8192px cap bounds the pixmap, not the work. See docs/notebooks.md.)
         let rendered = {
             let alt = target.alt.to_string();
             tokio::task::spawn_blocking(move || render_board(svg, &alt)).await
@@ -1633,18 +1618,8 @@ impl ScryServer {
                 );
             }
         };
-        let (pw, ph) = image::ImageReader::with_format(
-            std::io::Cursor::new(&rendered.png[..]),
-            image::ImageFormat::Png,
-        )
-        .into_dimensions()
-        .expect("our own renderer writes valid PNG");
-        // `whiteboard` names the board size; `python` boards take the
-        // SVG's own.
-        let (size, new_record) = match target.size {
-            Some(s) => (s, target.new_record),
-            None => ((pw, ph), self.ensure_board(name, pw, ph).await),
-        };
+        let size = display::image_dimensions(&rendered.png, "image/png")
+            .expect("our own renderer writes valid PNG");
         if let (Some(hook), Some(code)) = (&self.options.hook, target.hook_code) {
             hook(HookPoint::BeforePublish, name, code).await;
         }
@@ -1679,10 +1654,10 @@ impl ScryServer {
         if let (Some(hook), Some(code)) = (&self.options.hook, target.hook_code) {
             hook(HookPoint::Archived, name, code).await;
         }
-        let version = self
+        let (version, created) = self
             .publish(name, &rendered, target.alt, size, saved.as_ref(), at)
             .await;
-        let event_type = if new_record {
+        let event_type = if created {
             BoardEventType::Created
         } else {
             BoardEventType::Updated
@@ -1693,7 +1668,7 @@ impl ScryServer {
         });
         let image = Output::board_png(
             rendered.png.to_vec(),
-            (pw, ph),
+            size,
             saved.as_ref().map(|s| s.png.clone()),
         );
         (
@@ -1826,7 +1801,7 @@ impl ScryServer {
             loadout: None,
             restart: false,
             timeout: self.options.exec_timeout,
-            size: Some((w, h)),
+            canvas: Some((w, h)),
             alt,
         };
         Ok(self.execute(call, &context.ct).await)
@@ -1861,7 +1836,7 @@ impl ScryServer {
             loadout: params.loadout,
             restart: params.restart.unwrap_or(false),
             timeout,
-            size: None,
+            canvas: None,
             alt: String::new(),
         };
         Ok(self.execute(call, &context.ct).await)
@@ -2087,8 +2062,6 @@ struct Numbered {
     loadout: String,
     /// Lines for the start of the result (loadout, restart).
     lead: Vec<String>,
-    /// This call created the board record.
-    new_record: bool,
     /// The call's lease on the notebook.
     lease: BoardOpGuard,
     /// The client's cancellation of the call.
@@ -2101,10 +2074,6 @@ struct Numbered {
 struct BoardTarget<'a> {
     name: &'a str,
     alt: &'a str,
-    /// `whiteboard`'s declared size; `None` takes the SVG's.
-    size: Option<(u32, u32)>,
-    /// This call created the board record.
-    new_record: bool,
     cell: u64,
     hook_code: Option<&'a str>,
 }
@@ -2215,6 +2184,8 @@ fn snippet(s: &str, max: usize) -> String {
 struct Rendered {
     svg: Arc<str>,
     png: Arc<[u8]>,
+    /// What was drawn differently than asked, for the model.
+    notes: Vec<String>,
 }
 
 /// Validate, add alt text, and rasterize. Blocking; errors are the text for
@@ -2229,7 +2200,8 @@ fn render_board(svg: String, alt: &str) -> Result<Rendered, String> {
     } else {
         render::inject_svg_desc(&svg, alt).map_err(|e| e.to_string())?
     };
-    let png = render::svg_to_png(&svg).map_err(|e| format!("SVG render failed: {e}"))?;
+    let render::Raster { png, notes } =
+        render::rasterize(&svg).map_err(|e| format!("SVG render failed: {e}"))?;
     let png = if alt.is_empty() {
         png
     } else {
@@ -2238,6 +2210,7 @@ fn render_board(svg: String, alt: &str) -> Result<Rendered, String> {
     Ok(Rendered {
         svg: Arc::from(svg),
         png: Arc::from(png),
+        notes,
     })
 }
 
@@ -2601,7 +2574,7 @@ mod tests {
             loadout: None,
             restart: false,
             timeout: Duration::from_secs(30),
-            size: Some((4, 4)),
+            canvas: Some((4, 4)),
             alt: String::new(),
         }
     }
@@ -3047,7 +3020,7 @@ mod tests {
             loadout: None,
             restart,
             timeout: Duration::from_secs(30),
-            size: None,
+            canvas: None,
             alt: String::new(),
         };
         for restart in [false, true] {
@@ -3122,7 +3095,7 @@ mod tests {
             "the metadata is in place"
         );
         let board = server.state.boards.read().await.get("b").map(|b| b.version);
-        assert_eq!(board, Some(0), "not published: the save didn't complete");
+        assert_eq!(board, None, "not published: the save didn't complete");
     }
 
     async fn futures_poll_once<F: std::future::Future + Unpin>(f: &mut F) -> Option<F::Output> {

@@ -17,7 +17,8 @@ pub struct Snapshot {
     pub version: u64,
 }
 
-/// A board. `svg` and `png` are shared so readers (the gallery,
+/// A board: it exists once something has been published to it, and `width`
+/// and `height` are its image's. `svg` and `png` are shared so readers (the gallery,
 /// `whiteboard_list`) copy them out of the store's lock in O(1) and do any
 /// heavy work after releasing it.
 pub struct Board {
@@ -29,8 +30,8 @@ pub struct Board {
     pub alt: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    /// The current image's version: 1 for the first published, 0 while
-    /// nothing has been. With an archive, its number on disk.
+    /// The current image's version: 1 for the first published. With an
+    /// archive, its number on disk.
     pub version: u64,
     pub history: Vec<Snapshot>,
 }

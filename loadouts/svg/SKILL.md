@@ -20,10 +20,12 @@ sandbox on, these are also the only modules `import` accepts.
 ## How to use it
 
 - `svg(markup)` publishes the board. Call it once per cell, at the end;
-  the last call wins. A cell that doesn't call it leaves the board as it was.
+  the last call wins. A cell that doesn't call it, or that raises
+  an error, leaves the board as it was.
 - Set `width` and `height` on the root `<svg>` element and include
   `xmlns="http://www.w3.org/2000/svg"`. Through the `whiteboard` tool,
-  `WIDTH` and `HEIGHT` hold the board size.
+  `WIDTH` and `HEIGHT` hold the size asked for; use them
+  for the root element, since the board takes the SVG's own size.
 - Escape text you put in markup: `&` must be `&amp;`, `<` must be `&lt;`.
   `--` is not allowed inside `<!-- comments -->`. Malformed XML is
   rejected with the parser's line and column.
@@ -31,8 +33,10 @@ sandbox on, these are also the only modules `import` accepts.
   once (a palette, a `rect()` function) and reuse them.
 - `display(obj)` and a bare expression on the last line show values as
   text, which is handy for checking coordinates before drawing.
-- Text renders with the system's fonts; generic families (`sans-serif`,
-  `monospace`) are the safe choice.
+- DejaVu Sans and DejaVu Sans Mono are built in, and installed fonts work by
+  name; generic families (`sans-serif`, `monospace`) are the safe choice. End a list
+  with one (`Menlo, monospace`) to choose the fallback; otherwise, if a named
+  font isn't installed, scry draws with a similar one and says so in the result.
 
 ## Patterns
 

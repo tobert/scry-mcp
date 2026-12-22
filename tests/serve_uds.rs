@@ -270,6 +270,13 @@ async fn clients_of_one_socket_share_one_namespace() {
         c.cancel().await.expect("cancel");
 
         // Boards are shared as well as Python state.
+        let svg = r#"svg('<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"/>')"#;
+        let drawn = to_json(
+            &a.call_tool(whiteboard_call("shared", svg))
+                .await
+                .expect("A draws"),
+        );
+        assert!(!is_error(&drawn), "{drawn}");
         let list = to_json(
             &b.call_tool(rmcp::model::CallToolRequestParams::new("whiteboard_list"))
                 .await
