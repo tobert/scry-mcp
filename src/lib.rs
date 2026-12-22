@@ -22,6 +22,7 @@ pub mod error;
 pub mod exec;
 pub mod gallery;
 pub mod http_serve;
+pub mod inspect;
 pub mod loadout;
 pub mod mcp_http;
 pub mod render;

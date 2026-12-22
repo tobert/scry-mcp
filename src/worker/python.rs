@@ -8,7 +8,8 @@
 use super::signals;
 use crate::exec::SANDBOX_BLOCKED_BUILTINS;
 use crate::exec::protocol::{CellError, CellResult, DisplayItem, DisplayKind, MimeData};
-use pyo3::exceptions::PyKeyboardInterrupt;
+use crate::inspect;
+use pyo3::exceptions::{PyKeyboardInterrupt, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyModule, PyString, PyTuple};
 use std::ffi::CString;
@@ -30,6 +31,51 @@ pub struct Setup<'a> {
 pub struct Notebook {
     globals: Py<PyDict>,
     support: Py<PyModule>,
+}
+
+/// `scry.measure`: (width, height, ascent). The first call in a worker loads
+/// the system's fonts.
+#[pyfunction]
+fn _measure(
+    py: Python<'_>,
+    text: &str,
+    size: f32,
+    font: &str,
+    weight: &str,
+) -> PyResult<(f32, f32, f32)> {
+    let m = py
+        .detach(|| inspect::measure(text, size, font, weight))
+        .map_err(PyValueError::new_err)?;
+    Ok((m.width, m.height, m.ascent))
+}
+
+/// `scry.inspect`: one dict per drawn element.
+#[pyfunction]
+fn _inspect<'py>(py: Python<'py>, markup: &str) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    py.detach(|| inspect::inspect(markup))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?
+        .into_iter()
+        .map(|item| {
+            let d = PyDict::new(py);
+            d.set_item("kind", item.kind)?;
+            if !item.id.is_empty() {
+                d.set_item("id", item.id)?;
+            }
+            if let Some(text) = item.text {
+                d.set_item("text", text)?;
+            }
+            // As f64s rounded again: f32's 0.1 is 0.10000000149 in Python.
+            for (key, v) in [
+                ("x", item.x),
+                ("y", item.y),
+                ("width", item.width),
+                ("height", item.height),
+            ] {
+                d.set_item(key, (f64::from(v) * 100.0).round() / 100.0)?;
+            }
+            Ok(d)
+        })
+        .collect()
 }
 
 /// Process-wide interpreter setup, once, right after `Python::initialize`.
@@ -69,6 +115,10 @@ pub fn create_notebook(py: Python<'_>, setup: &Setup<'_>) -> Result<Notebook, St
     let code = CString::new(SUPPORT_PY).expect("support.py has no NUL bytes");
     let support = PyModule::from_code(py, &code, c"scry_support.py", c"scry_support")
         .map_err(|e| fail("loading scry's support module", e))?;
+    support
+        .add_function(wrap_pyfunction!(_measure, &support).map_err(|e| fail("adding measure", e))?)
+        .and_then(|()| support.add_function(wrap_pyfunction!(_inspect, &support)?))
+        .map_err(|e| fail("adding scry's drawing functions", e))?;
     let globals = PyDict::new(py);
     let builtins = match (setup.sandbox, setup.allow) {
         (true, Some(allow)) => support

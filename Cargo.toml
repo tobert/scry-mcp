@@ -18,6 +18,8 @@ rmcp = { version = "3.16", features = ["server", "macros", "transport-io", "sche
 pyo3 = "0.30"
 resvg = "0.51"
 usvg = "0.51"
+# usvg's font reader, for choosing fallback fonts. Keep at usvg's version.
+skrifa = "0.50"
 tiny-skia = "0.12"
 roxmltree = "0.21"
 crc32fast = "1"

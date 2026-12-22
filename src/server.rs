@@ -771,7 +771,9 @@ impl ScryServer {
 
         let instructions = format!(
             "Scry is a whiteboard: `whiteboard_write` runs Python that calls svg(markup) and \
-             returns the rendered PNG; write again to revise. `whiteboard_view`, \
+             returns the rendered PNG; write again to revise. In a cell, scry.measure(text, size) \
+             gives the width, height and ascent text will have, and scry.inspect(markup) every \
+             drawn element's box. `whiteboard_view`, \
              `whiteboard_list` and `whiteboard_delete` look after boards.\n\
              `python` runs a cell in a named, persistent namespace with its own worker process \
              (a board is the notebook of the same name). The last expression is shown, \

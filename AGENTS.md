@@ -49,6 +49,7 @@ cargo clippy --all-targets
 | `src/exec/` | `Executor` trait, worker processes, protocol frames, spawner thread |
 | `src/worker/` | The hidden `worker` verb: Python, signals, `support.py` |
 | `src/render.rs`, `src/display.rs` | SVG checks and rendering; output handling and image budget |
+| `src/inspect.rs` | Boxes behind `scry.measure` and `scry.inspect`; the fit check |
 | `src/board.rs`, `src/archive.rs` | Board store; on-disk archive |
 | `src/gallery.rs`, `src/mcp_http.rs`, `src/http_serve.rs` | Gallery; MCP over HTTP; the accept loop both use |
 | `src/socket.rs`, `src/authority.rs` | Socket path rules; `Host` rules |
@@ -101,6 +102,11 @@ Amy made these. Ask before changing one.
   `monospace` look the same everywhere (`serif` uses the system's, if any). The
   result says when a font is swapped or a character is in no font
   (`render::Raster::notes`), but not when the author's list had a generic family.
+- `scry.measure`, `scry.inspect` and the fit check share `render::parse`, so they
+  agree with what is drawn. They run in the worker, where fonts load on first use.
+  Expose capabilities to Python, not usvg's types.
+- A wrong fit note costs more than a missed one. When changing `inspect::check`,
+  add to `ordinary_drawings_get_no_notes` and try it on real SVG files.
 - A board record exists only once something is published to it, and its size is the
   image's. `width` and `height` only set `WIDTH` and `HEIGHT` in the cell.
 - `whiteboard_delete` takes the notebook's lease, and the marker write and the
