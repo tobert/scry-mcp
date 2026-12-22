@@ -405,6 +405,10 @@ fn guarded_images(refused: Arc<AtomicBool>) -> usvg::ImageHrefResolver<'static> 
         // usvg goes by the content.
         resolve_string: Box::new(move |href, options, resolvers| {
             let path = options.get_abs_path(std::path::Path::new(href));
+            // Not a device or a pipe, which may never end.
+            if !std::fs::metadata(&path).ok()?.is_file() {
+                return None;
+            }
             let data = std::fs::read(path).ok()?;
             check_file("text/plain", &data)
                 .then(|| load_file("text/plain", Arc::new(data), options, resolvers))?
@@ -1079,6 +1083,19 @@ mod tests {
                 Some("alt words")
             );
         }
+    }
+
+    /// An endless or blocking file must not hang the render or fill memory.
+    #[test]
+    fn image_hrefs_must_be_regular_files() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="9" height="9"><image width="9" height="9" xlink:href="/dev/zero"/></svg>"#;
+        let (sent, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sent.send(rasterize(svg).is_ok()));
+        assert_eq!(
+            done.recv_timeout(std::time::Duration::from_millis(500)),
+            Ok(true),
+            "drawn without the image"
+        );
     }
 
     #[test]

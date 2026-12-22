@@ -50,9 +50,9 @@ pub struct Size {
 /// From one line's baseline to the next, in font sizes.
 const LINE_HEIGHT: f32 = 1.2;
 
-/// Every element that is drawn, in drawing order, a group before its
-/// contents. Boxes leave out strokes. Text boxes are the font's line box, as
-/// wide as the text advances.
+/// Every element that shows, in drawing order, a group before its contents.
+/// Boxes leave out strokes and are not cut by clip paths or masks. Text boxes
+/// are the font's line box, as wide as the text advances.
 pub fn inspect(svg: &str) -> Result<Vec<Item>, ScryError> {
     let (tree, _) = render::parse(svg)?;
     let mut items = Vec::new();
@@ -60,18 +60,35 @@ pub fn inspect(svg: &str) -> Result<Vec<Item>, ScryError> {
     Ok(items)
 }
 
+fn shows(fill: Option<&usvg::Fill>, stroke: Option<&usvg::Stroke>) -> bool {
+    fill.is_some_and(|f| f.opacity().get() > 0.0) || stroke.is_some_and(|s| s.opacity().get() > 0.0)
+}
+
+fn path_shows(path: &usvg::Path) -> bool {
+    path.is_visible() && shows(path.fill(), path.stroke())
+}
+
+fn text_shows(text: &usvg::Text) -> bool {
+    let mut spans = text.chunks().iter().flat_map(|c| c.spans());
+    spans.any(|s| s.is_visible() && shows(s.fill(), s.stroke()))
+}
+
 fn collect(group: &usvg::Group, items: &mut Vec<Item>) {
+    if group.opacity().get() == 0.0 {
+        return;
+    }
     for node in group.children() {
         match node {
             Node::Group(g) => {
-                if !g.id().is_empty()
+                if g.opacity().get() > 0.0
+                    && !g.id().is_empty()
                     && let Some(at) = g.abs_bounding_box()
                 {
                     items.push(Item::new("group", g.id(), None, at));
                 }
                 collect(g, items);
             }
-            Node::Path(p) if p.is_visible() => {
+            Node::Path(p) if path_shows(p) => {
                 if let Some(at) = node.abs_bounding_box() {
                     items.push(Item::new("shape", p.id(), None, at));
                 }
@@ -80,12 +97,13 @@ fn collect(group: &usvg::Group, items: &mut Vec<Item>) {
             Node::Image(i) => {
                 items.push(Item::new("image", i.id(), None, i.abs_bounding_box()));
             }
-            Node::Text(t) => items.push(Item::new(
+            Node::Text(t) if text_shows(t) => items.push(Item::new(
                 "text",
                 t.id(),
                 Some(text_of(t)),
                 t.abs_bounding_box(),
             )),
+            Node::Text(_) => {}
         }
     }
 }
@@ -113,7 +131,7 @@ pub fn measure(text: &str, size: f32, font: &str, weight: &str) -> Result<Size, 
         (c.is_control() && !matches!(c, '\n' | '\t')) || matches!(c, '\u{fffe}' | '\u{ffff}')
     }) {
         return Err(format!(
-            "SVG text can't hold the control character U+{:04X}",
+            "text and font names can't hold the control character U+{:04X}",
             u32::from(c)
         ));
     }
@@ -168,6 +186,8 @@ struct Label {
     square: bool,
     /// Placed in one piece, not in parts that may be far apart.
     whole: bool,
+    /// In one piece, or in lines that start at the same x.
+    column: bool,
     /// How many of the shapes found were drawn before it.
     behind: usize,
 }
@@ -180,42 +200,50 @@ pub(crate) fn check(tree: &usvg::Tree) -> Vec<String> {
     find_labels(tree.root(), &mut labels, &mut shapes);
     let (w, h) = (tree.size().width(), tree.size().height());
 
-    let mut notes = Vec::new();
+    // Counted, but only written out while there is room.
+    let (mut notes, mut found) = (Vec::new(), 0);
+    let mut add = |note: &dyn Fn() -> String| {
+        found += 1;
+        if notes.len() < MAX_NOTES {
+            notes.push(note());
+        }
+    };
     let mut inside = Vec::new();
     for label in labels {
         match past_canvas(&label, w, h) {
-            Some(note) => notes.push(note),
+            Some(note) => add(&|| note.clone()),
             None => inside.push(label),
         }
     }
     inside.truncate(MAX_LABELS);
     // The canvas edges are already checked against a full-size background.
     let background = |s: &Rect| s.width() >= w * 0.98 && s.height() >= h * 0.98;
-    notes.extend(inside.iter().filter_map(|l| {
-        let behind = shapes[..l.behind].iter().filter(|s| !background(s));
-        past_shape(l, behind)
-    }));
+    for label in &inside {
+        let behind = shapes[..label.behind].iter().filter(|s| !background(s));
+        if let Some(note) = past_shape(label, behind) {
+            add(&|| note.clone());
+        }
+    }
     for (i, a) in inside.iter().enumerate() {
         for b in &inside[i + 1..] {
             if overlaps(a, b) {
-                notes.push(format!(
-                    "Text {} and text {} overlap.",
-                    quote(&a.text),
-                    quote(&b.text)
-                ));
+                add(&|| {
+                    let (a, b) = (quote(&a.text), quote(&b.text));
+                    format!("Text {a} and text {b} overlap.")
+                });
             }
         }
     }
-    if notes.len() > MAX_NOTES {
-        let more = notes.len() - MAX_NOTES;
-        notes.truncate(MAX_NOTES);
+    if found > MAX_NOTES {
+        let more = found - MAX_NOTES;
         notes.push(format!("...and {more} more places where text doesn't fit."));
     }
     notes
 }
 
 fn find_labels(group: &usvg::Group, labels: &mut Vec<Label>, shapes: &mut Vec<Rect>) {
-    if group.opacity().get() == 0.0 {
+    // What a clip path or mask leaves of its contents isn't worked out here.
+    if group.opacity().get() == 0.0 || group.clip_path().is_some() || group.mask().is_some() {
         return;
     }
     for node in group.children() {
@@ -223,8 +251,7 @@ fn find_labels(group: &usvg::Group, labels: &mut Vec<Label>, shapes: &mut Vec<Re
             Node::Group(g) => find_labels(g, labels, shapes),
             Node::Path(p) => {
                 if shapes.len() < MAX_SHAPES
-                    && p.is_visible()
-                    && (p.fill().is_some() || p.stroke().is_some())
+                    && path_shows(p)
                     && is_square(p.abs_transform())
                     && holds_a_label(p.data())
                     && let Some(at) = p.abs_bounding_box()
@@ -233,8 +260,7 @@ fn find_labels(group: &usvg::Group, labels: &mut Vec<Label>, shapes: &mut Vec<Re
                 }
             }
             Node::Text(t) => {
-                let mut spans = t.chunks().iter().flat_map(|c| c.spans());
-                if !spans.any(|s| s.is_visible() && (s.fill().is_some() || s.stroke().is_some())) {
+                if !text_shows(t) {
                     continue;
                 }
                 if let Some(ink) = t.flattened().abs_bounding_box() {
@@ -244,6 +270,7 @@ fn find_labels(group: &usvg::Group, labels: &mut Vec<Label>, shapes: &mut Vec<Re
                         square: is_square(t.abs_transform())
                             && t.rotate().iter().all(|r| *r == 0.0),
                         whole: t.chunks().len() == 1,
+                        column: t.chunks().windows(2).all(|c| c[0].x() == c[1].x()),
                         behind: shapes.len(),
                     });
                 }
@@ -315,18 +342,18 @@ fn past_canvas(label: &Label, w: f32, h: f32) -> Option<String> {
     (by > SLACK).then(|| format!("Text {text} runs {by:.0}px past the {edge} edge of the canvas."))
 }
 
-/// Against the smallest shape behind the label's middle that is tall enough
-/// to be meant for it.
+/// Against the last shape drawn behind the label's middle that is big enough
+/// to be meant for it, not a divider or a thin bar.
 fn past_shape<'a>(label: &Label, behind: impl Iterator<Item = &'a Rect>) -> Option<String> {
     let ink = label.ink;
-    if !label.square {
+    if !(label.square && label.column) {
         return None;
     }
     let (x, y) = (ink.x() + ink.width() / 2.0, ink.y() + ink.height() / 2.0);
     let shape = behind
         .filter(|s| s.left() < x && x < s.right() && s.top() < y && y < s.bottom())
-        .filter(|s| s.height() >= ink.height())
-        .min_by(|a, b| (a.width() * a.height()).total_cmp(&(b.width() * b.height())))?;
+        .filter(|s| s.height() >= ink.height() && s.width() * 3.0 >= ink.width())
+        .last()?;
     let text = quote(&label.text);
     let wider = ink.width() - shape.width();
     let past = (shape.left() - ink.left()).max(ink.right() - shape.right());

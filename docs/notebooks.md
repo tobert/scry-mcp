@@ -166,13 +166,14 @@ notice. `svg(markup)` publishes the notebook's board
 font="sans-serif", weight="normal")`, which returns `(width, height, ascent)` as
 scry will draw it, and `scry.inspect(markup)`, which lists each drawn element
 with its box on the canvas. Both use the renderer's own layout, in the notebook's
-worker. The `svg` loadout's guide shows how to use them.
+worker. Boxes leave out strokes and aren't cut by clip paths. The `svg` loadout's guide shows how to use them.
 
 **Fit check.** A drawing's result notes text that runs past the canvas by more
-than 2px, is wider than the box, ellipse or diamond it is on, or overlaps other
-text, up to five notes and a count. Slanted text is only checked against the
-canvas. Doubtful cases get no note, and only the first 2,000 labels and 5,000
-shapes are compared. Notes never stop a drawing from being published.
+than 2px or is outside it, sticks out of the box, ellipse or diamond it is on, or
+overlaps other text, up to five notes and a count. Slanted text is only checked
+against the canvas, and clipped or masked text not at all. Doubtful cases get no
+note. Beyond the canvas check, only the first 2,000 labels and 5,000 shapes are
+compared. Notes never stop a drawing from being published.
 
 **SVG rules.** A DOCTYPE is fine, but SVG that declares XML entities is refused,
 embedded SVG images included, because expanding them can exhaust memory. Embedded

@@ -57,7 +57,8 @@ label = f'<text x="{x + 12}" y="{y + 8 + ascent}" font-size="16" font-family="sa
   Without a `font-size`, SVG text is 12px.
 - `y` on `<text>` is the baseline, not the top: `top + ascent`.
 - `"\n"` in the text measures several lines, 1.2 font sizes apart. SVG itself
-  ignores newlines, so draw each line as its own `<text>` or `<tspan>`.
+  ignores newlines, so draw each line as its own `<text>`, or as a `<tspan>`
+  with `x` and `dy="1.2em"`.
 
 `scry.inspect(markup)` lists what the markup draws, in order, each with its box
 on the canvas after transforms: `{"kind": "shape", "id": "b", "x": 10, "y": 20,
@@ -66,7 +67,7 @@ on the canvas after transforms: `{"kind": "shape", "id": "b", "x": 10, "y": 20,
 to a path, a rotated label or a `<use>`.
 
 Every published drawing is also checked. The result notes text that runs past
-the canvas, is wider than the shape it is on, or overlaps other text. Fix those
+the canvas, sticks out of the shape it is on, or overlaps other text. Fix those
 and draw again.
 
 ## Patterns

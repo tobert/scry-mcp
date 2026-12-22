@@ -185,6 +185,26 @@ fn ordinary_drawings_get_no_notes() {
             r#"<rect x="100" y="20" width="30" height="160" fill="red"/><text transform="translate(120 100) rotate(-90)" text-anchor="middle">up the side</text>"#,
         ),
         (
+            "one text placed in two spots",
+            r##"<rect x="100" y="80" width="200" height="40" fill="#eee"/><text y="105"><tspan x="20">left</tspan><tspan x="320">right</tspan></text>"##,
+        ),
+        (
+            "clipped text",
+            r##"<clipPath id="c"><rect width="250" height="200"/></clipPath><g clip-path="url(#c)"><text x="200" y="100">a label that runs well past the clip</text></g>"##,
+        ),
+        (
+            "transparent text and shapes",
+            r#"<text x="380" y="40" fill-opacity="0">hidden</text><rect x="150" y="80" width="50" height="40" fill-opacity="0"/><text x="175" y="105" text-anchor="middle">over nothing</text>"#,
+        ),
+        (
+            "a label across a divider",
+            r##"<rect x="199" y="40" width="2" height="120" fill="#999"/><text x="200" y="100" text-anchor="middle">label</text>"##,
+        ),
+        (
+            "a shape hidden by the panel over it",
+            r##"<rect x="180" y="80" width="40" height="40" fill="red"/><rect x="100" y="60" width="200" height="80" fill="#eee"/><text x="200" y="105" text-anchor="middle">on the panel</text>"##,
+        ),
+        (
             "invisible text",
             r#"<text x="390" y="100" fill="none">helper text</text><text x="390" y="100" opacity="0">helper text</text>"#,
         ),
@@ -202,6 +222,40 @@ fn a_messy_drawing_gets_a_few_notes_and_a_count() {
     let n = render::rasterize(&svg).unwrap().notes;
     assert_eq!(n.len(), 6, "{n:?}");
     assert!(n[5].contains("25 more"), "{n:?}");
+}
+
+/// Lines of one label, the usual way to write several.
+#[test]
+fn a_label_of_several_lines_is_checked_against_its_box() {
+    let n = notes(
+        r#"<rect x="100" y="60" width="60" height="60" fill="none" stroke="red"/><text text-anchor="middle"><tspan x="130" y="85">two</tspan><tspan x="130" dy="19">wide lines here</tspan></text>"#,
+    );
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert!(n[0].contains("wider than"), "{n:?}");
+}
+
+#[test]
+fn inspect_lists_only_what_shows() {
+    let items = inspect(&doc(
+        r#"<text x="9" y="50" fill="none">a</text><g opacity="0" id="g"><rect width="9" height="9"/></g><rect width="9" height="9" fill-opacity="0"/><circle cx="50" cy="50" r="9"/>"#,
+    ))
+    .unwrap();
+    assert_eq!(items.len(), 1, "{items:#?}");
+}
+
+/// Every pair here overlaps: two million notes, if each were written out.
+#[test]
+fn a_pile_of_labels_is_counted_not_written_out() {
+    let body: String = (0..2000)
+        .map(|i| format!(r#"<text x="10" y="100">t{i}</text>"#))
+        .collect();
+    let (tree, _) = render::parse(&doc(&body)).unwrap();
+    let start = std::time::Instant::now();
+    let n = check(&tree);
+    let took = start.elapsed();
+    assert_eq!(n.len(), 6);
+    assert!(n[5].contains(" more places"), "{n:?}");
+    assert!(took < std::time::Duration::from_millis(500), "{took:?}");
 }
 
 /// Label checks are pairwise; a dense drawing must not stall the cell.

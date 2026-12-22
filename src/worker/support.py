@@ -271,7 +271,7 @@ class Scry:
         return Size(*(round(v, 2) for v in _measure(str(text), size, font, str(weight))))
 
     def inspect(self, markup):
-        """Every element SVG `markup` draws, in order, as dicts: kind ("text",
+        """Every element that shows in SVG `markup`, in order, as dicts: kind ("text",
         "shape", "image", or "group" if it has an id), id and text if any, and
         its box on the canvas after all transforms: x, y, width, height."""
         return _inspect(markup)
