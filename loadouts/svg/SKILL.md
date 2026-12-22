@@ -33,9 +33,10 @@ sandbox on, these are also the only modules `import` accepts.
   once (a palette, a `rect()` function) and reuse them.
 - `display(obj)` and a bare expression on the last line show values as
   text, which is handy for checking coordinates before drawing.
-- Text renders with the system's fonts; generic families (`sans-serif`,
-  `monospace`) are the safe choice. If a named font isn't installed, scry
-  draws with a similar one and says so in the result.
+- DejaVu Sans and DejaVu Sans Mono are built in, and installed fonts work by
+  name; generic families (`sans-serif`, `monospace`) are the safe choice. If a
+  named font isn't installed, scry draws with a similar one and says so in the
+  result.
 
 ## Patterns
 

@@ -47,13 +47,22 @@ fn embedded_fonts() -> fontdb::Database {
     db
 }
 
-fn has_family(db: &fontdb::Database, family: &str) -> bool {
-    db.faces()
-        .any(|f| f.families.iter().any(|(name, _)| name == family))
+/// The installed family called `name`, as the font spells it: CSS ignores
+/// case, fontdb doesn't.
+fn find_family<'a>(db: &'a fontdb::Database, name: &str) -> Option<&'a str> {
+    let named = |same: &dyn Fn(&str) -> bool| {
+        db.faces()
+            .flat_map(|f| &f.families)
+            .map(|(family, _)| family.as_str())
+            .find(|family| same(family))
+    };
+    named(&|f| f == name).or_else(|| named(&|f| f.eq_ignore_ascii_case(name)))
 }
 
 fn set_generic_families(db: &mut fontdb::Database) {
-    let serif = SERIFS.into_iter().find(|name| has_family(db, name));
+    let serif = SERIFS
+        .into_iter()
+        .find(|name| find_family(db, name).is_some());
     db.set_serif_family(serif.unwrap_or(SANS));
     db.set_sans_serif_family(SANS);
     db.set_monospace_family(MONO);
@@ -67,8 +76,7 @@ static FONT_RESOLVER: LazyLock<usvg::FontdbResolver> =
     LazyLock::new(|| usvg::FontdbResolver::new(|| FONTDB.clone()));
 
 /// Resolvers that answer with one family whatever they are asked for, by
-/// family name. Built on first use; there are only as many as
-/// [`substitute`] has answers.
+/// family name. Built on first use, for installed families only.
 static STAND_INS: LazyLock<Mutex<HashMap<String, Arc<usvg::FontdbResolver>>>> =
     LazyLock::new(Mutex::default);
 
@@ -92,34 +100,6 @@ fn stand_in_resolver(family: &str) -> Arc<usvg::FontdbResolver> {
         .clone()
 }
 
-/// The installed family that best stands for a well-known one that isn't:
-/// first a metric-compatible one (same widths, so labels still fit), else the
-/// generic of its kind. `None` for a name we don't recognize.
-fn alias<'a>(
-    name: &str,
-    installed: &dyn Fn(&str) -> bool,
-    generic: Generics<'a>,
-) -> Option<&'a str> {
-    let name = name.to_lowercase();
-    let (compatible, kind): (&[&'static str], &'a str) = match name.as_str() {
-        "arial" | "helvetica" | "helvetica neue" => (&["Liberation Sans", "Arimo"], generic.sans),
-        "times" | "times new roman" => (&["Liberation Serif", "Tinos"], generic.serif),
-        "courier" | "courier new" => (&["Liberation Mono", "Cousine"], generic.mono),
-        "georgia" | "cambria" | "garamond" | "palatino" => (&[], generic.serif),
-        "consolas" | "menlo" | "monaco" => (&[], generic.mono),
-        n if n.contains("mono") || n.contains("code") => (&[], generic.mono),
-        n if n.contains("serif") && !n.contains("sans") => (&[], generic.serif),
-        _ => return None,
-    };
-    Some(
-        compatible
-            .iter()
-            .find(|n| installed(n))
-            .copied()
-            .unwrap_or(kind),
-    )
-}
-
 /// The installed families behind the generics.
 #[derive(Clone, Copy)]
 struct Generics<'a> {
@@ -128,32 +108,92 @@ struct Generics<'a> {
     mono: &'a str,
 }
 
-/// The family to draw with when none of the named `families` is installed;
-/// `None` if they can be used as they are. Anything unrecognized is
-/// sans-serif, which suits diagrams better than usvg's serif.
-fn substitute<'a>(
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Serif,
+    Sans,
+    Mono,
+}
+
+/// What a well-known family is, and the ones with the same character widths
+/// (so labels still fit). `None` for a name we don't recognize.
+fn known_family(name: &str) -> Option<(Kind, &'static [&'static str])> {
+    let name = name.to_lowercase();
+    Some(match name.as_str() {
+        "arial" | "helvetica" | "helvetica neue" => (Kind::Sans, &["Liberation Sans", "Arimo"]),
+        "times" | "times new roman" => (Kind::Serif, &["Liberation Serif", "Tinos"]),
+        "courier" | "courier new" => (Kind::Mono, &["Liberation Mono", "Cousine"]),
+        "georgia" | "cambria" | "garamond" | "palatino" => (Kind::Serif, &[]),
+        "consolas" | "menlo" | "monaco" => (Kind::Mono, &[]),
+        n if n.contains("mono") || n.contains("code") => (Kind::Mono, &[]),
+        n if n.contains("serif") && !n.contains("sans") => (Kind::Serif, &[]),
+        _ => return None,
+    })
+}
+
+#[derive(Debug, PartialEq)]
+enum Choice<'a> {
+    /// The list works as written.
+    AsWritten,
+    /// The font asked for, under the name fontdb knows it by.
+    Spelled(&'a str),
+    /// Nothing asked for is installed; draw in this family.
+    StandIn(&'a str),
+}
+
+/// Choose the family for a `font-family` list. `find` looks up an installed
+/// family, ignoring case. Names count up to the first generic, which says what
+/// to do without them: a stand-in is used ahead of it only if it is the same
+/// kind. With no generic, anything unrecognized is sans-serif, which suits
+/// diagrams better than usvg's serif.
+fn choose<'a>(
     families: &[usvg::FontFamily],
-    installed: &dyn Fn(&str) -> bool,
+    find: &dyn Fn(&str) -> Option<&'a str>,
     generic: Generics<'a>,
-) -> Option<&'a str> {
-    use usvg::FontFamily::Named;
-    if families
-        .iter()
-        .any(|f| matches!(f, Named(n) if installed(n)))
-    {
-        return None;
-    }
+) -> Choice<'a> {
+    use usvg::FontFamily::{Monospace, Named, SansSerif, Serif};
+    let mut names = Vec::new();
+    let mut fallback = None;
     for family in families {
         match family {
-            Named(name) => {
-                if let Some(found) = alias(name, installed, generic) {
-                    return Some(found);
-                }
+            Named(name) => names.push(name.as_str()),
+            other => {
+                fallback = Some(other);
+                break;
             }
-            _ => return None,
         }
     }
-    Some(generic.sans)
+    for name in &names {
+        if let Some(found) = find(name) {
+            return if found == *name {
+                Choice::AsWritten
+            } else {
+                Choice::Spelled(found)
+            };
+        }
+    }
+    let known = names.iter().find_map(|name| known_family(name));
+    let compatible = |list: &[&str]| list.iter().find_map(|name| find(name));
+    if let Some(fallback) = fallback {
+        let wanted = match fallback {
+            Serif => Some(Kind::Serif),
+            SansSerif => Some(Kind::Sans),
+            Monospace => Some(Kind::Mono),
+            _ => None,
+        };
+        return match known {
+            Some((kind, list)) if Some(kind) == wanted => {
+                compatible(list).map_or(Choice::AsWritten, Choice::StandIn)
+            }
+            _ => Choice::AsWritten,
+        };
+    }
+    let (kind, list) = known.unwrap_or((Kind::Sans, &[]));
+    Choice::StandIn(compatible(list).unwrap_or(match kind {
+        Kind::Serif => generic.serif,
+        Kind::Sans => generic.sans,
+        Kind::Mono => generic.mono,
+    }))
 }
 
 /// One render's font choices: the shared resolver, plus stand-ins for fonts
@@ -188,11 +228,13 @@ impl FontResolver for RenderFonts {
             sans: SANS,
             mono: MONO,
         };
-        let Some(family) = substitute(font.families(), &|name| has_family(&FONTDB, name), generic)
-        else {
-            return FONT_RESOLVER.select_font(font);
+        let find = |name: &str| find_family(&FONTDB, name);
+        let family = match choose(font.families(), &find, generic) {
+            Choice::AsWritten => return FONT_RESOLVER.select_font(font),
+            Choice::Spelled(family) => return stand_in_resolver(family).select_font(font),
+            Choice::StandIn(family) => family,
         };
-        // A list that ends in a generic says what to do without the font.
+        // A list with a generic already says what to do without the font.
         let names: Option<Vec<&str>> = font
             .families()
             .iter()
@@ -565,38 +607,50 @@ mod tests {
     };
 
     #[test]
-    fn test_substitute_for_missing_fonts() {
-        use usvg::FontFamily::{Monospace, Named, SansSerif};
+    fn test_choose_family() {
+        use Choice::{AsWritten, Spelled, StandIn};
+        use usvg::FontFamily::{Cursive, Monospace, Named, SansSerif, Serif};
         let named = |n: &str| Named(n.to_string());
-        let pick = |families: &[usvg::FontFamily], have: &[&str]| {
-            substitute(families, &|n| have.contains(&n), GENERIC)
+        let pick = |families: &[usvg::FontFamily], have: &[&'static str]| {
+            let find = |n: &str| have.iter().find(|h| h.eq_ignore_ascii_case(n)).copied();
+            choose(families, &find, GENERIC)
         };
-        // Installed, or a generic says what to do: left alone.
-        assert_eq!(pick(&[named("Foo"), named("Bar")], &["Bar"]), None);
-        assert_eq!(pick(&[SansSerif], &[]), None);
-        assert_eq!(pick(&[named("Foo"), Monospace], &[]), None);
-        // Same-width stand-ins first, even ahead of a generic.
+        assert_eq!(pick(&[named("Foo"), named("Bar")], &["Bar"]), AsWritten);
+        assert_eq!(pick(&[SansSerif], &[]), AsWritten);
+        // Installed, in another case.
+        assert_eq!(pick(&[named("arial")], &["Arial"]), Spelled("Arial"));
+        assert_eq!(pick(&[SansSerif, named("arial")], &["Arial"]), AsWritten);
+        // A generic decides, unless there is a same-width font of its kind.
+        let have = &["Liberation Sans"];
+        let lib = StandIn("Liberation Sans");
+        assert_eq!(pick(&[named("Foo"), Monospace], have), AsWritten);
+        assert_eq!(pick(&[named("Arial"), Serif], have), AsWritten);
+        assert_eq!(pick(&[named("Arial"), Cursive], have), AsWritten);
+        assert_eq!(pick(&[named("Menlo"), SansSerif], have), AsWritten);
+        assert_eq!(pick(&[named("Arial"), SansSerif], have), lib);
+        assert_eq!(pick(&[named("Arial"), SansSerif], &[]), AsWritten);
+        // No generic: same widths, then the same kind, then sans-serif.
         for name in ["Arial", "arial", "Helvetica"] {
-            assert_eq!(
-                pick(&[named(name)], &["Liberation Sans"]),
-                Some("Liberation Sans")
-            );
-            assert_eq!(pick(&[named(name)], &[]), Some("Zed Sans"));
+            assert_eq!(pick(&[named(name)], have), lib);
+            assert_eq!(pick(&[named(name)], &[]), StandIn("Zed Sans"));
         }
-        assert_eq!(
-            pick(&[named("Arial"), SansSerif], &["Liberation Sans"]),
-            Some("Liberation Sans")
-        );
-        // Otherwise the same kind, and sans-serif when we can't tell.
         for name in ["Menlo", "Courier New", "Fira Code", "JetBrains Mono"] {
-            assert_eq!(pick(&[named(name)], &[]), Some("Zed Code"), "{name}");
+            assert_eq!(pick(&[named(name)], &[]), StandIn("Zed Code"), "{name}");
         }
         for name in ["Georgia", "Times New Roman", "Noto Serif"] {
-            assert_eq!(pick(&[named(name)], &[]), Some("Zed Serif"), "{name}");
+            assert_eq!(pick(&[named(name)], &[]), StandIn("Zed Serif"), "{name}");
         }
         for name in ["Papyrus", "Noto Sans", "MS Sans Serif"] {
-            assert_eq!(pick(&[named(name)], &[]), Some("Zed Sans"), "{name}");
+            assert_eq!(pick(&[named(name)], &[]), StandIn("Zed Sans"), "{name}");
         }
+    }
+
+    #[test]
+    fn test_family_names_ignore_case() {
+        let mono = text_alpha(Some("DejaVu Sans Mono"), "Hello");
+        assert_eq!(text_alpha(Some("dejavu sans mono"), "Hello"), mono);
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><text font-family="dejavu sans mono">x</text></svg>"#;
+        assert_eq!(rasterize(svg).unwrap().notes, Vec::<String>::new());
     }
 
     #[test]
@@ -636,7 +690,10 @@ mod tests {
             fontdb::Family::Cursive,
             fontdb::Family::Fantasy,
         ] {
-            assert!(has_family(&db, db.family_name(&family)), "{family:?}");
+            assert!(
+                find_family(&db, db.family_name(&family)).is_some(),
+                "{family:?}"
+            );
         }
         let mono = db.faces().filter(|f| f.monospaced).count();
         assert_eq!((db.len(), mono), (4, 2));
@@ -941,7 +998,11 @@ mod tests {
         let inner = r#"<svg xmlns="http://www.w3.org/2000/svg" width="5" height="5"><rect width="5" height="5"/></svg>"#;
         std::fs::write(dir.path().join("i.svg"), inner).unwrap();
         std::fs::write(dir.path().join("i.png"), svg_to_png(inner).unwrap()).unwrap();
-        for file in ["i.svg", "i.png"] {
+        std::fs::write(dir.path().join("doctype.svg"), format!("{DOCTYPE}{inner}")).unwrap();
+        image::RgbImage::from_pixel(5, 5, image::Rgb([200, 0, 0]))
+            .save(dir.path().join("i.jpg"))
+            .unwrap();
+        for file in ["i.svg", "doctype.svg", "i.png", "i.jpg"] {
             let href = dir.path().join(file);
             let png = svg_to_png(&format!(
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><image width="5" height="5" href="{}"/></svg>"#,

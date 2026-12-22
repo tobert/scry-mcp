@@ -87,8 +87,9 @@ Amy made these. Ask before changing one.
   in a comment gets a clear parse error. Entity declarations are refused in the
   document and in embedded SVG images; usvg would expand them without a size limit.
   `render::guarded_images` must cover every type usvg's own resolver parses as SVG.
-- `fonts/` is compiled in and loaded before system fonts, so generic families look the
-  same everywhere. When a render swaps a font or lacks a character, the result says so
+- `fonts/` is compiled in and loaded before system fonts, so `sans-serif` and
+  `monospace` look the same everywhere (`serif` uses the system's, if any). When a
+  render swaps a font or lacks a character, the result says so
   (`render::Raster::notes`).
 - A board record exists only once something is published to it, and its size is the
   image's. `width` and `height` only set `WIDTH` and `HEIGHT` in the cell.

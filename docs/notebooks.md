@@ -142,17 +142,17 @@ notice. `svg(markup)` publishes the notebook's board
 (named after the notebook, sized to the SVG's own width and height).
 
 **SVG rules.** A DOCTYPE is fine, but SVG that declares XML entities is refused,
-embedded SVG images included, because expanding them can exhaust memory.
-Embedded gzipped SVG is refused too. A cell that raises an error doesn't publish
-its board. SVG
-source is never repeated in `structuredContent`. DejaVu Sans and DejaVu Sans Mono
-(regular and bold) are built in and serve as `sans-serif`, `monospace` and the
-default. System fonts can be used by name, stand in for `serif`, and supply
-characters DejaVu lacks, such as Japanese. A named font that isn't installed is replaced: Arial, Times and Courier by the
-same-width Liberation fonts if present, other names by their kind, and anything
-unrecognized by sans-serif. The result says so, unless the `font-family` list ends
-in a generic family.
-Characters no font has are reported too.
+embedded SVG images included, because expanding them can exhaust memory. Embedded
+gzipped SVG is refused too. A cell that raises an error doesn't publish its board.
+SVG source is never repeated in `structuredContent`. DejaVu Sans and DejaVu Sans
+Mono (regular and bold) are built in and serve as `sans-serif`, `monospace` and
+the default. System fonts can be used by name, stand in for `serif`, and supply
+characters DejaVu lacks, such as Japanese. A named font that isn't installed is
+replaced: Arial, Helvetica, Times and Courier by a font of the same widths
+(Liberation, for example) if present, other names by their kind, and anything
+unrecognized by sans-serif. The result says so. If the `font-family` list has a
+generic family, that decides instead, without a note; a same-width font of that
+kind is still preferred. Characters no font has are reported too.
 
 **Loadout hooks.** A loadout's prelude can define `__scry_post_cell__()` in
 the namespace; it runs after every cell that wasn't interrupted (errors in
