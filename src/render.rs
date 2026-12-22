@@ -1,31 +1,274 @@
 use crate::board::html_escape;
 use crate::error::ScryError;
-use std::sync::{Arc, LazyLock};
-use usvg::fontdb;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use usvg::{FontResolver, fontdb};
 
-/// Shared font database loaded once with system fonts.
+/// Compiled in, so a drawing looks the same on every machine and text never
+/// disappears for want of a font. See `fonts/LICENSE`.
+static EMBEDDED_FONTS: [&[u8]; 4] = [
+    include_bytes!("../fonts/DejaVuSans.ttf"),
+    include_bytes!("../fonts/DejaVuSans-Bold.ttf"),
+    include_bytes!("../fonts/DejaVuSansMono.ttf"),
+    include_bytes!("../fonts/DejaVuSansMono-Bold.ttf"),
+];
+const SANS: &str = "DejaVu Sans";
+const MONO: &str = "DejaVu Sans Mono";
+/// No serif is embedded: the first of these the system has, else [`SANS`].
+const SERIFS: [&str; 4] = [
+    "DejaVu Serif",
+    "Liberation Serif",
+    "Noto Serif",
+    "Times New Roman",
+];
+
+/// Shared font database loaded once: the embedded fonts, then the system's.
 static FONTDB: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
-    let mut db = fontdb::Database::new();
+    let mut db = embedded_fonts();
+    let embedded = db.len();
     db.load_system_fonts();
-    tracing::info!("Loaded {} font faces", db.len());
+    tracing::info!(
+        "Loaded {embedded} embedded and {} system font faces",
+        db.len() - embedded
+    );
+    // After loading: fontdb sets the generics from the system's fontconfig,
+    // whether or not the fonts it names are installed.
+    set_generic_families(&mut db);
     Arc::new(db)
 });
+
+fn embedded_fonts() -> fontdb::Database {
+    let mut db = fontdb::Database::new();
+    for font in EMBEDDED_FONTS {
+        db.load_font_source(fontdb::Source::Binary(Arc::new(font)));
+    }
+    set_generic_families(&mut db);
+    db
+}
+
+fn has_family(db: &fontdb::Database, family: &str) -> bool {
+    db.faces()
+        .any(|f| f.families.iter().any(|(name, _)| name == family))
+}
+
+fn set_generic_families(db: &mut fontdb::Database) {
+    let serif = SERIFS.into_iter().find(|name| has_family(db, name));
+    db.set_serif_family(serif.unwrap_or(SANS));
+    db.set_sans_serif_family(SANS);
+    db.set_monospace_family(MONO);
+    db.set_cursive_family(SANS);
+    db.set_fantasy_family(SANS);
+}
 
 /// Font resolver built once over the shared database, so each render doesn't
 /// re-index every face.
 static FONT_RESOLVER: LazyLock<usvg::FontdbResolver> =
     LazyLock::new(|| usvg::FontdbResolver::new(|| FONTDB.clone()));
 
+/// Resolvers that answer with one family whatever they are asked for, by
+/// family name. Built on first use; there are only as many as
+/// [`substitute`] has answers.
+static STAND_INS: LazyLock<Mutex<HashMap<String, Arc<usvg::FontdbResolver>>>> =
+    LazyLock::new(Mutex::default);
+
+/// A resolver whose generic families are all `family`. [`usvg::Font`] can't be
+/// built or changed outside usvg, but names that aren't installed fall
+/// through to the generics. Its font keys are face positions, which a copy of
+/// the database keeps, so [`FONT_RESOLVER`] can load what it picks.
+fn stand_in_resolver(family: &str) -> Arc<usvg::FontdbResolver> {
+    let mut all = STAND_INS.lock().unwrap_or_else(|e| e.into_inner());
+    all.entry(family.to_string())
+        .or_insert_with(|| {
+            let mut db = (**FONTDB).clone();
+            db.set_serif_family(family);
+            db.set_sans_serif_family(family);
+            db.set_monospace_family(family);
+            db.set_cursive_family(family);
+            db.set_fantasy_family(family);
+            let db = Arc::new(db);
+            Arc::new(usvg::FontdbResolver::new(move || db.clone()))
+        })
+        .clone()
+}
+
+/// The installed family that best stands for a well-known one that isn't:
+/// first a metric-compatible one (same widths, so labels still fit), else the
+/// generic of its kind. `None` for a name we don't recognize.
+fn alias<'a>(
+    name: &str,
+    installed: &dyn Fn(&str) -> bool,
+    generic: Generics<'a>,
+) -> Option<&'a str> {
+    let name = name.to_lowercase();
+    let (compatible, kind): (&[&'static str], &'a str) = match name.as_str() {
+        "arial" | "helvetica" | "helvetica neue" => (&["Liberation Sans", "Arimo"], generic.sans),
+        "times" | "times new roman" => (&["Liberation Serif", "Tinos"], generic.serif),
+        "courier" | "courier new" => (&["Liberation Mono", "Cousine"], generic.mono),
+        "georgia" | "cambria" | "garamond" | "palatino" => (&[], generic.serif),
+        "consolas" | "menlo" | "monaco" => (&[], generic.mono),
+        n if n.contains("mono") || n.contains("code") => (&[], generic.mono),
+        n if n.contains("serif") && !n.contains("sans") => (&[], generic.serif),
+        _ => return None,
+    };
+    Some(
+        compatible
+            .iter()
+            .find(|n| installed(n))
+            .copied()
+            .unwrap_or(kind),
+    )
+}
+
+/// The installed families behind the generics.
+#[derive(Clone, Copy)]
+struct Generics<'a> {
+    serif: &'a str,
+    sans: &'a str,
+    mono: &'a str,
+}
+
+/// The family to draw with when none of the named `families` is installed;
+/// `None` if they can be used as they are. Anything unrecognized is
+/// sans-serif, which suits diagrams better than usvg's serif.
+fn substitute<'a>(
+    families: &[usvg::FontFamily],
+    installed: &dyn Fn(&str) -> bool,
+    generic: Generics<'a>,
+) -> Option<&'a str> {
+    use usvg::FontFamily::Named;
+    if families
+        .iter()
+        .any(|f| matches!(f, Named(n) if installed(n)))
+    {
+        return None;
+    }
+    for family in families {
+        match family {
+            Named(name) => {
+                if let Some(found) = alias(name, installed, generic) {
+                    return Some(found);
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(generic.sans)
+}
+
+/// One render's font choices: the shared resolver, plus stand-ins for fonts
+/// that aren't installed, recorded so the model can be told.
+#[derive(Default)]
+struct RenderFonts {
+    notes: Mutex<BTreeSet<String>>,
+    /// Characters no font has.
+    missing: Mutex<BTreeSet<char>>,
+}
+
+impl RenderFonts {
+    fn into_notes(self) -> Vec<String> {
+        let notes = self.notes.into_inner().unwrap_or_else(|e| e.into_inner());
+        let missing = self.missing.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut notes: Vec<String> = notes.into_iter().collect();
+        if !missing.is_empty() {
+            let some: String = missing.iter().take(20).collect();
+            notes.push(format!(
+                "No font here has {} of the characters used, so they are not drawn properly: {some}",
+                missing.len()
+            ));
+        }
+        notes
+    }
+}
+
+impl FontResolver for RenderFonts {
+    fn select_font(&self, font: &usvg::Font) -> Option<usvg::FontKey> {
+        let generic = Generics {
+            serif: FONTDB.family_name(&fontdb::Family::Serif),
+            sans: SANS,
+            mono: MONO,
+        };
+        let Some(family) = substitute(font.families(), &|name| has_family(&FONTDB, name), generic)
+        else {
+            return FONT_RESOLVER.select_font(font);
+        };
+        // A list that ends in a generic says what to do without the font.
+        let names: Option<Vec<&str>> = font
+            .families()
+            .iter()
+            .map(|f| match f {
+                usvg::FontFamily::Named(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        if let Some(names) = names {
+            self.notes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(format!(
+                    "Font '{}' is not installed; its text is drawn in '{family}'.",
+                    names.join(", ")
+                ));
+        }
+        stand_in_resolver(family).select_font(font)
+    }
+
+    fn select_fallback(
+        &self,
+        c: char,
+        font: &usvg::Font,
+        used: &[usvg::FontKey],
+    ) -> Option<usvg::FontKey> {
+        let found = FONT_RESOLVER.select_fallback(c, font, used);
+        if found.is_none() {
+            let mut missing = self.missing.lock().unwrap_or_else(|e| e.into_inner());
+            missing.insert(c);
+        }
+        found
+    }
+
+    fn load(&self, key: usvg::FontKey) -> Option<usvg::FontData> {
+        FONT_RESOLVER.load(key)
+    }
+}
+
 /// Maximum dimension (width or height) for rendered output in pixels.
 const MAX_DIMENSION: u32 = 8192;
 
-pub fn svg_to_png(svg_str: &str) -> Result<Vec<u8>, ScryError> {
-    let options = usvg::Options::default();
-    let resolvers = usvg::Resolvers {
-        font: &*FONT_RESOLVER,
+/// A rendered SVG.
+#[derive(Debug)]
+pub struct Raster {
+    pub png: Vec<u8>,
+    /// What was drawn differently than asked, one sentence each.
+    pub notes: Vec<String>,
+}
+
+#[cfg(test)]
+fn svg_to_png(svg: &str) -> Result<Vec<u8>, ScryError> {
+    rasterize(svg).map(|r| r.png)
+}
+
+pub fn rasterize(svg_str: &str) -> Result<Raster, ScryError> {
+    refuse_entities(svg_str)?;
+    // Used for text with no font-family at all.
+    let options = usvg::Options {
+        font_family: SANS.to_owned(),
         ..Default::default()
     };
+    let refused = Arc::new(AtomicBool::new(false));
+    let fonts = RenderFonts::default();
+    let resolvers = usvg::Resolvers {
+        font: &fonts,
+        image_href: guarded_images(refused.clone()),
+    };
     let tree = usvg::Tree::from_str(svg_str, &options, &resolvers)?;
+    if refused.load(Ordering::Relaxed) {
+        return Err(ScryError::SvgParse(
+            "an embedded SVG image declares XML entities or is gzipped, which scry does not \
+             load; embed plain SVG without <!ENTITY ...> declarations"
+                .into(),
+        ));
+    }
     let size = tree.size().to_int_size();
 
     if size.width() == 0 || size.height() == 0 {
@@ -42,9 +285,79 @@ pub fn svg_to_png(svg_str: &str) -> Result<Vec<u8>, ScryError> {
     let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height())
         .ok_or_else(|| ScryError::Render("Failed to create pixmap".into()))?;
     resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
-    pixmap
+    let png = pixmap
         .encode_png()
-        .map_err(|e| ScryError::Render(e.to_string()))
+        .map_err(|e| ScryError::Render(e.to_string()))?;
+    // They hold a borrow of `fonts`.
+    drop(resolvers);
+    Ok(Raster {
+        png,
+        notes: fonts.into_notes(),
+    })
+}
+
+/// usvg's image loading, except that an embedded SVG gets the entity check
+/// [`parse_svg`] gives the outer one: usvg parses it itself, and would expand
+/// them. usvg leaves out an image it can't load without saying so, so
+/// `refused` is set for the caller to report.
+fn guarded_images(refused: Arc<AtomicBool>) -> usvg::ImageHrefResolver<'static> {
+    let load = Arc::new(usvg::ImageHrefResolver::default_data_resolver());
+    // The types usvg's data resolver may parse as SVG.
+    let check = move |mime: &str, data: &[u8]| {
+        let bad = matches!(mime, "image/svg+xml" | "text/plain") && unsafe_embedded_svg(data);
+        if bad {
+            refused.store(true, Ordering::Relaxed);
+        }
+        !bad
+    };
+    let (load_file, check_file) = (load.clone(), check.clone());
+    usvg::ImageHrefResolver {
+        resolve_data: Box::new(move |mime, data, options, resolvers| {
+            check(mime, &data).then(|| load(mime, data, options, resolvers))?
+        }),
+        // Read once, so what is checked is what is loaded. As text/plain,
+        // usvg goes by the content.
+        resolve_string: Box::new(move |href, options, resolvers| {
+            let path = options.get_abs_path(std::path::Path::new(href));
+            let data = std::fs::read(path).ok()?;
+            check_file("text/plain", &data)
+                .then(|| load_file("text/plain", Arc::new(data), options, resolvers))?
+        }),
+    }
+}
+
+/// Whether an embedded document declares entities, or is gzipped (SVGZ), so
+/// that we can't tell without unpacking it.
+fn unsafe_embedded_svg(data: &[u8]) -> bool {
+    let has = |needle: &[u8]| data.windows(needle.len()).any(|w| w == needle);
+    data.starts_with(&[0x1f, 0x8b]) || (has(b"<!DOCTYPE") && has(b"<!ENTITY"))
+}
+
+/// roxmltree and usvg limit how deeply entity references nest, not how much
+/// text they expand to, so one large entity referenced many times can exhaust
+/// memory. Declarations can't be written without the literal `<!ENTITY`, so
+/// looking for it misses none (and refuses the odd comment that mentions one).
+fn refuse_entities(s: &str) -> Result<(), ScryError> {
+    if s.contains("<!DOCTYPE") && s.contains("<!ENTITY") {
+        return Err(ScryError::SvgParse(
+            "SVG declares XML entities (<!ENTITY ...>), which scry does not expand; \
+             write the values in place and remove the declarations"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Parse SVG as XML. A DOCTYPE is fine (matplotlib writes one), but not one
+/// that declares entities.
+fn parse_svg(s: &str) -> Result<roxmltree::Document<'_>, ScryError> {
+    refuse_entities(s)?;
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    roxmltree::Document::parse_with_options(s, options)
+        .map_err(|e| ScryError::SvgParse(format!("SVG is not well-formed XML: {e}")))
 }
 
 /// Reject SVG that isn't well-formed XML, with a clear error pointing at the
@@ -52,9 +365,7 @@ pub fn svg_to_png(svg_str: &str) -> Result<Vec<u8>, ScryError> {
 /// comments, unclosed tags) earlier and more clearly than usvg's renderer
 /// errors.
 pub fn validate_xml(s: &str) -> Result<(), ScryError> {
-    roxmltree::Document::parse(s)
-        .map(|_| ())
-        .map_err(|e| ScryError::SvgParse(format!("SVG is not well-formed XML: {e}")))
+    parse_svg(s).map(|_| ())
 }
 
 /// Inject `<desc>alt</desc>` as the first child of the root `<svg>` element.
@@ -63,15 +374,30 @@ pub fn validate_xml(s: &str) -> Result<(), ScryError> {
 /// unchanged and lets the downstream renderer reject it. Handles both
 /// `<svg>...</svg>` and self-closing `<svg .../>` roots.
 pub fn inject_svg_desc(svg: &str, alt: &str) -> Result<String, ScryError> {
-    let doc = roxmltree::Document::parse(svg)
-        .map_err(|e| ScryError::SvgParse(format!("SVG is not well-formed XML: {e}")))?;
+    let doc = parse_svg(svg)?;
     let root = doc.root_element();
     if root.tag_name().name() != "svg" {
         return Ok(svg.to_string());
     }
     let root_range = root.range();
     let tail = &svg[root_range.start..];
-    let gt = tail.find('>').ok_or_else(|| {
+    // The first `>` outside a quoted attribute value ends the tag.
+    let mut quote = None;
+    let end = tail.bytes().position(|b| match quote {
+        Some(q) => {
+            if b == q {
+                quote = None;
+            }
+            false
+        }
+        None => {
+            if matches!(b, b'"' | b'\'') {
+                quote = Some(b);
+            }
+            b == b'>'
+        }
+    });
+    let gt = end.ok_or_else(|| {
         ScryError::SvgParse("malformed SVG: opening <svg> tag has no closing >".into())
     })?;
     let gt_pos = root_range.start + gt;
@@ -144,6 +470,7 @@ pub fn inject_png_itxt(png: &[u8], key: &str, value: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
 
     #[test]
     fn test_render_red_rect() {
@@ -156,13 +483,212 @@ mod tests {
         assert!(png.len() > 100, "PNG should have meaningful content");
     }
 
+    /// Render `text` with the given `font-family` attribute (or none) on a
+    /// transparent canvas and return the alpha channel.
+    fn text_alpha(family: Option<&str>, text: &str) -> Vec<u8> {
+        let attr = family.map_or(String::new(), |f| format!(r#"font-family="{f}""#));
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="50">
+                <text x="10" y="35" {attr} font-size="24" fill="black">{text}</text>
+            </svg>"#
+        );
+        let png = svg_to_png(&svg).expect("text render should succeed");
+        let pixmap = tiny_skia::Pixmap::decode_png(&png).expect("decodable PNG");
+        pixmap.pixels().iter().map(|p| p.alpha()).collect()
+    }
+
+    fn draws(family: Option<&str>) -> bool {
+        text_alpha(family, "Hello").iter().any(|&a| a > 0)
+    }
+
     #[test]
     fn test_render_text() {
-        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="50">
-            <text x="10" y="30" font-family="sans-serif" font-size="20" fill="black">Hello</text>
-        </svg>"#;
-        let png = svg_to_png(svg).expect("text render should succeed");
-        assert_eq!(&png[..4], &[137, 80, 78, 71]);
+        let blank: Vec<&str> = [
+            "sans-serif",
+            "serif",
+            "monospace",
+            "cursive",
+            "fantasy",
+            "Arial",
+            "Noto Sans",
+            "No Such Family",
+            "No Such Family, Also Missing",
+        ]
+        .into_iter()
+        .filter(|f| !draws(Some(f)))
+        .collect();
+        assert!(blank.is_empty(), "drew nothing for font-family {blank:?}");
+        assert!(draws(None), "drew nothing with no font-family");
+        assert!(draws(Some("")), "drew nothing with an empty font-family");
+    }
+
+    #[test]
+    fn test_render_monospace_is_fixed_pitch() {
+        let right_edge = |s: &str| {
+            text_alpha(Some("monospace"), s)
+                .iter()
+                .enumerate()
+                .filter(|&(_, &a)| a > 0)
+                .map(|(i, _)| i % 400)
+                .max()
+                .expect("monospace text drew nothing")
+        };
+        // Same advance for every glyph, so only side bearings differ.
+        let (narrow, wide) = (right_edge("iiiiiiiiii"), right_edge("MMMMMMMMMM"));
+        assert!(
+            narrow.abs_diff(wide) < 12,
+            "not fixed pitch: i ends at {narrow}, M at {wide}"
+        );
+    }
+
+    #[test]
+    fn test_render_glyph_fallback_for_japanese() {
+        let has_cjk = FONTDB
+            .faces()
+            .any(|f| f.families.iter().any(|(n, _)| n.contains("CJK")));
+        if !has_cjk {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "SKIPPED: no CJK fonts");
+            return;
+        }
+        // Missing-glyph boxes would look the same in either order.
+        assert_ne!(
+            text_alpha(Some("sans-serif"), "日本"),
+            text_alpha(Some("sans-serif"), "本日")
+        );
+    }
+
+    const GENERIC: Generics<'static> = Generics {
+        serif: "Zed Serif",
+        sans: "Zed Sans",
+        mono: "Zed Code",
+    };
+
+    #[test]
+    fn test_substitute_for_missing_fonts() {
+        use usvg::FontFamily::{Monospace, Named, SansSerif};
+        let named = |n: &str| Named(n.to_string());
+        let pick = |families: &[usvg::FontFamily], have: &[&str]| {
+            substitute(families, &|n| have.contains(&n), GENERIC)
+        };
+        // Installed, or a generic says what to do: left alone.
+        assert_eq!(pick(&[named("Foo"), named("Bar")], &["Bar"]), None);
+        assert_eq!(pick(&[SansSerif], &[]), None);
+        assert_eq!(pick(&[named("Foo"), Monospace], &[]), None);
+        // Same-width stand-ins first, even ahead of a generic.
+        for name in ["Arial", "arial", "Helvetica"] {
+            assert_eq!(
+                pick(&[named(name)], &["Liberation Sans"]),
+                Some("Liberation Sans")
+            );
+            assert_eq!(pick(&[named(name)], &[]), Some("Zed Sans"));
+        }
+        assert_eq!(
+            pick(&[named("Arial"), SansSerif], &["Liberation Sans"]),
+            Some("Liberation Sans")
+        );
+        // Otherwise the same kind, and sans-serif when we can't tell.
+        for name in ["Menlo", "Courier New", "Fira Code", "JetBrains Mono"] {
+            assert_eq!(pick(&[named(name)], &[]), Some("Zed Code"), "{name}");
+        }
+        for name in ["Georgia", "Times New Roman", "Noto Serif"] {
+            assert_eq!(pick(&[named(name)], &[]), Some("Zed Serif"), "{name}");
+        }
+        for name in ["Papyrus", "Noto Sans", "MS Sans Serif"] {
+            assert_eq!(pick(&[named(name)], &[]), Some("Zed Sans"), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_unknown_font_draws_as_sans_serif_and_says_so() {
+        let sans = text_alpha(Some("sans-serif"), "Hello");
+        assert_eq!(text_alpha(Some("No Such Family"), "Hello"), sans);
+        assert_eq!(text_alpha(None, "Hello"), sans);
+        assert_eq!(
+            text_alpha(Some("No Such Mono"), "Hello"),
+            text_alpha(Some("monospace"), "Hello")
+        );
+        let notes = |family: &str| {
+            let text = format!(r#"<text y="9" font-family="{family}">x</text>"#).repeat(2);
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9">{text}</svg>"#
+            );
+            rasterize(&svg).unwrap().notes
+        };
+        let told = notes("No Such Family");
+        assert_eq!(told.len(), 1, "once per font: {told:?}");
+        assert!(
+            told[0].contains("'No Such Family' is not installed"),
+            "{told:?}"
+        );
+        assert!(notes("sans-serif").is_empty());
+        assert!(notes("No Such Family, sans-serif").is_empty());
+    }
+
+    /// What a machine with no fonts of its own gets.
+    #[test]
+    fn test_embedded_fonts_stand_alone() {
+        let db = embedded_fonts();
+        for family in [
+            fontdb::Family::Serif,
+            fontdb::Family::SansSerif,
+            fontdb::Family::Monospace,
+            fontdb::Family::Cursive,
+            fontdb::Family::Fantasy,
+        ] {
+            assert!(has_family(&db, db.family_name(&family)), "{family:?}");
+        }
+        let mono = db.faces().filter(|f| f.monospaced).count();
+        assert_eq!((db.len(), mono), (4, 2));
+
+        // Symbols diagrams use are all in the sans itself: usvg never has to
+        // ask for a fallback.
+        struct Only(usvg::FontdbResolver, Mutex<Vec<char>>);
+        impl FontResolver for Only {
+            fn select_font(&self, font: &usvg::Font) -> Option<usvg::FontKey> {
+                self.0.select_font(font)
+            }
+            fn select_fallback(
+                &self,
+                c: char,
+                _: &usvg::Font,
+                _: &[usvg::FontKey],
+            ) -> Option<usvg::FontKey> {
+                self.1.lock().unwrap().push(c);
+                None
+            }
+            fn load(&self, key: usvg::FontKey) -> Option<usvg::FontData> {
+                self.0.load(key)
+            }
+        }
+        let db = Arc::new(db);
+        let only = Only(
+            usvg::FontdbResolver::new(move || db.clone()),
+            Mutex::default(),
+        );
+        let lacks = |text: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><text font-family="sans-serif">{text}</text></svg>"#
+            );
+            let resolvers = usvg::Resolvers {
+                font: &only,
+                ..Default::default()
+            };
+            usvg::Tree::from_str(&svg, &usvg::Options::default(), &resolvers).unwrap();
+            std::mem::take(&mut *only.1.lock().unwrap())
+        };
+        assert_eq!(lacks("→←↑↓↔⇒✓✗■▲●★─│┌≤≥≠≈∞∑√"), []);
+        assert_eq!(lacks("日"), ['日'], "the check can fail");
+    }
+
+    #[test]
+    fn test_a_character_no_font_has_is_reported() {
+        // Private use, plane 16.
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\">\
+                   <text y=\"15\">ok \u{10FFF0}</text></svg>";
+        let notes = rasterize(svg).unwrap().notes;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("1 of the characters"), "{notes:?}");
     }
 
     #[test]
@@ -270,5 +796,163 @@ mod tests {
         let bogus = [0u8; 4];
         let out = inject_png_itxt(&bogus, "Description", "x");
         assert_eq!(out, bogus);
+    }
+
+    /// What matplotlib writes ahead of its root element.
+    const DOCTYPE: &str = r#"<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+"#;
+
+    #[test]
+    fn a_doctype_is_accepted_and_alt_text_lands_inside_the_root() {
+        for body in [
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"#,
+        ] {
+            let svg = format!("{DOCTYPE}{body}");
+            validate_xml(&svg).expect("a DOCTYPE is fine");
+            let out = inject_svg_desc(&svg, "alt words").unwrap();
+            assert!(out.starts_with(DOCTYPE), "{out}");
+            validate_xml(&out).expect("still well-formed");
+            let opt = roxmltree::ParsingOptions {
+                allow_dtd: true,
+                ..Default::default()
+            };
+            let doc = roxmltree::Document::parse_with_options(&out, opt).unwrap();
+            let first = doc.root_element().first_element_child().unwrap();
+            assert_eq!(first.tag_name().name(), "desc", "{out}");
+            assert_eq!(first.text(), Some("alt words"));
+            svg_to_png(&out).expect("renders");
+        }
+    }
+
+    #[test]
+    fn malformed_xml_after_a_doctype_names_line_and_column() {
+        let svg = format!("{DOCTYPE}<svg xmlns=\"http://www.w3.org/2000/svg\">a & b</svg>");
+        let err = validate_xml(&svg).unwrap_err().to_string();
+        assert!(
+            err.contains("well-formed XML") && err.contains("4:"),
+            "{err}"
+        );
+    }
+
+    /// roxmltree caps nesting (billion laughs) but not one large entity
+    /// referenced many times, so entity declarations are refused outright.
+    #[test]
+    fn entity_declarations_are_refused_quickly() {
+        let mut laughs = String::from("<!DOCTYPE svg [<!ENTITY a0 \"lol\">");
+        for i in 1..10 {
+            let refs = format!("&a{};", i - 1).repeat(10);
+            laughs.push_str(&format!("<!ENTITY a{i} \"{refs}\">"));
+        }
+        laughs.push_str("]><svg xmlns=\"http://www.w3.org/2000/svg\">&a9;</svg>");
+        // 1 MiB of text, 1000 times over: 1 GiB if expanded.
+        let quadratic = format!(
+            "<!DOCTYPE svg [<!ENTITY a \"{}\">]><svg xmlns=\"http://www.w3.org/2000/svg\">{}</svg>",
+            "x".repeat(1 << 20),
+            "&a;".repeat(1000)
+        );
+        for bomb in [laughs, quadratic] {
+            let start = std::time::Instant::now();
+            for err in [
+                validate_xml(&bomb).unwrap_err().to_string(),
+                inject_svg_desc(&bomb, "x").unwrap_err().to_string(),
+            ] {
+                assert!(err.contains("ENTITY"), "{err}");
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        }
+    }
+
+    #[test]
+    fn an_embedded_svg_cannot_expand_entities() {
+        let bomb = r#"<!DOCTYPE svg [<!ENTITY a "x">]><svg xmlns="http://www.w3.org/2000/svg" width="5" height="5"><desc>&a;</desc></svg>"#;
+        let fine = format!(
+            r#"{DOCTYPE}<svg xmlns="http://www.w3.org/2000/svg" width="5" height="5"><rect width="5" height="5"/></svg>"#
+        );
+        let embed = |href: &str| {
+            svg_to_png(&format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image width="5" height="5" href="{href}"/></svg>"#
+            ))
+        };
+        let data =
+            |mime: &str, bytes: &[u8]| format!("data:{mime};base64,{}", STANDARD.encode(bytes));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bomb.svg");
+        std::fs::write(&file, bomb).unwrap();
+        // An embedded SVG that itself embeds the bomb.
+        let nested = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="5" height="5"><image width="5" height="5" href="{}"/></svg>"#,
+            data("image/svg+xml", bomb.as_bytes())
+        );
+        for href in [
+            data("image/svg+xml", bomb.as_bytes()),
+            data("text/plain", bomb.as_bytes()),
+            data("image/svg+xml", &[0x1f, 0x8b, 8, 0]),
+            data("image/svg+xml", nested.as_bytes()),
+            file.display().to_string(),
+        ] {
+            let err = embed(&href).expect_err("refused").to_string();
+            assert!(err.contains("embedded SVG"), "{err}");
+        }
+        let png = embed(&data("image/svg+xml", fine.as_bytes())).expect("renders");
+        let drawn = tiny_skia::Pixmap::decode_png(&png).unwrap();
+        assert!(drawn.pixels().iter().any(|p| p.alpha() > 0), "not drawn");
+    }
+
+    #[test]
+    fn rasterize_refuses_entities_without_validate_xml() {
+        let svg = r#"<!DOCTYPE svg [<!ENTITY a "x">]><svg xmlns="http://www.w3.org/2000/svg" width="5" height="5"><desc>&a;</desc></svg>"#;
+        let err = rasterize(svg).unwrap_err().to_string();
+        assert!(err.contains("ENTITY"), "{err}");
+    }
+
+    #[test]
+    fn alt_text_goes_after_a_root_tag_with_gt_in_an_attribute() {
+        for (svg, attr) in [
+            (
+                r#"<svg xmlns="http://www.w3.org/2000/svg" data-a="x > y"><rect/></svg>"#,
+                "x > y",
+            ),
+            (
+                r#"<svg xmlns="http://www.w3.org/2000/svg" data-a='"/>'><rect/></svg>"#,
+                "\"/>",
+            ),
+            (
+                r#"<svg xmlns="http://www.w3.org/2000/svg" data-a="/>"/>"#,
+                "/>",
+            ),
+        ] {
+            let out = inject_svg_desc(svg, "alt words").unwrap();
+            let doc = roxmltree::Document::parse(&out).expect(&out);
+            let root = doc.root_element();
+            assert_eq!(root.attribute("data-a"), Some(attr));
+            assert_eq!(
+                root.first_element_child().unwrap().text(),
+                Some("alt words")
+            );
+        }
+    }
+
+    #[test]
+    fn image_files_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = r#"<svg xmlns="http://www.w3.org/2000/svg" width="5" height="5"><rect width="5" height="5"/></svg>"#;
+        std::fs::write(dir.path().join("i.svg"), inner).unwrap();
+        std::fs::write(dir.path().join("i.png"), svg_to_png(inner).unwrap()).unwrap();
+        for file in ["i.svg", "i.png"] {
+            let href = dir.path().join(file);
+            let png = svg_to_png(&format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><image width="5" height="5" href="{}"/></svg>"#,
+                href.display()
+            ))
+            .unwrap();
+            let drawn = tiny_skia::Pixmap::decode_png(&png).unwrap();
+            assert!(
+                drawn.pixels().iter().any(|p| p.alpha() > 0),
+                "{file} not drawn"
+            );
+        }
     }
 }

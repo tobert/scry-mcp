@@ -1517,3 +1517,56 @@ fn display_outputs_are_saved_under_the_notebook() {
     assert!(!out.join(".tmp.3-9.png.123").exists());
     assert!(out.join("3-1.png").exists());
 }
+
+// --- a board's size is its image's ---------------------------------------------------
+
+const SMALL_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100"/></svg>"#;
+
+#[tokio::test]
+async fn the_archived_size_is_the_published_images() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    let (server, archive) = archived_server(&dir, worker_config(), Duration::from_secs(10)).await;
+    let client = client_for(server).await;
+    let r = call(&client, "small", &format!("svg('{SMALL_SVG}')")).await;
+    assert!(!is_error(&r), "{r}");
+    let meta = archive
+        .reader()
+        .unwrap()
+        .meta("small", 1)
+        .unwrap()
+        .expect("version 1");
+    assert_eq!((meta.width, meta.height), (200, 100));
+    release(client, archive).await;
+}
+
+/// Older versions of scry recorded `whiteboard`'s canvas as the size. Such
+/// an archive still loads, reports the image's size, and isn't rewritten.
+#[test]
+fn a_version_that_recorded_the_canvas_loads_with_the_images_size() {
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    let (archive, _) = Archive::open(&dir).unwrap();
+    let png = scry_mcp::render::rasterize(SMALL_SVG).unwrap().png;
+    let saved = archive
+        .save_board_version(&NewVersion {
+            board: "old",
+            svg: SMALL_SVG,
+            png: &png,
+            alt: "",
+            width: 800,
+            height: 600,
+            board_created_at: chrono::Utc::now(),
+            published_at: chrono::Utc::now(),
+            notebook: "old",
+            cell: 1,
+        })
+        .unwrap();
+    let on_disk = std::fs::read(&saved.meta).unwrap();
+    drop(archive);
+    let (_archive, loaded) = reopen(&dir);
+    let b = &loaded.boards[0];
+    assert_eq!((b.width, b.height), (200, 100));
+    assert_eq!(std::fs::read(&saved.meta).unwrap(), on_disk);
+}

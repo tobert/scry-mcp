@@ -66,7 +66,8 @@ pub struct OutputInfo {
     pub index: usize,
     pub kind: DisplayKind,
     pub mime: String,
-    /// The text, for text types (cut at 64 KiB; the archive has all of it).
+    /// The text, for text types except SVG (cut at 64 KiB; the archive has all
+    /// of it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// Where it is saved, if this instance archives.
@@ -114,8 +115,10 @@ impl OutputInfo {
             index: o.index,
             kind: o.kind,
             mime: o.mime.clone(),
+            // SVG source costs many tokens and is no use to read back.
             text: o
                 .text()
+                .filter(|_| o.mime != "image/svg+xml")
                 .map(|t| display::truncate_text(t, display::MAX_INLINE_TEXT).to_string()),
             archive_path: o.archive_path.as_ref().map(|p| p.display().to_string()),
             width: o.width,

@@ -216,7 +216,7 @@ async fn whiteboard_renders_png_over_both_lifecycles() {
         assert!(!image["data"].as_str().unwrap().is_empty());
         let text = result_text(&result);
         assert!(text.contains("Board: roundtrip"), "{text}");
-        assert!(text.contains("Size: 800x600"), "{text}");
+        assert!(text.contains("Size: 40x30"), "{text}");
         client.cancel().await.expect("cancel");
     }
 }
@@ -822,4 +822,145 @@ async fn cancelled_during_creation_never_runs_the_cell() {
     eprintln!("SANITY {r}");
     assert!(ran.exists(), "sanity: an uncancelled call runs");
     drop(client);
+}
+
+// --- what a board record says, and when one exists ----------------------------
+
+/// An SVG smaller than any canvas the tests ask for.
+const SMALL_SVG_CODE: &str = r#"svg('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100"/></svg>')"#;
+
+async fn board_list(client: &Client) -> String {
+    result_text(&to_json(
+        &client
+            .call_tool(rmcp::model::CallToolRequestParams::new("whiteboard_list"))
+            .await
+            .expect("whiteboard_list"),
+    ))
+}
+
+async fn board_size(state: &SharedState, name: &str) -> Option<(u32, u32)> {
+    let boards = state.boards.read().await;
+    boards.get(name).map(|b| (b.width, b.height))
+}
+
+/// `width`/`height` set the cell's `WIDTH`/`HEIGHT`; the size reported is
+/// the published image's.
+#[tokio::test]
+async fn a_boards_size_is_the_published_images_not_the_canvas_asked_for() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let state = AppState::new(None);
+    let server = ScryServer::new(
+        state.clone(),
+        Arc::new(executor(worker_config())),
+        ServerOptions::default(),
+    );
+    let client = client_for(server).await;
+    let code = format!("print(f'canvas {{WIDTH}}x{{HEIGHT}}')\n{SMALL_SVG_CODE}");
+
+    for (board, canvas, asked) in [
+        ("defaulted", None, "800x600"),
+        ("asked", Some((300, 400)), "300x400"),
+    ] {
+        let mut request = whiteboard_call(board, &code);
+        if let Some((w, h)) = canvas {
+            let args = request.arguments.as_mut().unwrap();
+            args.insert("width".into(), json!(w));
+            args.insert("height".into(), json!(h));
+        }
+        let r = to_json(&client.call_tool(request).await.expect("tools/call"));
+        assert!(!is_error(&r), "{r}");
+        let text = result_text(&r);
+        assert!(text.contains(&format!("canvas {asked}")), "{text}");
+        assert!(text.contains("Size: 200x100"), "{board}: {text}");
+        assert_eq!(board_size(&state, board).await, Some((200, 100)), "{board}");
+    }
+    let list = board_list(&client).await;
+    assert_eq!(list.matches("Size: 200x100").count(), 2, "{list}");
+
+    // The image's size on record doesn't leak into a later call's canvas.
+    let r = call(&client, "asked", "print(f'canvas {WIDTH}x{HEIGHT}')").await;
+    assert!(result_text(&r).contains("canvas 800x600"), "{r}");
+    client.cancel().await.expect("cancel");
+}
+
+/// Text in a font that isn't installed is still drawn, and the result says in
+/// what, whichever tool drew it.
+#[tokio::test]
+async fn a_substituted_font_is_named_in_the_result() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let server = ScryServer::new(
+        AppState::new(None),
+        Arc::new(executor(worker_config())),
+        ServerOptions::default(),
+    );
+    let client = client_for(server).await;
+    let code = "svg('<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\">\
+                <text y=\"15\" font-family=\"No Such Family\">hi</text></svg>')";
+    let told = "Font 'No Such Family' is not installed; its text is drawn in 'DejaVu Sans'";
+    let r = call(&client, "w", code).await;
+    assert!(!is_error(&r) && result_text(&r).contains(told), "{r}");
+    let Value::Object(args) = json!({ "notebook": "p", "code": code }) else {
+        unreachable!()
+    };
+    let r = to_json(
+        &client
+            .call_tool(rmcp::model::CallToolRequestParams::new("python").with_arguments(args))
+            .await
+            .expect("python"),
+    );
+    assert!(result_text(&r).contains(told), "{r}");
+    let notices = r["structuredContent"]["notices"].to_string();
+    assert!(notices.contains(told), "{notices}");
+}
+
+/// A board exists once something is published to it: a call that draws
+/// nothing, or fails, leaves none, and leaves an existing one as it was.
+#[tokio::test]
+async fn a_board_exists_only_once_something_is_published() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let state = AppState::new(None);
+    let mut events = state.event_tx.subscribe();
+    let server = ScryServer::new(
+        state.clone(),
+        Arc::new(executor(worker_config())),
+        ServerOptions::default(),
+    );
+    let client = client_for(server).await;
+
+    let nothing = [
+        ("quiet", "x = 1", false),
+        ("raises", RAISING_CODE, true),
+        ("bad-xml", MALFORMED_SVG_CODE, true),
+        ("draws-then-raises", "svg('<svg/>')\n1/0", true),
+    ];
+    for (board, code, fails) in nothing {
+        let r = call(&client, board, code).await;
+        assert_eq!(is_error(&r), fails, "{board}: {r}");
+        assert_eq!(board_size(&state, board).await, None, "{board}");
+    }
+    let list = board_list(&client).await;
+    assert!(list.contains("No boards yet"), "{list}");
+    assert!(events.try_recv().is_err(), "no board, no event");
+    let closed = result_text(&to_json(
+        &client.call_tool(close_call("quiet")).await.expect("close"),
+    ));
+    assert!(closed.contains("Closed notebook 'quiet'"), "{closed}");
+    assert!(!closed.contains("Its board stays"), "{closed}");
+
+    // The first publish creates the board, whichever call it is.
+    let r = call(&client, "raises", SMALL_SVG_CODE).await;
+    assert!(result_text(&r).contains("Version: 1"), "{r}");
+    let event = events.try_recv().expect("an event for the new board");
+    assert!(
+        matches!(event.event_type, scry_mcp::board::BoardEventType::Created),
+        "{event:?}"
+    );
+
+    let before = board_list(&client).await;
+    for (_, code, _) in nothing {
+        call(&client, "raises", code).await;
+    }
+    assert_eq!(board_list(&client).await, before);
+    assert!(events.try_recv().is_err(), "nothing changed, no event");
+    client.cancel().await.expect("cancel");
 }

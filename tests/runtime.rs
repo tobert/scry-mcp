@@ -1154,6 +1154,23 @@ class Img:
     rig.done().await;
 }
 
+#[tokio::test]
+async fn svg_with_a_doctype_is_published_with_its_alt_text() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let rig = Rig::new(worker_config(), options()).await;
+    let code = r#"svg("""<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>""")"#;
+    let mut call = whiteboard_call("dtd", code);
+    call.arguments
+        .as_mut()
+        .unwrap()
+        .insert("alt".into(), json!("a box"));
+    let r = to_json(&rig.client.call_tool(call).await.expect("tools/call"));
+    assert!(!is_error(&r), "{r}");
+    assert_eq!(images(&r).len(), 1, "{r}");
+}
+
 // --- matplotlib -----------------------------------------------------------------
 
 #[tokio::test]
@@ -1188,7 +1205,13 @@ async fn plot_loadout_shows_figures_like_the_inline_backend() {
         ["image/svg+xml", "image/png", "text/plain"],
         "{outs:#?}"
     );
-    assert!(outs[0]["text"].as_str().unwrap().contains("<svg"));
+    // The source is archived, not repeated in the result, and matplotlib's
+    // DOCTYPE is no error.
+    assert!(outs[0].get("text").is_none(), "{:#?}", outs[0]);
+    assert!(outs[0].get("note").is_none(), "{:#?}", outs[0]);
+    assert!(!r.to_string().contains("SVG parse error"), "{r}");
+    assert_eq!(outs[2]["mime"], "text/plain");
+    assert!(outs[2]["text"].is_string());
     assert_eq!(outs[1]["inline"], true);
     let imgs = images(&r);
     assert_eq!(imgs.len(), 1);
