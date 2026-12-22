@@ -34,9 +34,9 @@ sandbox on, these are also the only modules `import` accepts.
 - `display(obj)` and a bare expression on the last line show values as
   text, which is handy for checking coordinates before drawing.
 - DejaVu Sans and DejaVu Sans Mono are built in, and installed fonts work by
-  name; generic families (`sans-serif`, `monospace`) are the safe choice. If a
-  named font isn't installed, scry draws with a similar one and says so in the
-  result.
+  name; generic families (`sans-serif`, `monospace`) are the safe choice. End a list
+  with one (`Menlo, monospace`) to choose the fallback; otherwise, if a named
+  font isn't installed, scry draws with a similar one and says so in the result.
 
 ## Patterns
 

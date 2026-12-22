@@ -60,10 +60,9 @@ fn find_family<'a>(db: &'a fontdb::Database, name: &str) -> Option<&'a str> {
 }
 
 fn set_generic_families(db: &mut fontdb::Database) {
-    let serif = SERIFS
-        .into_iter()
-        .find(|name| find_family(db, name).is_some());
-    db.set_serif_family(serif.unwrap_or(SANS));
+    let serif = SERIFS.into_iter().find_map(|name| find_family(db, name));
+    let serif = serif.unwrap_or(SANS).to_string();
+    db.set_serif_family(serif);
     db.set_sans_serif_family(SANS);
     db.set_monospace_family(MONO);
     db.set_cursive_family(SANS);
@@ -172,27 +171,28 @@ fn choose<'a>(
             };
         }
     }
-    let known = names.iter().find_map(|name| known_family(name));
-    let compatible = |list: &[&str]| list.iter().find_map(|name| find(name));
+    // The first same-width font for any of the names, of one kind if given.
+    let known = || names.iter().filter_map(|name| known_family(name));
+    let compatible = |wanted: Option<Kind>| {
+        known()
+            .filter(|(kind, _)| wanted.is_none_or(|w| w == *kind))
+            .find_map(|(_, list)| list.iter().find_map(|name| find(name)))
+    };
     if let Some(fallback) = fallback {
         let wanted = match fallback {
-            Serif => Some(Kind::Serif),
-            SansSerif => Some(Kind::Sans),
-            Monospace => Some(Kind::Mono),
-            _ => None,
+            Serif => Kind::Serif,
+            SansSerif => Kind::Sans,
+            Monospace => Kind::Mono,
+            _ => return Choice::AsWritten,
         };
-        return match known {
-            Some((kind, list)) if Some(kind) == wanted => {
-                compatible(list).map_or(Choice::AsWritten, Choice::StandIn)
-            }
-            _ => Choice::AsWritten,
-        };
+        return compatible(Some(wanted)).map_or(Choice::AsWritten, Choice::StandIn);
     }
-    let (kind, list) = known.unwrap_or((Kind::Sans, &[]));
-    Choice::StandIn(compatible(list).unwrap_or(match kind {
-        Kind::Serif => generic.serif,
-        Kind::Sans => generic.sans,
-        Kind::Mono => generic.mono,
+    // Without a generic, the first name we recognize sets the kind.
+    let kind = known().next().map(|(kind, _)| kind);
+    Choice::StandIn(compatible(kind).unwrap_or(match kind {
+        Some(Kind::Serif) => generic.serif,
+        Some(Kind::Mono) => generic.mono,
+        Some(Kind::Sans) | None => generic.sans,
     }))
 }
 
@@ -629,6 +629,15 @@ mod tests {
         assert_eq!(pick(&[named("Menlo"), SansSerif], have), AsWritten);
         assert_eq!(pick(&[named("Arial"), SansSerif], have), lib);
         assert_eq!(pick(&[named("Arial"), SansSerif], &[]), AsWritten);
+        // Any name in the list can bring the same-width font.
+        assert_eq!(
+            pick(&[named("Menlo"), named("Arial"), SansSerif], have),
+            lib
+        );
+        assert_eq!(
+            pick(&[named("Consolas"), named("Courier New")], &["Cousine"]),
+            StandIn("Cousine")
+        );
         // No generic: same widths, then the same kind, then sans-serif.
         for name in ["Arial", "arial", "Helvetica"] {
             assert_eq!(pick(&[named(name)], have), lib);
@@ -676,6 +685,7 @@ mod tests {
             "{told:?}"
         );
         assert!(notes("sans-serif").is_empty());
+        assert!(notes("").is_empty(), "{:?}", notes(""));
         assert!(notes("No Such Family, sans-serif").is_empty());
     }
 

@@ -88,9 +88,9 @@ Amy made these. Ask before changing one.
   document and in embedded SVG images; usvg would expand them without a size limit.
   `render::guarded_images` must cover every type usvg's own resolver parses as SVG.
 - `fonts/` is compiled in and loaded before system fonts, so `sans-serif` and
-  `monospace` look the same everywhere (`serif` uses the system's, if any). When a
-  render swaps a font or lacks a character, the result says so
-  (`render::Raster::notes`).
+  `monospace` look the same everywhere (`serif` uses the system's, if any). The
+  result says when a font is swapped or a character is in no font
+  (`render::Raster::notes`), but not when the author's list had a generic family.
 - A board record exists only once something is published to it, and its size is the
   image's. `width` and `height` only set `WIDTH` and `HEIGHT` in the cell.
 - `src/display.rs` fits images to kaijutsu's inline budget: 5 MiB per image, 12 MiB
