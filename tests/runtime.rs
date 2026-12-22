@@ -720,6 +720,14 @@ async fn unavailable_loadouts_are_listed_with_the_reason_and_refused() {
         "{i}"
     );
     assert!(i.contains("scry_no_such_module_xyz"), "{i}");
+    // No guide for what can't be used.
+    let guides = rig.client.list_all_resources().await.unwrap();
+    let has = |name: &str| {
+        guides
+            .iter()
+            .any(|r| r.uri == scry_mcp::skills::guide_uri(name))
+    };
+    assert!(has("mini") && !has("broken"), "{guides:?}");
     let enum_ = &rig.tool("python").input_schema["properties"]["loadout"]["enum"];
     assert!(
         !enum_.as_array().unwrap().iter().any(|v| v == "broken"),

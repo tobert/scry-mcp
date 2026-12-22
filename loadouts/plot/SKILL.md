@@ -47,3 +47,6 @@ ax.plot(x, np.cos(x), label="cos")
 ax.set_title("Two waves")
 ax.legend();
 ```
+
+Examples: `examples/two_waves.py` (lines) and `examples/histogram_grid.py`
+(subplots).

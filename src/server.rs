@@ -779,7 +779,7 @@ impl ScryServer {
         let guide = match skills.read(&guide) {
             Ok(_) => format!(
                 "Read the guide {guide} before your first drawing (as a skill or a resource); \
-                 other loadouts have one too. "
+                 other available loadouts have one too. "
             ),
             Err(_) => String::new(),
         };

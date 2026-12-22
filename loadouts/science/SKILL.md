@@ -46,3 +46,6 @@ optimize.minimize_scalar(lambda t: (t - 3) ** 2 + 1).x
 G = nx.karate_club_graph()
 nx.shortest_path(G, 0, 33)
 ```
+
+Examples: `examples/fit_and_table.py`, `examples/graph_paths.py` and
+`examples/symbolic_calculus.py`.

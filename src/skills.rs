@@ -114,3 +114,63 @@ impl Skills {
         Ok(ReadResourceResult::new(vec![contents]))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::loadout::load_dir;
+
+    /// Every field a loadout may have, and awkward example names.
+    #[test]
+    fn a_user_loadout_keeps_its_whole_frontmatter_and_its_examples() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("mine");
+        std::fs::create_dir_all(dir.join("examples")).unwrap();
+        let skill_md = "---\nname: mine\ndescription: A valid loadout.\nlicense: MIT\n\
+            compatibility: scry\nmetadata:\n  author: me\nallowed-tools: python\n---\nHello.\n";
+        std::fs::write(dir.join("SKILL.md"), skill_md).unwrap();
+        std::fs::write(dir.join("loadout.toml"), "").unwrap();
+        std::fs::write(dir.join("examples/two words 100%.py"), "1\n").unwrap();
+        let mut skills = Skills::default();
+        skills.add(&load_dir(&dir).unwrap());
+
+        let uri = guide_uri("mine");
+        let got = serde_json::to_value(skills.get(&uri).unwrap()).unwrap();
+        assert_eq!(
+            got["skill"]["frontmatter"],
+            serde_json::json!({
+                "name": "mine",
+                "description": "A valid loadout.",
+                "license": "MIT",
+                "compatibility": "scry",
+                "metadata": {"author": "me"},
+                "allowed-tools": "python",
+            })
+        );
+        let example = "skill://scry/mine/examples/two%20words%20100%25.py";
+        let files: Vec<&str> = got["skill"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["uri"].as_str().unwrap())
+            .collect();
+        assert_eq!(files, [uri.as_str(), example]);
+        assert!(skills.read(example).is_ok());
+        assert!(skills.get("skill://scry/other/SKILL.md").is_err());
+    }
+
+    /// Built-in guides name their examples, which `resources/list` doesn't.
+    #[test]
+    fn guides_name_their_examples() {
+        for loadout in LoadoutSet::builtin().iter() {
+            for example in &loadout.examples {
+                assert!(
+                    loadout.skill_md.contains(&example.path),
+                    "{} doesn't mention {}",
+                    loadout.name,
+                    example.path
+                );
+            }
+        }
+    }
+}

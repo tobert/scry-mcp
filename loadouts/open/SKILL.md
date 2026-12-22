@@ -35,3 +35,5 @@ installed can be imported.
 out = subprocess.run(["uname", "-sr"], capture_output=True, text=True, check=True)
 out.stdout.strip()
 ```
+
+Examples: `examples/environment.py`.
