@@ -1,6 +1,6 @@
 //! `scry-mcp serve`: MCP over Streamable HTTP on a Unix socket, driven the
 //! way kaijutsu drives it — rmcp's `transport-streamable-http-client-unix-socket`
-//! client at `http://localhost/mcp` — with both the current rmcp (3.16) and
+//! client at `http://localhost/mcp` — with both the current rmcp (3.17) and
 //! the 3.11.0 client in kaijutsu's deployed builds, and both lifecycles.
 
 mod common;

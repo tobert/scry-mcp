@@ -1381,3 +1381,93 @@ async fn tools_list_fits_the_prose_budget() {
 }
 
 const TOOLS_LIST_BUDGET: usize = 6 * 1024;
+
+// --- skills and resources ----------------------------------------------------
+
+const SVG_SKILL: &str = "skill://scry/svg/SKILL.md";
+
+fn resource_text(r: &rmcp::model::ReadResourceResult) -> (String, String) {
+    let v = to_json(r);
+    let c = &v["contents"][0];
+    (
+        c["text"].as_str().expect("text contents").to_string(),
+        c["mimeType"].as_str().expect("a MIME type").to_string(),
+    )
+}
+
+/// Every loadout that can run here is a skill, on both protocol versions,
+/// and each file it lists can be read and matches its digest.
+#[tokio::test]
+async fn loadouts_are_served_as_skills() {
+    let _wd = Watchdog::new(WATCHDOG);
+    for client in [
+        initialize_client(ProtocolVersion::V_2025_11_25).await,
+        discover_client().await,
+    ] {
+        let skills = client.list_all_skills().await.expect("skills/list");
+        let names: Vec<&str> = skills.iter().map(|s| s.name()).collect();
+        // `open` can't be used under the sandbox.
+        assert_eq!(names, ["plot", "science", "svg"]);
+        rmcp::model::validate_skills(&skills).expect("valid skills");
+        for skill in &skills {
+            let rmcp::model::SkillResources::Files(files) = &skill.resources else {
+                panic!("{} should list its files", skill.uri);
+            };
+            assert!(files.len() > 1, "{} has examples", skill.uri);
+            for file in files {
+                let read = client
+                    .read_resource(rmcp::model::ReadResourceRequestParams::new(&file.uri))
+                    .await
+                    .unwrap_or_else(|e| panic!("{}: {e}", file.uri));
+                let (text, mime) = resource_text(&read);
+                file.verify(text.as_bytes()).expect("size and digest");
+                let markdown = file.uri.ends_with(".md");
+                assert_eq!(
+                    mime,
+                    if markdown {
+                        "text/markdown"
+                    } else {
+                        "text/x-python"
+                    }
+                );
+            }
+        }
+        let got = client
+            .get_skill(rmcp::model::GetSkillRequestParams::new(SVG_SKILL))
+            .await
+            .expect("skills/get");
+        assert_eq!(got.skill.uri, SVG_SKILL);
+        client.cancel().await.expect("cancel");
+    }
+}
+
+/// Clients without the extension find the same guides as resources.
+#[tokio::test]
+async fn skill_guides_are_listed_as_resources() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let client = initialize_client(ProtocolVersion::V_2025_11_25).await;
+    let info = client.peer_info().expect("server info");
+    assert!(info.capabilities.resources.is_some());
+    assert!(info.capabilities.supports_skills());
+    let resources = client.list_all_resources().await.expect("resources/list");
+    let svg = resources
+        .iter()
+        .find(|r| r.uri == SVG_SKILL)
+        .unwrap_or_else(|| panic!("{resources:?}"));
+    assert_eq!(svg.mime_type.as_deref(), Some("text/markdown"));
+    assert!(svg.description.as_ref().is_some_and(|d| !d.is_empty()));
+    let instructions = info.instructions.clone().unwrap();
+    assert!(instructions.contains(SVG_SKILL), "{instructions}");
+    for uri in [
+        "skill://scry/open/SKILL.md",
+        "skill://scry/svg/../../../etc/passwd",
+        "file:///etc/passwd",
+    ] {
+        let err = client
+            .read_resource(rmcp::model::ReadResourceRequestParams::new(uri))
+            .await
+            .expect_err(uri);
+        assert!(err.to_string().contains("not found"), "{uri}: {err}");
+    }
+    client.cancel().await.expect("cancel");
+}
