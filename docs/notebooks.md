@@ -162,13 +162,26 @@ shown or rendered. MIME types outside that list are dropped with a
 notice. `svg(markup)` publishes the notebook's board
 (named after the notebook, sized to the SVG's own width and height).
 
+**Measuring.** Every notebook has `scry.measure(text, size=16,
+font="sans-serif", weight="normal")`, which returns `(width, height, ascent)` as
+scry will draw it, and `scry.inspect(markup)`, which lists each drawn element
+with its box on the canvas. Both use the renderer's own layout, in the notebook's
+worker. Boxes leave out strokes and aren't cut by clip paths. The `svg` loadout's guide shows how to use them.
+
+**Fit check.** A drawing's result notes text that runs past the canvas by more
+than 2px or is outside it, sticks out of the box, ellipse or diamond it is on, or
+overlaps other text, up to five notes and a count. Slanted text is only checked
+against the canvas, and clipped or masked text not at all. Doubtful cases get no
+note. Beyond the canvas check, only the first 2,000 labels and 5,000 shapes are
+compared. Notes never stop a drawing from being published.
+
 **SVG rules.** A DOCTYPE is fine, but SVG that declares XML entities is refused,
 embedded SVG images included, because expanding them can exhaust memory. Embedded
 gzipped SVG is refused too. A cell that raises an error doesn't publish its board.
 SVG source is never repeated in `structuredContent`. DejaVu Sans and DejaVu Sans
 Mono (regular and bold) are built in and serve as `sans-serif`, `monospace` and
 the default. System fonts can be used by name, stand in for `serif`, and supply
-characters DejaVu lacks, such as Japanese. A named font that isn't installed is
+characters DejaVu lacks, such as Japanese, in the nearest weight installed. A named font that isn't installed is
 replaced: Arial, Helvetica, Times and Courier by a font of the same widths
 (Liberation, for example) if present, other names by their kind, and anything
 unrecognized by sans-serif. The result says so. If the `font-family` list has a

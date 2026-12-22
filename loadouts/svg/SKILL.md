@@ -41,6 +41,35 @@ sandbox on, these are also the only modules `import` accepts.
   with one (`Menlo, monospace`) to choose the fallback; otherwise, if a named
   font isn't installed, scry draws with a similar one and says so in the result.
 
+## Make text fit
+
+`scry.measure(text, size=16, font="sans-serif", weight="normal")` gives the
+`(width, height, ascent)` text will have when drawn. Size boxes from it
+instead of guessing:
+
+```python
+w, h, ascent = scry.measure("whiteboard_write", 16)
+box = f'<rect x="{x}" y="{y}" width="{w + 24}" height="{h + 16}" rx="8" fill="#eef"/>'
+label = f'<text x="{x + 12}" y="{y + 8 + ascent}" font-size="16" font-family="sans-serif">whiteboard_write</text>'
+```
+
+- Put the same `font-size`, `font-family` and `font-weight` in the markup.
+  Without a `font-size`, SVG text is 12px.
+- `y` on `<text>` is the baseline, not the top: `top + ascent`.
+- `"\n"` in the text measures several lines, 1.2 font sizes apart. SVG itself
+  ignores newlines, so draw each line as its own `<text>`, or as a `<tspan>`
+  with `x` and `dy="1.2em"`.
+
+`scry.inspect(markup)` lists what the markup draws, in order, each with its box
+on the canvas after transforms: `{"kind": "shape", "id": "b", "x": 10, "y": 20,
+"width": 80, "height": 40}`. `kind` is `text` (with its `text`), `shape`,
+`image`, or `group` (only groups with an `id`). Use it to place something next
+to a path, a rotated label or a `<use>`.
+
+Every published drawing is also checked. The result notes text that runs past
+the canvas, sticks out of the shape it is on, or overlaps other text. Fix those
+and draw again.
+
 ## Patterns
 
 Build the markup as a list of strings and join it:
@@ -54,4 +83,5 @@ parts.append('</svg>')
 svg("".join(parts))
 ```
 
-See the examples for a labelled diagram and a seeded generative pattern.
+See the examples for a diagram with boxes sized to their labels, and a seeded
+generative pattern.

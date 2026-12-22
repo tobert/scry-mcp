@@ -1493,3 +1493,48 @@ async fn image_numbers_count_the_board_image_and_mimebundle_extras_are_noted() {
     );
     rig.done().await;
 }
+
+/// `scry.measure` and `scry.inspect` reach the renderer from a sandboxed
+/// cell, and a drawing with a problem says so in its result.
+#[tokio::test]
+async fn cells_can_measure_and_inspect_and_are_told_what_does_not_fit() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let rig = Rig::new(worker_config(), options()).await;
+    let r = rig
+        .run(
+            "m",
+            r#"
+size = scry.measure("whiteboard_delete", 16)
+w, h, ascent = size
+assert (w, h, ascent) == (size.width, size.height, size.ascent)
+assert 100 < w < 200 and ascent < h, size
+assert scry.measure("wide", 16, font="monospace", weight="bold").width > 0
+def doc(box):
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="400" height="100">'
+            f'<rect id="b" x="100" y="20" width="{box}" height="40" fill="none" stroke="red"/>'
+            f'<text x="{100 + box / 2}" y="45" text-anchor="middle" font-family="sans-serif" font-size="16">whiteboard_delete</text></svg>')
+box, label = scry.inspect(doc(w + 20))
+assert box["kind"] == "shape" and box["id"] == "b" and box["x"] == 100, box
+assert label["text"] == "whiteboard_delete" and abs(label["width"] - w) < 1, label
+for bad in (lambda: scry.measure("a", 0), lambda: scry.inspect("<svg"), lambda: scry.measure("a", 16, weight="x")):
+    try:
+        bad()
+    except ValueError as e:
+        print("refused:", e)
+svg(doc(w + 20))
+"#,
+        )
+        .await;
+    let s = sc(&r);
+    assert_eq!(s["cell"]["status"], "ok", "{r}");
+    assert_eq!(s["stdout"].as_str().unwrap().matches("refused:").count(), 3);
+    assert_eq!(s["notices"], json!([]), "a box sized to its label fits");
+
+    let r = rig.run("m", "svg(doc(60))").await;
+    let notices = sc(&r)["notices"].to_string();
+    assert!(
+        notices.contains("whiteboard_delete") && notices.contains("wider than"),
+        "{r}"
+    );
+    rig.done().await;
+}

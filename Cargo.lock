@@ -1791,6 +1791,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2",
+ "skrifa",
  "tempfile",
  "tiny-skia",
  "tokio",

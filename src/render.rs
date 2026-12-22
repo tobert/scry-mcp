@@ -1,6 +1,9 @@
 use crate::board::html_escape;
 use crate::error::ScryError;
 use std::collections::{BTreeSet, HashMap};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use usvg::{FontResolver, fontdb};
@@ -38,7 +41,7 @@ static FONTDB: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
     Arc::new(db)
 });
 
-fn embedded_fonts() -> fontdb::Database {
+pub(crate) fn embedded_fonts() -> fontdb::Database {
     let mut db = fontdb::Database::new();
     for font in EMBEDDED_FONTS {
         db.load_font_source(fontdb::Source::Binary(Arc::new(font)));
@@ -196,6 +199,44 @@ fn choose<'a>(
     }))
 }
 
+/// The installed face with `c` closest to `font` in style and weight. usvg's
+/// own choice is the first in file order, so Japanese came out in "Black".
+/// Keys are face positions, as in [`usvg::FontdbResolver`].
+fn nearest_fallback(
+    db: &fontdb::Database,
+    c: char,
+    font: &usvg::Font,
+    used: &[usvg::FontKey],
+) -> Option<usvg::FontKey> {
+    let mut faces: Vec<_> = db
+        .faces()
+        .enumerate()
+        .map(|(i, face)| (usvg::FontKey(i as u64), face))
+        .filter(|(key, _)| !used.contains(key))
+        .collect();
+    let (style, stretch) = (font.style().into(), font.stretch().into());
+    // Stable, so equals stay in file order.
+    faces.sort_by_key(|(_, face)| {
+        (
+            face.style != style,
+            face.stretch != stretch,
+            face.weight.0.abs_diff(font.weight()),
+        )
+    });
+    let has_char = |id| {
+        db.with_face_data(id, |data, index| {
+            let font = skrifa::FontRef::from_index(data, index).ok()?;
+            skrifa::charmap::Charmap::new(&font).map(c)
+        })
+        .flatten()
+        .is_some()
+    };
+    faces
+        .into_iter()
+        .find(|(_, face)| has_char(face.id))
+        .map(|(key, _)| key)
+}
+
 /// One render's font choices: the shared resolver, plus stand-ins for fonts
 /// that aren't installed, recorded so the model can be told.
 #[derive(Default)]
@@ -261,7 +302,7 @@ impl FontResolver for RenderFonts {
         font: &usvg::Font,
         used: &[usvg::FontKey],
     ) -> Option<usvg::FontKey> {
-        let found = FONT_RESOLVER.select_fallback(c, font, used);
+        let found = nearest_fallback(&FONTDB, c, font, used);
         if found.is_none() {
             let mut missing = self.missing.lock().unwrap_or_else(|e| e.into_inner());
             missing.insert(c);
@@ -281,7 +322,8 @@ const MAX_DIMENSION: u32 = 8192;
 #[derive(Debug)]
 pub struct Raster {
     pub png: Vec<u8>,
-    /// What was drawn differently than asked, one sentence each.
+    /// What was drawn differently than asked, and text that doesn't fit, one
+    /// sentence each.
     pub notes: Vec<String>,
 }
 
@@ -290,8 +332,10 @@ fn svg_to_png(svg: &str) -> Result<Vec<u8>, ScryError> {
     rasterize(svg).map(|r| r.png)
 }
 
-pub fn rasterize(svg_str: &str) -> Result<Raster, ScryError> {
-    refuse_entities(svg_str)?;
+/// Parse and lay out `svg`, with everything rendering checks for except its
+/// size. Also what was swapped or missing among its fonts, one sentence each.
+pub(crate) fn parse(svg: &str) -> Result<(usvg::Tree, Vec<String>), ScryError> {
+    refuse_entities(svg)?;
     // Used for text with no font-family at all.
     let options = usvg::Options {
         font_family: SANS.to_owned(),
@@ -303,7 +347,7 @@ pub fn rasterize(svg_str: &str) -> Result<Raster, ScryError> {
         font: &fonts,
         image_href: guarded_images(refused.clone()),
     };
-    let tree = usvg::Tree::from_str(svg_str, &options, &resolvers)?;
+    let tree = usvg::Tree::from_str(svg, &options, &resolvers)?;
     if refused.load(Ordering::Relaxed) {
         return Err(ScryError::SvgParse(
             "an embedded SVG image declares XML entities or is gzipped, which scry does not \
@@ -311,6 +355,13 @@ pub fn rasterize(svg_str: &str) -> Result<Raster, ScryError> {
                 .into(),
         ));
     }
+    // They hold a borrow of `fonts`.
+    drop(resolvers);
+    Ok((tree, fonts.into_notes()))
+}
+
+pub fn rasterize(svg: &str) -> Result<Raster, ScryError> {
+    let (tree, mut notes) = parse(svg)?;
     let size = tree.size().to_int_size();
 
     if size.width() == 0 || size.height() == 0 {
@@ -330,12 +381,8 @@ pub fn rasterize(svg_str: &str) -> Result<Raster, ScryError> {
     let png = pixmap
         .encode_png()
         .map_err(|e| ScryError::Render(e.to_string()))?;
-    // They hold a borrow of `fonts`.
-    drop(resolvers);
-    Ok(Raster {
-        png,
-        notes: fonts.into_notes(),
-    })
+    notes.extend(crate::inspect::check(&tree));
+    Ok(Raster { png, notes })
 }
 
 /// usvg's image loading, except that an embedded SVG gets the entity check
@@ -360,12 +407,35 @@ fn guarded_images(refused: Arc<AtomicBool>) -> usvg::ImageHrefResolver<'static> 
         // Read once, so what is checked is what is loaded. As text/plain,
         // usvg goes by the content.
         resolve_string: Box::new(move |href, options, resolvers| {
-            let path = options.get_abs_path(std::path::Path::new(href));
-            let data = std::fs::read(path).ok()?;
+            let path = options.get_abs_path(Path::new(href));
+            let data = read_image_file(&path)?;
             check_file("text/plain", &data)
                 .then(|| load_file("text/plain", Arc::new(data), options, resolvers))?
         }),
     }
+}
+
+/// Largest image file an SVG can link to, in bytes.
+const MAX_IMAGE_FILE: u64 = 64 << 20;
+
+/// The contents of a linked image. `None` if it can't be read, is too large,
+/// or isn't a regular file: a device or pipe may never end. What is checked is
+/// the open file, so swapping the path changes nothing, and opening doesn't
+/// wait for a pipe's writer.
+fn read_image_file(path: &Path) -> Option<Vec<u8>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_IMAGE_FILE {
+        return None;
+    }
+    let mut data = Vec::new();
+    // It may still be growing.
+    file.take(MAX_IMAGE_FILE + 1).read_to_end(&mut data).ok()?;
+    (data.len() as u64 <= MAX_IMAGE_FILE).then_some(data)
 }
 
 /// Whether an embedded document declares entities, or is gzipped (SVGZ), so
@@ -658,7 +728,7 @@ mod tests {
     fn test_family_names_ignore_case() {
         let mono = text_alpha(Some("DejaVu Sans Mono"), "Hello");
         assert_eq!(text_alpha(Some("dejavu sans mono"), "Hello"), mono);
-        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><text font-family="dejavu sans mono">x</text></svg>"#;
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="20"><text y="15" font-family="dejavu sans mono">x</text></svg>"#;
         assert_eq!(rasterize(svg).unwrap().notes, Vec::<String>::new());
     }
 
@@ -746,6 +816,41 @@ mod tests {
         };
         assert_eq!(lacks("→←↑↓↔⇒✓✗■▲●★─│┌≤≥≠≈∞∑√"), []);
         assert_eq!(lacks("日"), ['日'], "the check can fail");
+    }
+
+    /// usvg alone takes the first font file with the character, which for
+    /// Noto CJK is "Black" whatever weight was asked for.
+    #[test]
+    fn a_fallback_font_is_the_nearest_weight() {
+        let mut cjk: Vec<u16> = FONTDB
+            .faces()
+            .filter(|f| {
+                f.families
+                    .iter()
+                    .any(|(name, _)| name == "Noto Sans CJK JP")
+            })
+            .map(|f| f.weight.0)
+            .collect();
+        cjk.sort_unstable();
+        if !(cjk.contains(&400) && cjk.contains(&700) && cjk.contains(&900)) {
+            eprintln!("SKIP: needs Noto Sans CJK JP in 400, 700 and 900");
+            return;
+        }
+        let ink = |family: &str, weight: u16| -> u64 {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60"><text x="5" y="45" font-size="40" font-family="{family}" font-weight="{weight}">日本語</text></svg>"#
+            );
+            let png = svg_to_png(&svg).unwrap();
+            let pixmap = tiny_skia::Pixmap::decode_png(&png).unwrap();
+            pixmap.pixels().iter().map(|p| u64::from(p.alpha())).sum()
+        };
+        for weight in [400, 700, 900] {
+            let (fallback, direct) = (ink("sans-serif", weight), ink("Noto Sans CJK JP", weight));
+            assert!(
+                fallback.abs_diff(direct) * 50 < direct,
+                "weight {weight}: ink {fallback}, but {direct} when asked for by name"
+            );
+        }
     }
 
     #[test]
@@ -1000,6 +1105,42 @@ mod tests {
                 Some("alt words")
             );
         }
+    }
+
+    /// An endless, blocking or huge file must not hang the render or fill
+    /// memory.
+    #[test]
+    fn image_hrefs_must_be_regular_files_of_a_sane_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .unwrap();
+        let huge = dir.path().join("huge");
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(MAX_IMAGE_FILE + 1).unwrap();
+        for path in [Path::new("/dev/zero"), &fifo, &huge] {
+            assert!(read_image_file(path).is_none(), "{}", path.display());
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><image width="9" height="9" href="{}"/></svg>"#,
+                path.display()
+            );
+            let (sent, done) = std::sync::mpsc::channel();
+            std::thread::spawn(move || sent.send(rasterize(&svg).is_ok()));
+            assert_eq!(
+                done.recv_timeout(std::time::Duration::from_secs(2)),
+                Ok(true),
+                "{} is left out",
+                path.display()
+            );
+        }
+        file.set_len(5).unwrap();
+        assert_eq!(read_image_file(&huge), Some(vec![0; 5]));
     }
 
     #[test]
