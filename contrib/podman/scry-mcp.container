@@ -5,7 +5,7 @@
 #   podman build -t scry-mcp .
 #   cp contrib/podman/scry-mcp.container ~/.config/containers/systemd/
 #   systemctl --user daemon-reload
-#   systemctl --user start scry-mcp
+#   systemctl --user start scry-mcp      # `enable` is not needed, and fails
 #
 # It replaces contrib/systemd/scry-mcp.service: same unit name, socket and
 # archive. Remove that unit first, or it hides this one.
@@ -27,6 +27,7 @@ UserNS=keep-id:uid=1000,gid=1000
 
 # The same paths inside and out, so clients find the socket where a plain
 # `scry-mcp serve` puts it and the file paths in results open on the host.
+# With SELinux enforcing, add :z to both.
 Volume=%t/scry:%t/scry
 Volume=%S/scry:%S/scry
 Environment=XDG_RUNTIME_DIR=%t
@@ -49,7 +50,8 @@ ReadOnly=true
 DropCapability=all
 NoNewPrivileges=true
 RunInit=true
-PodmanArgs=--memory=4g --pids-limit=1024
+# Threads count as pids, and numpy starts one per core in each notebook.
+PodmanArgs=--memory=4g --pids-limit=4096
 # scry sends READY=1 when it can answer.
 Notify=true
 # scry takes up to 19 s to stop; see docs/serving.md.

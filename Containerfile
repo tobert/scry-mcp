@@ -35,6 +35,8 @@ RUN pip install --no-cache-dir --root-user-action=ignore \
     numpy matplotlib scipy sympy networkx pandas $PIP_EXTRA
 COPY --from=build /src/target/release/scry-mcp /usr/local/bin/scry-mcp
 COPY LICENSE /usr/share/doc/scry-mcp/LICENSE
+# The binary embeds these fonts.
+COPY fonts/LICENSE /usr/share/doc/scry-mcp/LICENSE.fonts
 
 RUN useradd --uid 1000 --create-home scry \
     && install -d -o scry -g scry -m 0700 /run/scry /state /state/scry

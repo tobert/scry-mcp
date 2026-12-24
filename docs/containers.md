@@ -6,7 +6,10 @@ freely: any import, `open()`, subprocesses, `pip install`. The `Containerfile`
 builds an image with scry, Python 3.14 and the packages the `plot` and `science`
 loadouts need.
 
-These instructions use rootless [Podman](https://podman.io) on Linux.
+These instructions use rootless [Podman](https://podman.io) on Linux with cgroup
+v2. They were tested with Podman 6.1; older versions may not know every Quadlet
+key. They have not been tested with SELinux enforcing, where the two host mounts
+need `:z`.
 
 ## Build
 
@@ -47,7 +50,8 @@ systemctl --user start scry-mcp
 journalctl --user -u scry-mcp -f
 ```
 
-It starts at login, or at boot after `loginctl enable-linger`. If you used
+It also starts at login, or at boot after `loginctl enable-linger`; a Quadlet
+needs no `systemctl enable`. If you used
 [the plain service](serving.md#running-as-a-systemd-user-service), disable it and
 remove its unit file and drop-ins first, because it has the same name.
 
@@ -75,13 +79,14 @@ With the Quadlet as shipped:
 | | |
 |---|---|
 | Your home directory and other host files | No. Only the mounts below are visible |
-| scry's archive and socket directory | **Yes, read and write.** Any cell can alter or delete archived boards |
+| All of `~/.local/state/scry` and `$XDG_RUNTIME_DIR/scry` | **Yes, read and write.** Any cell can alter or delete archived boards, including those of another scry that keeps its files there |
 | `/home/scry` | Yes. A volume (`scry-home`) that survives restarts |
-| Rest of the container | Read-only, except `/tmp`, which is emptied on restart |
+| Rest of the container | Read-only, except `/tmp`, `/var/tmp` and `/dev/shm`, which are emptied on restart |
 | Internet, LAN, tailnet | **Yes** |
-| Services on the host's loopback (`127.0.0.1`) | No |
+| Services bound only to the host's loopback (`127.0.0.1`) | No, with Podman's default `pasta` network. Check yours if you depend on it |
 | Services on the host's other addresses | **Yes**, like any machine on your network |
-| Memory and processes | At most 4 GB and 1024 |
+| Memory, and processes plus threads | At most 4 GB and 4096 |
+| Disk | **No limit.** The archive and home volume are on your disk, and scry never prunes the archive |
 
 A service on your network that trusts anyone who can connect also trusts these
 cells. `Network=none` cuts all of it, along with `pip install` and the gallery.
