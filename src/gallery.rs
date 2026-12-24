@@ -760,8 +760,8 @@ async fn gallery_index(State(state): State<GalleryState>) -> Html<String> {
     }
 
     if cards.is_empty() {
-        cards = "<p class=\"empty\">No boards yet. Use the whiteboard tool to create one.</p>"
-            .to_string();
+        cards =
+            "<p class=\"empty\">No boards yet. Use whiteboard_write to create one.</p>".to_string();
     }
 
     Html(page(
@@ -956,10 +956,17 @@ async fn version_page(
     State(state): State<GalleryState>,
     Path((name, version)): Path<(String, String)>,
 ) -> Response {
-    let (meta, svg) = match archived_version(&state, name, &version, VersionPart::Svg).await {
-        Ok(found) => found,
+    let (mut meta, svg) =
+        match archived_version(&state, name.clone(), &version, VersionPart::Svg).await {
+            Ok(found) => found,
+            Err(response) => return response,
+        };
+    match archived_version(&state, name, &version, VersionPart::Png).await {
+        Ok((_, png)) => meta.take_image_size(&png),
+        // Pruned by hand: the page still shows what is left.
+        Err(response) if response.status() == StatusCode::NOT_FOUND => {}
         Err(response) => return response,
-    };
+    }
     let name_html = html_escape(&meta.board);
     let name_url = url_encode(&meta.board);
     let v = meta.version;
@@ -973,11 +980,17 @@ async fn version_page(
     } else {
         format!(r#"<p class="alt">{}</p>"#, html_escape(&meta.alt))
     };
+    let live = state.view.read(|b| b.contains_key(&meta.board)).await;
+    let latest = if live {
+        format!(r#"<a href="/gallery/board/{name_url}">Latest version</a>"#)
+    } else {
+        "board deleted".to_string()
+    };
     let body = format!(
         r#"<header>
     <a href="/gallery/" class="back">&larr; Gallery</a>
     <h1>{name_html}</h1>
-    <span class="dim">Version {v} &middot; {w}x{h} &middot; Published {published} &middot; <a href="/gallery/board/{name_url}">Latest version</a></span>
+    <span class="dim">Version {v} &middot; {w}x{h} &middot; Published {published} &middot; {latest}</span>
 </header>
 <main>
     <div class="board-img">

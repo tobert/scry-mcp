@@ -13,6 +13,7 @@ and nothing process-wide (like `sys.modules`) is touched. This module's own
 functions use the real builtins too.
 """
 
+import collections
 import ast
 import base64
 import builtins as _builtins
@@ -255,8 +256,25 @@ def svg(content):
     _cell.svg = content
 
 
+Size = collections.namedtuple("Size", "width height ascent")
+
+
 class Scry:
-    """Helpers for loadout preludes: register_formatter, displayed, notice."""
+    """Drawing helpers (measure, inspect), and ones for loadout preludes
+    (register_formatter, displayed, notice)."""
+
+    def measure(self, text, size=16, font="sans-serif", weight="normal"):
+        """The Size(width, height, ascent) of `text` as scry will draw it, in
+        pixels; "\\n" starts a line, 1.2 font sizes down. `font` and `weight`
+        are SVG's font-family and font-weight. `ascent` is from the top to the
+        first baseline: for text whose top is at `top`, use y = top + ascent."""
+        return Size(*(round(v, 2) for v in _measure(str(text), size, font, str(weight))))
+
+    def inspect(self, markup):
+        """Every element that shows in SVG `markup`, in order, as dicts: kind ("text",
+        "shape", "image", or "group" if it has an id), id and text if any, and
+        its box on the canvas after all transforms: x, y, width, height."""
+        return _inspect(markup)
 
     def register_formatter(self, cls, fn):
         """Display instances of `cls` with `fn(obj) -> {mime: data}`
@@ -277,7 +295,10 @@ class Scry:
         _notice(text)
 
     def __repr__(self):
-        return "<scry helpers: register_formatter(cls, fn), displayed(obj), notice(text)>"
+        return (
+            "<scry helpers: measure(text, size, font, weight), inspect(markup), "
+            "register_formatter(cls, fn), displayed(obj), notice(text)>"
+        )
 
 
 scry = Scry()

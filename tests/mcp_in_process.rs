@@ -97,7 +97,10 @@ async fn discover_2026_07_28_stateless_lifecycle() {
     // No initialize was sent (Discover mode never falls back); tools/list
     // must work on per-request metadata alone.
     let names = tool_names(&client).await;
-    assert!(names.contains(&"whiteboard".to_string()), "got {names:?}");
+    assert!(
+        names.contains(&"whiteboard_write".to_string()),
+        "got {names:?}"
+    );
     client.cancel().await.expect("cancel");
 }
 
@@ -170,7 +173,14 @@ async fn discover_raw_json_rpc_without_initialize() {
         .collect();
     assert_eq!(
         names,
-        ["notebook_close", "python", "whiteboard", "whiteboard_list"]
+        [
+            "notebook_close",
+            "python",
+            "whiteboard_delete",
+            "whiteboard_list",
+            "whiteboard_view",
+            "whiteboard_write",
+        ]
     );
 }
 
@@ -183,7 +193,14 @@ async fn tools_list_is_deterministic() {
     // on HashMap iteration or on which handshake the client used.
     let a = initialize_client(ProtocolVersion::V_2025_11_25).await;
     let b = discover_client().await;
-    let expected = ["notebook_close", "python", "whiteboard", "whiteboard_list"];
+    let expected = [
+        "notebook_close",
+        "python",
+        "whiteboard_delete",
+        "whiteboard_list",
+        "whiteboard_view",
+        "whiteboard_write",
+    ];
     assert_eq!(tool_names(&a).await, expected);
     assert_eq!(tool_names(&b).await, expected);
     assert_eq!(tool_names(&a).await, expected, "stable on repeat");
@@ -216,7 +233,7 @@ async fn whiteboard_renders_png_over_both_lifecycles() {
         assert!(!image["data"].as_str().unwrap().is_empty());
         let text = result_text(&result);
         assert!(text.contains("Board: roundtrip"), "{text}");
-        assert!(text.contains("Size: 800x600"), "{text}");
+        assert!(text.contains("Size: 40x30"), "{text}");
         client.cancel().await.expect("cancel");
     }
 }
@@ -339,28 +356,40 @@ async fn tool_description_and_instructions_state_the_sandbox_posture() {
         config.sandbox = sandbox;
         let client = client_for(scry_server_with(config, fast_options(7))).await;
         let tools = client.list_all_tools().await.expect("tools/list");
-        let wb = tools.iter().find(|t| t.name == "whiteboard").unwrap();
-        let desc = wb.description.as_deref().unwrap();
-        let instructions = client
+        for t in &tools {
+            let desc = t.description.as_deref().unwrap();
+            assert!(
+                !desc.contains("sandbox") && !desc.contains("Archive:"),
+                "posture is stated once, in the instructions: {desc}"
+            );
+        }
+        let text = client
             .peer_info()
             .unwrap()
             .instructions
             .clone()
             .unwrap_or_default();
-        for text in [desc, instructions.as_str()] {
-            if sandbox {
-                assert!(text.contains("Python sandbox: ON"), "{text}");
-                assert!(
-                    text.contains("math, random, json"),
-                    "lists the allowlist: {text}"
-                );
-                assert!(text.contains("open()"), "names disabled builtins: {text}");
-            } else {
-                assert!(text.contains("Python sandbox: OFF"), "{text}");
-                assert!(text.contains("unrestricted"), "{text}");
-            }
-            assert!(text.contains("7s"), "states the cell timeout: {text}");
+        if sandbox {
+            assert!(text.contains("Python sandbox: ON"), "{text}");
+            assert!(
+                text.contains("math, random, json"),
+                "lists the allowlist: {text}"
+            );
+            assert!(text.contains("open()"), "names disabled builtins: {text}");
+            assert!(
+                text.contains("can still write files and reach the network"),
+                "{text}"
+            );
+        } else {
+            assert!(text.contains("Python sandbox: OFF"), "{text}");
+            assert!(text.contains("unrestricted"), "{text}");
         }
+        assert!(text.contains("7s"), "states the cell timeout: {text}");
+        // The whiteboard comes first, then python.
+        assert!(
+            text.find("whiteboard_write").unwrap() < text.find("`python`").unwrap(),
+            "{text}"
+        );
         client.cancel().await.expect("cancel");
     }
 }
@@ -394,23 +423,34 @@ async fn tool_description_and_instructions_state_the_instance_posture() {
         );
         let client = client_for(server).await;
         let tools = client.list_all_tools().await.expect("tools/list");
-        let wb = tools.iter().find(|t| t.name == "whiteboard").unwrap();
-        let desc = wb.description.as_deref().unwrap().to_string();
         let instructions = client
             .peer_info()
             .unwrap()
             .instructions
             .clone()
             .unwrap_or_default();
-        for text in [&desc, &instructions] {
-            if shared_expected {
-                assert!(text.contains("Instance: SHARED"), "{text}");
-                assert!(text.contains("/run/user/1000/scry/team.sock"), "{text}");
-                assert!(text.contains("private material"), "{text}");
-            } else {
-                assert!(text.contains("private to this client (stdio)"), "{text}");
-                assert!(!text.contains("SHARED"), "{text}");
-            }
+        if shared_expected {
+            assert!(instructions.contains("Instance: SHARED"), "{instructions}");
+            assert!(
+                instructions.contains("/run/user/1000/scry/team.sock"),
+                "{instructions}"
+            );
+            assert!(instructions.contains("private material"), "{instructions}");
+        } else {
+            assert!(
+                instructions.contains("private to this client (stdio)"),
+                "{instructions}"
+            );
+            assert!(!instructions.contains("SHARED"), "{instructions}");
+        }
+        for t in &tools {
+            let desc = t.description.as_deref().unwrap();
+            assert_eq!(
+                desc.contains("SHARED instance: other clients see and can change boards"),
+                shared_expected,
+                "{}: {desc}",
+                t.name
+            );
         }
         assert!(
             instructions.contains("gallery.sock"),
@@ -420,7 +460,6 @@ async fn tool_description_and_instructions_state_the_instance_posture() {
             instructions.contains("Archive: OFF") && instructions.contains("memory only"),
             "instructions state retention: {instructions}"
         );
-        assert!(desc.contains("Archive: OFF"), "{desc}");
         client.cancel().await.expect("cancel");
     }
 }
@@ -822,4 +861,613 @@ async fn cancelled_during_creation_never_runs_the_cell() {
     eprintln!("SANITY {r}");
     assert!(ran.exists(), "sanity: an uncancelled call runs");
     drop(client);
+}
+
+// --- what a board record says, and when one exists ----------------------------
+
+/// An SVG smaller than any canvas the tests ask for.
+const SMALL_SVG_CODE: &str = r#"svg('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100"/></svg>')"#;
+
+async fn board_list(client: &Client) -> String {
+    result_text(&to_json(
+        &client
+            .call_tool(rmcp::model::CallToolRequestParams::new("whiteboard_list"))
+            .await
+            .expect("whiteboard_list"),
+    ))
+}
+
+async fn board_size(state: &SharedState, name: &str) -> Option<(u32, u32)> {
+    let boards = state.boards.read().await;
+    boards.get(name).map(|b| (b.width, b.height))
+}
+
+/// `width`/`height` set the cell's `WIDTH`/`HEIGHT`; the size reported is
+/// the published image's.
+#[tokio::test]
+async fn a_boards_size_is_the_published_images_not_the_canvas_asked_for() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let state = AppState::new(None);
+    let server = ScryServer::new(
+        state.clone(),
+        Arc::new(executor(worker_config())),
+        ServerOptions::default(),
+    );
+    let client = client_for(server).await;
+    let code = format!("print(f'canvas {{WIDTH}}x{{HEIGHT}}')\n{SMALL_SVG_CODE}");
+
+    for (board, canvas, asked) in [
+        ("defaulted", None, "800x600"),
+        ("asked", Some((300, 400)), "300x400"),
+    ] {
+        let mut request = whiteboard_call(board, &code);
+        if let Some((w, h)) = canvas {
+            let args = request.arguments.as_mut().unwrap();
+            args.insert("width".into(), json!(w));
+            args.insert("height".into(), json!(h));
+        }
+        let r = to_json(&client.call_tool(request).await.expect("tools/call"));
+        assert!(!is_error(&r), "{r}");
+        let text = result_text(&r);
+        assert!(text.contains(&format!("canvas {asked}")), "{text}");
+        assert!(text.contains("Size: 200x100"), "{board}: {text}");
+        assert_eq!(board_size(&state, board).await, Some((200, 100)), "{board}");
+    }
+    let list = board_list(&client).await;
+    assert_eq!(list.matches("| 200x100 |").count(), 2, "{list}");
+
+    // The image's size on record doesn't leak into a later call's canvas.
+    let r = call(&client, "asked", "print(f'canvas {WIDTH}x{HEIGHT}')").await;
+    assert!(result_text(&r).contains("canvas 800x600"), "{r}");
+    client.cancel().await.expect("cancel");
+}
+
+/// Text in a font that isn't installed is still drawn, and the result says in
+/// what, whichever tool drew it.
+#[tokio::test]
+async fn a_substituted_font_is_named_in_the_result() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let server = ScryServer::new(
+        AppState::new(None),
+        Arc::new(executor(worker_config())),
+        ServerOptions::default(),
+    );
+    let client = client_for(server).await;
+    let code = "svg('<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\">\
+                <text y=\"15\" font-family=\"No Such Family\">hi</text></svg>')";
+    let told = "Font 'No Such Family' is not installed; its text is drawn in 'DejaVu Sans'";
+    let r = call(&client, "w", code).await;
+    assert!(!is_error(&r) && result_text(&r).contains(told), "{r}");
+    let Value::Object(args) = json!({ "notebook": "p", "code": code }) else {
+        unreachable!()
+    };
+    let r = to_json(
+        &client
+            .call_tool(rmcp::model::CallToolRequestParams::new("python").with_arguments(args))
+            .await
+            .expect("python"),
+    );
+    assert!(result_text(&r).contains(told), "{r}");
+    let notices = r["structuredContent"]["notices"].to_string();
+    assert!(notices.contains(told), "{notices}");
+}
+
+/// A board exists once something is published to it: a call that draws
+/// nothing, or fails, leaves none, and leaves an existing one as it was.
+#[tokio::test]
+async fn a_board_exists_only_once_something_is_published() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let state = AppState::new(None);
+    let mut events = state.event_tx.subscribe();
+    let server = ScryServer::new(
+        state.clone(),
+        Arc::new(executor(worker_config())),
+        ServerOptions::default(),
+    );
+    let client = client_for(server).await;
+
+    let nothing = [
+        ("quiet", "x = 1", false),
+        ("raises", RAISING_CODE, true),
+        ("bad-xml", MALFORMED_SVG_CODE, true),
+        ("draws-then-raises", "svg('<svg/>')\n1/0", true),
+    ];
+    for (board, code, fails) in nothing {
+        let r = call(&client, board, code).await;
+        assert_eq!(is_error(&r), fails, "{board}: {r}");
+        assert_eq!(board_size(&state, board).await, None, "{board}");
+    }
+    let list = board_list(&client).await;
+    assert!(list.contains("No boards yet"), "{list}");
+    assert!(events.try_recv().is_err(), "no board, no event");
+    let closed = result_text(&to_json(
+        &client.call_tool(close_call("quiet")).await.expect("close"),
+    ));
+    assert!(closed.contains("Closed notebook 'quiet'"), "{closed}");
+    assert!(!closed.contains("Its board stays"), "{closed}");
+
+    // The first publish creates the board, whichever call it is.
+    let r = call(&client, "raises", SMALL_SVG_CODE).await;
+    assert!(result_text(&r).contains("Version: 1"), "{r}");
+    let event = events.try_recv().expect("an event for the new board");
+    assert!(
+        matches!(event.event_type, scry_mcp::board::BoardEventType::Created),
+        "{event:?}"
+    );
+
+    let before = board_list(&client).await;
+    for (_, code, _) in nothing {
+        call(&client, "raises", code).await;
+    }
+    assert_eq!(board_list(&client).await, before);
+    assert!(events.try_recv().is_err(), "nothing changed, no event");
+    client.cancel().await.expect("cancel");
+}
+
+// --- the whiteboard suite: write, view, list, delete ---------------------------
+
+async fn tool(client: &Client, name: &'static str, args: Value) -> Value {
+    let call = client.call_tool(tool_call(name, args));
+    to_json(
+        &tokio::time::timeout(Duration::from_secs(60), call)
+            .await
+            .unwrap_or_else(|_| panic!("{name} took over 60s"))
+            .expect("tools/call returns a result"),
+    )
+}
+
+fn images(result: &Value) -> usize {
+    result["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["type"] == "image")
+        .count()
+}
+
+/// Draws a square `side` pixels wide.
+fn square(side: u32) -> String {
+    format!(
+        r#"svg('<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="{side}"><rect width="{side}" height="{side}"/></svg>')"#
+    )
+}
+
+#[tokio::test]
+async fn write_results_do_not_repeat_the_svg() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let client = discover_client().await;
+    let r = tool(
+        &client,
+        "whiteboard_write",
+        json!({"name": "a", "code": square(10), "alt": "a square"}),
+    )
+    .await;
+    assert!(!is_error(&r), "{r}");
+    let text = result_text(&r);
+    assert!(
+        !text.contains("<svg") && !text.contains("snippet"),
+        "{text}"
+    );
+    assert!(text.ends_with("--- Alt ---\na square"), "{text}");
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn view_shows_a_board_its_versions_and_source() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let client = discover_client().await;
+    let first = format!("# first drawing\n{}", square(10));
+    tool(
+        &client,
+        "whiteboard_write",
+        json!({"name": "a", "code": first, "alt": "small"}),
+    )
+    .await;
+    tool(
+        &client,
+        "whiteboard_write",
+        json!({"name": "a", "code": square(20), "alt": "big"}),
+    )
+    .await;
+
+    let r = tool(&client, "whiteboard_view", json!({"name": "a"})).await;
+    assert!(!is_error(&r), "{r}");
+    assert_eq!(images(&r), 1, "{r}");
+    let text = result_text(&r);
+    for want in [
+        "Board: a",
+        "Version: 2",
+        "Size: 20x20",
+        "Alt: big",
+        "Updated: ",
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    assert!(!text.contains("svg("), "source only when asked: {text}");
+
+    let r = tool(
+        &client,
+        "whiteboard_view",
+        json!({"name": "a", "version": 1, "source": true}),
+    )
+    .await;
+    let text = result_text(&r);
+    assert!(
+        text.contains("Version: 1") && text.contains("Size: 10x10"),
+        "{text}"
+    );
+    assert!(text.contains("Alt: small"), "{text}");
+    assert!(
+        text.contains("--- source (cell a#1) ---\n# first drawing"),
+        "{text}"
+    );
+    assert_eq!(images(&r), 1);
+    // Looking changes nothing.
+    let r = tool(&client, "whiteboard_view", json!({"name": "a"})).await;
+    assert!(result_text(&r).contains("Version: 2"), "{r}");
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn view_errors_name_what_exists_and_start_no_worker() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let client = discover_client().await;
+    let r = tool(&client, "whiteboard_view", json!({"name": "nope"})).await;
+    assert!(is_error(&r), "{r}");
+    assert!(result_text(&r).contains("No boards yet"), "{r}");
+    tool(
+        &client,
+        "whiteboard_write",
+        json!({"name": "alpha", "code": square(10)}),
+    )
+    .await;
+    let r = tool(
+        &client,
+        "whiteboard_view",
+        json!({"name": "nope", "source": true}),
+    )
+    .await;
+    assert!(is_error(&r), "{r}");
+    let text = result_text(&r);
+    assert!(
+        text.contains("no board named 'nope'") && text.contains("alpha"),
+        "{text}"
+    );
+    let r = tool(
+        &client,
+        "whiteboard_view",
+        json!({"name": "alpha", "version": 7}),
+    )
+    .await;
+    assert!(is_error(&r), "{r}");
+    let text = result_text(&r);
+    assert!(
+        text.contains("no version 7") && text.contains("1"),
+        "{text}"
+    );
+    let r = tool(&client, "notebook_close", json!({"notebook": "nope"})).await;
+    assert!(result_text(&r).contains("nothing to close"), "{r}");
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn view_does_not_wait_behind_a_running_cell() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let (parked, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut options = fast_options(30);
+    options.hook = Some(park_hook(
+        HookPoint::BeforePublish,
+        "SLOW",
+        parked.clone(),
+        release.clone(),
+    ));
+    let client = Arc::new(client_for(scry_server_with(worker_config(), options)).await);
+    tool(
+        &client,
+        "whiteboard_write",
+        json!({"name": "a", "code": square(10)}),
+    )
+    .await;
+    let slow = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            tool(
+                &client,
+                "whiteboard_write",
+                json!({"name": "a", "code": format!("# SLOW\n{}", square(20))}),
+            )
+            .await
+        })
+    };
+    parked.notified().await;
+    let r = tokio::time::timeout(
+        Duration::from_secs(10),
+        tool(
+            &client,
+            "whiteboard_view",
+            json!({"name": "a", "source": true}),
+        ),
+    )
+    .await
+    .expect("view waited behind the running cell");
+    assert!(result_text(&r).contains("Version: 1"), "{r}");
+    let r = tokio::time::timeout(
+        Duration::from_secs(10),
+        tool(&client, "whiteboard_list", json!({})),
+    )
+    .await
+    .expect("list waited");
+    assert!(result_text(&r).contains("a | v1 |"), "{r}");
+    release.notify_one();
+    assert!(!is_error(&slow.await.unwrap()));
+}
+
+#[tokio::test]
+async fn list_is_compact_newest_first() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let client = discover_client().await;
+    tool(
+        &client,
+        "whiteboard_write",
+        json!({"name": "old", "code": square(10), "alt": "two\nlines"}),
+    )
+    .await;
+    tool(
+        &client,
+        "whiteboard_write",
+        json!({"name": "new", "code": square(20)}),
+    )
+    .await;
+    let r = tool(&client, "whiteboard_list", json!({})).await;
+    assert_eq!(images(&r), 0, "{r}");
+    let text = result_text(&r);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(lines[0].starts_with("new | v1 | 20x20 | "), "{text}");
+    assert!(
+        lines[1].starts_with("old | v1 | 10x10 | ") && lines[1].contains("two lines"),
+        "{text}"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
+async fn delete_without_an_archive_drops_the_image_and_versions_continue() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let state = AppState::new(None);
+    let mut events = state.event_tx.subscribe();
+    let server = ScryServer::new(
+        state.clone(),
+        Arc::new(executor(worker_config())),
+        ServerOptions::default(),
+    );
+    let client = client_for(server).await;
+    let r = tool(&client, "whiteboard_delete", json!({"name": "a"})).await;
+    assert!(
+        is_error(&r) && result_text(&r).contains("no board named 'a'"),
+        "{r}"
+    );
+    tool(
+        &client,
+        "whiteboard_write",
+        json!({"name": "a", "code": format!("x = 41\n{}", square(10))}),
+    )
+    .await;
+    events.try_recv().expect("created");
+
+    let r = tool(&client, "whiteboard_delete", json!({"name": "a"})).await;
+    assert!(!is_error(&r), "{r}");
+    let text = result_text(&r);
+    assert!(
+        text.contains("no archive") && text.contains("gone"),
+        "{text}"
+    );
+    let event = events.try_recv().expect("an event for the deletion");
+    assert_eq!(format!("{:?}", event.event_type), "Deleted");
+    let list = result_text(&tool(&client, "whiteboard_list", json!({})).await);
+    assert!(list.contains("No boards yet"), "{list}");
+    for args in [json!({"name": "a"}), json!({"name": "a", "version": 1})] {
+        let r = tool(&client, "whiteboard_view", args).await;
+        assert!(is_error(&r), "{r}");
+        let text = result_text(&r);
+        assert!(
+            text.contains("was deleted") && text.contains("whiteboard_write"),
+            "{text}"
+        );
+    }
+    let r = tool(&client, "whiteboard_delete", json!({"name": "a"})).await;
+    assert!(
+        is_error(&r) && result_text(&r).contains("already deleted"),
+        "{r}"
+    );
+
+    // The worker and its Python state are untouched.
+    let r = tool(
+        &client,
+        "whiteboard_write",
+        json!({"name": "a", "code": format!("print(x + 1)\n{}", square(10))}),
+    )
+    .await;
+    let text = result_text(&r);
+    assert!(text.contains("42") && text.contains("Version: 2"), "{text}");
+    assert_eq!(
+        format!("{:?}", events.try_recv().unwrap().event_type),
+        "Created"
+    );
+    client.cancel().await.expect("cancel");
+}
+
+/// A delete waits its turn behind a running cell, and once it has started
+/// it finishes even if the call is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_takes_the_lease_and_survives_a_dropped_call() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let (parked, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut options = fast_options(30);
+    options.hook = Some(park_hook(
+        HookPoint::Deleting,
+        "",
+        parked.clone(),
+        release.clone(),
+    ));
+    let state = AppState::new(None);
+    let server = ScryServer::new(state.clone(), Arc::new(executor(worker_config())), options);
+    let in_flight = server.in_flight();
+    let client = Arc::new(client_for(server).await);
+    // The hook's empty tag matches only Deleting, the point it was given.
+    tool(
+        &client,
+        "whiteboard_write",
+        json!({"name": "a", "code": square(10)}),
+    )
+    .await;
+    {
+        let call = client.call_tool(tool_call("whiteboard_delete", json!({"name": "a"})));
+        tokio::pin!(call);
+        tokio::select! {
+            r = &mut call => panic!("the delete finished while parked: {r:?}"),
+            _ = parked.notified() => {}
+        }
+        // Dropped: rmcp sends notifications/cancelled.
+    }
+    // The notebook stays leased while the delete is under way.
+    let next = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            tool(
+                &client,
+                "whiteboard_write",
+                json!({"name": "a", "code": square(20)}),
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(
+        !next.is_finished(),
+        "a write got in while the delete held the notebook"
+    );
+    release.notify_one();
+    let r = next.await.unwrap();
+    assert!(result_text(&r).contains("Version: 2"), "{r}");
+    in_flight.close();
+    tokio::time::timeout(Duration::from_secs(10), in_flight.wait())
+        .await
+        .expect("nothing left in flight");
+    assert_eq!(state.boards.read().await["a"].version, 2);
+    assert!(
+        state.boards.read().await["a"].history.is_empty(),
+        "the delete happened"
+    );
+}
+
+// --- the prose budget ------------------------------------------------------------
+
+/// Tool schemas cost context in every conversation.
+#[tokio::test]
+async fn tools_list_fits_the_prose_budget() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let client = discover_client().await;
+    let tools = client.list_all_tools().await.expect("tools/list");
+    let size = serde_json::to_vec(&json!({ "tools": tools }))
+        .unwrap()
+        .len();
+    for t in &tools {
+        eprintln!("{}: {} bytes", t.name, serde_json::to_vec(t).unwrap().len());
+    }
+    eprintln!("tools/list: {size} bytes");
+    assert!(size < TOOLS_LIST_BUDGET, "tools/list is {size} bytes");
+    client.cancel().await.expect("cancel");
+}
+
+const TOOLS_LIST_BUDGET: usize = 6 * 1024;
+
+// --- skills and resources ----------------------------------------------------
+
+const SVG_SKILL: &str = "skill://scry/svg/SKILL.md";
+
+fn resource_text(r: &rmcp::model::ReadResourceResult) -> (String, String) {
+    let v = to_json(r);
+    let c = &v["contents"][0];
+    (
+        c["text"].as_str().expect("text contents").to_string(),
+        c["mimeType"].as_str().expect("a MIME type").to_string(),
+    )
+}
+
+/// Every loadout that can run here is a skill, on both protocol versions,
+/// and each file it lists can be read and matches its digest.
+#[tokio::test]
+async fn loadouts_are_served_as_skills() {
+    let _wd = Watchdog::new(WATCHDOG);
+    for client in [
+        initialize_client(ProtocolVersion::V_2025_11_25).await,
+        discover_client().await,
+    ] {
+        let skills = client.list_all_skills().await.expect("skills/list");
+        let names: Vec<&str> = skills.iter().map(|s| s.name()).collect();
+        // `open` can't be used under the sandbox.
+        assert_eq!(names, ["plot", "science", "svg"]);
+        rmcp::model::validate_skills(&skills).expect("valid skills");
+        for skill in &skills {
+            let rmcp::model::SkillResources::Files(files) = &skill.resources else {
+                panic!("{} should list its files", skill.uri);
+            };
+            assert!(files.len() > 1, "{} has examples", skill.uri);
+            for file in files {
+                let read = client
+                    .read_resource(rmcp::model::ReadResourceRequestParams::new(&file.uri))
+                    .await
+                    .unwrap_or_else(|e| panic!("{}: {e}", file.uri));
+                let (text, mime) = resource_text(&read);
+                file.verify(text.as_bytes()).expect("size and digest");
+                let markdown = file.uri.ends_with(".md");
+                assert_eq!(
+                    mime,
+                    if markdown {
+                        "text/markdown"
+                    } else {
+                        "text/x-python"
+                    }
+                );
+            }
+        }
+        let got = client
+            .get_skill(rmcp::model::GetSkillRequestParams::new(SVG_SKILL))
+            .await
+            .expect("skills/get");
+        assert_eq!(got.skill.uri, SVG_SKILL);
+        client.cancel().await.expect("cancel");
+    }
+}
+
+/// Clients without the extension find the same guides as resources.
+#[tokio::test]
+async fn skill_guides_are_listed_as_resources() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let client = initialize_client(ProtocolVersion::V_2025_11_25).await;
+    let info = client.peer_info().expect("server info");
+    assert!(info.capabilities.resources.is_some());
+    assert!(info.capabilities.supports_skills());
+    let resources = client.list_all_resources().await.expect("resources/list");
+    let svg = resources
+        .iter()
+        .find(|r| r.uri == SVG_SKILL)
+        .unwrap_or_else(|| panic!("{resources:?}"));
+    assert_eq!(svg.mime_type.as_deref(), Some("text/markdown"));
+    assert!(svg.description.as_ref().is_some_and(|d| !d.is_empty()));
+    let instructions = info.instructions.clone().unwrap();
+    assert!(instructions.contains(SVG_SKILL), "{instructions}");
+    for uri in [
+        "skill://scry/open/SKILL.md",
+        "skill://scry/svg/../../../etc/passwd",
+        "file:///etc/passwd",
+    ] {
+        let err = client
+            .read_resource(rmcp::model::ReadResourceRequestParams::new(uri))
+            .await
+            .expect_err(uri);
+        assert!(err.to_string().contains("not found"), "{uri}: {err}");
+    }
+    client.cancel().await.expect("cancel");
 }

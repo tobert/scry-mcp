@@ -365,7 +365,7 @@ async fn after_sigkill_a_restart_on_the_unit_paths_serves_the_archive() {
     let client = uds_client(&socket).await;
     assert_eq!(archive_line(&client), archive, "same default state dir");
     let list = result_text(&call(&client, CallToolRequestParams::new("whiteboard_list")).await);
-    assert!(list.contains("Board: kept\nVersion: 1"), "{list}");
+    assert!(list.contains("kept | v1 |"), "{list}");
     let r = call(
         &client,
         python_call(json!({ "notebook": "nb", "code": "print('x' in globals())" })),

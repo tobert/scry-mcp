@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The loadout `whiteboard` and `python` use for a new notebook when none
+/// The loadout `whiteboard_write` and `python` use for a new notebook when none
 /// is named, unless `--default-loadout` says otherwise.
 pub const DEFAULT_LOADOUT: &str = "svg";
 
@@ -242,6 +242,12 @@ impl Loadout {
                 Some(all)
             }
         }
+    }
+
+    /// SKILL.md's frontmatter as `T`, every field included.
+    pub fn frontmatter<T: serde::de::DeserializeOwned>(&self) -> anyhow::Result<T> {
+        let yaml = frontmatter(&self.skill_md).map_err(anyhow::Error::msg)?;
+        Ok(serde_yaml_ng::from_str(yaml)?)
     }
 
     /// What a worker needs to set up a notebook on this loadout.

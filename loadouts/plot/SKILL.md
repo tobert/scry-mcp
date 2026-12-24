@@ -31,7 +31,8 @@ the sandbox on, `import` accepts these plus `io`, `math`, `random`,
 - Keep figures modest (`figsize` up to about 12x8 at the default 100 dpi).
   Big images are downscaled for the inline result; the archive keeps the
   originals.
-- `fig.savefig(...)` to your own paths works only with the sandbox off.
+- `fig.savefig(path)` writes a real file on the server's machine, with the
+  sandbox on or off. You rarely need it: figures are shown and archived anyway.
 - Variables persist between calls, so load or compute data once and
   re-plot it in later cells.
 - `svg(markup)` still publishes hand-written SVG as the notebook's board.
@@ -46,3 +47,6 @@ ax.plot(x, np.cos(x), label="cos")
 ax.set_title("Two waves")
 ax.legend();
 ```
+
+Examples: `examples/two_waves.py` (lines) and `examples/histogram_grid.py`
+(subplots).

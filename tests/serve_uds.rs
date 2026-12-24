@@ -1,6 +1,6 @@
 //! `scry-mcp serve`: MCP over Streamable HTTP on a Unix socket, driven the
 //! way kaijutsu drives it — rmcp's `transport-streamable-http-client-unix-socket`
-//! client at `http://localhost/mcp` — with both the current rmcp (3.16) and
+//! client at `http://localhost/mcp` — with both the current rmcp (3.17) and
 //! the 3.11.0 client in kaijutsu's deployed builds, and both lifecycles.
 
 mod common;
@@ -72,7 +72,14 @@ async fn round_trip_316(client: Client316, board: &str) {
         let names: Vec<_> = tools.iter().map(|t| t.name.to_string()).collect();
         assert_eq!(
             names,
-            ["notebook_close", "python", "whiteboard", "whiteboard_list"]
+            [
+                "notebook_close",
+                "python",
+                "whiteboard_delete",
+                "whiteboard_list",
+                "whiteboard_view",
+                "whiteboard_write",
+            ]
         );
         let result = to_json(
             &client
@@ -176,13 +183,20 @@ mod rmcp311 {
                 .collect();
             assert_eq!(
                 names,
-                ["notebook_close", "python", "whiteboard", "whiteboard_list"]
+                [
+                    "notebook_close",
+                    "python",
+                    "whiteboard_delete",
+                    "whiteboard_list",
+                    "whiteboard_view",
+                    "whiteboard_write",
+                ]
             );
             let Value::Object(args) = json!({ "name": board, "code": VALID_SVG_CODE }) else {
                 unreachable!()
             };
             let result = client
-                .call_tool(m::CallToolRequestParams::new("whiteboard").with_arguments(args))
+                .call_tool(m::CallToolRequestParams::new("whiteboard_write").with_arguments(args))
                 .await
                 .expect("tools/call");
             let result = serde_json::to_value(&result).unwrap();
@@ -261,7 +275,8 @@ async fn clients_of_one_socket_share_one_namespace() {
         };
         let r = c
             .call_tool(
-                rmcp_311::model::CallToolRequestParams::new("whiteboard").with_arguments(args),
+                rmcp_311::model::CallToolRequestParams::new("whiteboard_write")
+                    .with_arguments(args),
             )
             .await
             .expect("C reads x");
@@ -270,12 +285,19 @@ async fn clients_of_one_socket_share_one_namespace() {
         c.cancel().await.expect("cancel");
 
         // Boards are shared as well as Python state.
+        let svg = r#"svg('<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"/>')"#;
+        let drawn = to_json(
+            &a.call_tool(whiteboard_call("shared", svg))
+                .await
+                .expect("A draws"),
+        );
+        assert!(!is_error(&drawn), "{drawn}");
         let list = to_json(
             &b.call_tool(rmcp::model::CallToolRequestParams::new("whiteboard_list"))
                 .await
                 .expect("whiteboard_list"),
         );
-        assert!(result_text(&list).contains("Board: shared"), "{list}");
+        assert!(result_text(&list).contains("shared | v"), "{list}");
     };
     tokio::time::timeout(SERVE_DEADLINE, run)
         .await
@@ -307,9 +329,9 @@ async fn instructions_say_the_instance_is_shared_and_name_the_socket() {
         "{instructions}"
     );
     let tools = client.list_all_tools().await.expect("tools/list");
-    let wb = tools.iter().find(|t| t.name == "whiteboard").unwrap();
+    let wb = tools.iter().find(|t| t.name == "whiteboard_write").unwrap();
     let desc = wb.description.as_deref().unwrap();
-    assert!(desc.contains("Instance: SHARED"), "{desc}");
+    assert!(desc.contains("SHARED instance:"), "{desc}");
     client.cancel().await.expect("cancel");
 }
 
@@ -959,7 +981,7 @@ fn canary_call(id: u64, marker: &Marker) -> Vec<u8> {
         "id": id,
         "method": "tools/call",
         "params": {
-            "name": "whiteboard",
+            "name": "whiteboard_write",
             "arguments": { "name": "canary", "code": marker.touch_py() },
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -976,7 +998,7 @@ const CALL_HEADERS: &[(&str, &str)] = &[
     ("Content-Type", "application/json"),
     ("Accept", "application/json, text/event-stream"),
     ("Mcp-Method", "tools/call"),
-    ("Mcp-Name", "whiteboard"),
+    ("Mcp-Name", "whiteboard_write"),
     ("MCP-Protocol-Version", "2026-07-28"),
 ];
 
@@ -1056,7 +1078,7 @@ async fn refused_requests_never_reach_a_tool() {
             ("Content-Type", *ctype),
             ("Accept", "application/json, text/event-stream"),
             ("Mcp-Method", "tools/call"),
-            ("Mcp-Name", "whiteboard"),
+            ("Mcp-Name", "whiteboard_write"),
             ("MCP-Protocol-Version", "2026-07-28"),
         ];
         let r = http_unix(&socket, "POST", "/mcp", &h, &canary_call(200, &marker)).await;

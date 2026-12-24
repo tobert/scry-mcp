@@ -92,13 +92,13 @@ pub struct CellResult {
     pub notices: Vec<String>,
 }
 
-/// Why something was displayed.
+// Why something was displayed. (`//`: these are in an outputSchema.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DisplayKind {
-    /// `display(obj)`, or the loadout's post-cell hook.
+    // `display(obj)`, or the loadout's post-cell hook.
     Display,
-    /// The value of the cell's last expression.
+    // The value of the cell's last expression.
     Result,
 }
 

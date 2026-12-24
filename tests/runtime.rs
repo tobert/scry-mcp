@@ -532,7 +532,7 @@ async fn svg_in_python_publishes_the_notebooks_board() {
             .await
             .unwrap(),
     );
-    assert!(result_text(&list).contains("Board: drawing"), "{list}");
+    assert!(result_text(&list).contains("drawing | v1 |"), "{list}");
     // A malformed SVG is the cell's error, with the parser's reason.
     let r = rig.run("drawing", MALFORMED_SVG_CODE).await;
     assert!(is_error(&r), "{r}");
@@ -720,6 +720,14 @@ async fn unavailable_loadouts_are_listed_with_the_reason_and_refused() {
         "{i}"
     );
     assert!(i.contains("scry_no_such_module_xyz"), "{i}");
+    // No guide for what can't be used.
+    let guides = rig.client.list_all_resources().await.unwrap();
+    let has = |name: &str| {
+        guides
+            .iter()
+            .any(|r| r.uri == scry_mcp::skills::guide_uri(name))
+    };
+    assert!(has("mini") && !has("broken"), "{guides:?}");
     let enum_ = &rig.tool("python").input_schema["properties"]["loadout"]["enum"];
     assert!(
         !enum_.as_array().unwrap().iter().any(|v| v == "broken"),
@@ -909,12 +917,14 @@ async fn whiteboard_binds_new_boards_to_the_default_loadout() {
     .await;
     // The schema describes the default loadout's preloads, not the
     // classic stdlib list.
-    let wb = rig.tool("whiteboard");
+    let wb = rig.tool("whiteboard_write");
     let code_doc = wb.input_schema["properties"]["code"]["description"]
         .as_str()
         .unwrap();
-    assert!(code_doc.contains("default loadout (mini)"), "{code_doc}");
-    assert!(code_doc.contains("preimported: j"), "{code_doc}");
+    assert!(
+        code_doc.contains("preimported (mini loadout): j"),
+        "{code_doc}"
+    );
     assert!(!code_doc.contains("colorsys"), "{code_doc}");
     let code = format!("label = j.dumps('ok')\n{VALID_SVG_CODE}");
     let r = to_json(
@@ -1154,6 +1164,23 @@ class Img:
     rig.done().await;
 }
 
+#[tokio::test]
+async fn svg_with_a_doctype_is_published_with_its_alt_text() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let rig = Rig::new(worker_config(), options()).await;
+    let code = r#"svg("""<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>""")"#;
+    let mut call = whiteboard_call("dtd", code);
+    call.arguments
+        .as_mut()
+        .unwrap()
+        .insert("alt".into(), json!("a box"));
+    let r = to_json(&rig.client.call_tool(call).await.expect("tools/call"));
+    assert!(!is_error(&r), "{r}");
+    assert_eq!(images(&r).len(), 1, "{r}");
+}
+
 // --- matplotlib -----------------------------------------------------------------
 
 #[tokio::test]
@@ -1188,7 +1215,13 @@ async fn plot_loadout_shows_figures_like_the_inline_backend() {
         ["image/svg+xml", "image/png", "text/plain"],
         "{outs:#?}"
     );
-    assert!(outs[0]["text"].as_str().unwrap().contains("<svg"));
+    // The source is archived, not repeated in the result, and matplotlib's
+    // DOCTYPE is no error.
+    assert!(outs[0].get("text").is_none(), "{:#?}", outs[0]);
+    assert!(outs[0].get("note").is_none(), "{:#?}", outs[0]);
+    assert!(!r.to_string().contains("SVG parse error"), "{r}");
+    assert_eq!(outs[2]["mime"], "text/plain");
+    assert!(outs[2]["text"].is_string());
     assert_eq!(outs[1]["inline"], true);
     let imgs = images(&r);
     assert_eq!(imgs.len(), 1);
@@ -1296,9 +1329,16 @@ async fn tools_carry_annotations_titles_and_the_loadout_enum() {
         let names: Vec<_> = rig.tools.iter().map(|t| t.name.to_string()).collect();
         assert_eq!(
             names,
-            ["notebook_close", "python", "whiteboard", "whiteboard_list"]
+            [
+                "notebook_close",
+                "python",
+                "whiteboard_delete",
+                "whiteboard_list",
+                "whiteboard_view",
+                "whiteboard_write",
+            ]
         );
-        for cell_tool in ["python", "whiteboard"] {
+        for cell_tool in ["python", "whiteboard_write"] {
             let t = rig.tool(cell_tool);
             let a = t.annotations.as_ref().unwrap();
             assert!(t.title.is_some(), "{cell_tool}");
@@ -1316,42 +1356,30 @@ async fn tools_carry_annotations_titles_and_the_loadout_enum() {
                 Some(true),
                 "{cell_tool} sandbox={sandbox}"
             );
-            if sandbox {
-                let desc = t.description.as_deref().unwrap();
-                assert!(
-                    desc.contains("can still write files and reach the network"),
-                    "{cell_tool}: {desc}"
-                );
-            }
         }
-        let code_doc = rig.tool("whiteboard").input_schema["properties"]["code"]["description"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let code_doc =
+            rig.tool("whiteboard_write").input_schema["properties"]["code"]["description"]
+                .as_str()
+                .unwrap()
+                .to_string();
         assert!(
-            code_doc.contains(
-                "default loadout (svg); preimported: math, random, json, re, textwrap, \
-                 itertools, functools, collections, colorsys, hashlib, string, dataclasses"
-            ),
+            code_doc.contains("preimported (svg loadout): math, random"),
             "{code_doc}"
         );
-        // Only numbered cells have ids: errors before that (bad arguments, a
-        // worker that won't start, a cancel before the cell ran) don't.
-        for cell_tool in ["python", "whiteboard"] {
-            let desc = rig.tool(cell_tool).description.as_deref().unwrap();
-            assert!(!desc.contains("Every result names"), "{desc}");
-            assert!(
-                desc.contains("before it got a number"),
-                "{cell_tool}: {desc}"
-            );
-        }
         let close = rig.tool("notebook_close").annotations.clone().unwrap();
         assert_eq!(
             (close.destructive_hint, close.idempotent_hint),
             (Some(true), Some(true))
         );
-        let list = rig.tool("whiteboard_list").annotations.clone().unwrap();
-        assert_eq!(list.read_only_hint, Some(true));
+        for name in ["whiteboard_list", "whiteboard_view"] {
+            let a = rig.tool(name).annotations.clone().unwrap();
+            assert_eq!(a.read_only_hint, Some(true), "{name}");
+        }
+        let delete = rig.tool("whiteboard_delete").annotations.clone().unwrap();
+        assert_eq!(
+            (delete.read_only_hint, delete.destructive_hint),
+            (Some(false), Some(true))
+        );
 
         let py = rig.tool("python");
         let loadout = &py.input_schema["properties"]["loadout"];
@@ -1364,15 +1392,21 @@ async fn tools_carry_annotations_titles_and_the_loadout_enum() {
         assert_eq!(py.input_schema["required"], json!(["notebook", "code"]));
         let out = py.output_schema.as_ref().unwrap();
         assert_eq!(out["type"], "object");
-        let desc = py.description.as_deref().unwrap();
-        assert!(desc.contains("svg (default):"), "{desc}");
+        let loadout_doc = loadout["description"].as_str().unwrap();
+        assert!(loadout_doc.contains("default svg"), "{loadout_doc}");
+        assert_eq!(
+            loadout_doc.contains("open (unavailable)"),
+            sandbox,
+            "{loadout_doc}"
+        );
         assert!(
-            desc.contains(if sandbox {
+            rig.instructions.contains(if sandbox {
                 "Python sandbox: ON"
             } else {
                 "Python sandbox: OFF"
             }),
-            "{desc}"
+            "{}",
+            rig.instructions
         );
         rig.done().await;
     }
@@ -1383,7 +1417,7 @@ async fn instructions_list_the_loadouts_and_how_to_start() {
     let _wd = Watchdog::new(WATCHDOG);
     let rig = Rig::new(worker_config(), options()).await;
     let i = &rig.instructions;
-    assert!(i.contains("Start with `python`"), "{i}");
+    assert!(i.contains("whiteboard_write"), "{i}");
     for l in [
         "svg (default): Draw with code.",
         "plot: Charts with matplotlib",
@@ -1417,7 +1451,7 @@ async fn worker_startup_latency_per_builtin_loadout() {
 }
 
 #[tokio::test]
-async fn whiteboard_list_fits_thumbnails_to_the_inline_budget() {
+async fn whiteboard_list_is_one_line_of_text_per_board() {
     let _wd = Watchdog::new(WATCHDOG);
     let rig = Rig::new(worker_config(), options()).await;
     for i in 0..9 {
@@ -1430,12 +1464,14 @@ async fn whiteboard_list_fits_thumbnails_to_the_inline_budget() {
             .await
             .unwrap(),
     );
-    assert_eq!(images(&list).len(), 8, "{list}");
+    assert!(images(&list).is_empty(), "{list}");
     let text = result_text(&list);
-    assert!(
-        text.contains("Image: Not shown inline: a result shows at most 8 images"),
-        "{text}"
-    );
+    assert_eq!(text.lines().count(), 9, "{text}");
+    for line in text.lines() {
+        assert!(line.contains(" | v1 | 40x30 | "), "{line}");
+    }
+    // Most recently updated first.
+    assert!(text.lines().next().unwrap().starts_with("b8 |"), "{text}");
     rig.done().await;
 }
 
@@ -1462,6 +1498,51 @@ async fn image_numbers_count_the_board_image_and_mimebundle_extras_are_noted() {
     assert!(
         notices.contains("skipped unsupported type(s) 'application/vnd.fancy+json'"),
         "{notices}"
+    );
+    rig.done().await;
+}
+
+/// `scry.measure` and `scry.inspect` reach the renderer from a sandboxed
+/// cell, and a drawing with a problem says so in its result.
+#[tokio::test]
+async fn cells_can_measure_and_inspect_and_are_told_what_does_not_fit() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let rig = Rig::new(worker_config(), options()).await;
+    let r = rig
+        .run(
+            "m",
+            r#"
+size = scry.measure("whiteboard_delete", 16)
+w, h, ascent = size
+assert (w, h, ascent) == (size.width, size.height, size.ascent)
+assert 100 < w < 200 and ascent < h, size
+assert scry.measure("wide", 16, font="monospace", weight="bold").width > 0
+def doc(box):
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="400" height="100">'
+            f'<rect id="b" x="100" y="20" width="{box}" height="40" fill="none" stroke="red"/>'
+            f'<text x="{100 + box / 2}" y="45" text-anchor="middle" font-family="sans-serif" font-size="16">whiteboard_delete</text></svg>')
+box, label = scry.inspect(doc(w + 20))
+assert box["kind"] == "shape" and box["id"] == "b" and box["x"] == 100, box
+assert label["text"] == "whiteboard_delete" and abs(label["width"] - w) < 1, label
+for bad in (lambda: scry.measure("a", 0), lambda: scry.inspect("<svg"), lambda: scry.measure("a", 16, weight="x")):
+    try:
+        bad()
+    except ValueError as e:
+        print("refused:", e)
+svg(doc(w + 20))
+"#,
+        )
+        .await;
+    let s = sc(&r);
+    assert_eq!(s["cell"]["status"], "ok", "{r}");
+    assert_eq!(s["stdout"].as_str().unwrap().matches("refused:").count(), 3);
+    assert_eq!(s["notices"], json!([]), "a box sized to its label fits");
+
+    let r = rig.run("m", "svg(doc(60))").await;
+    let notices = sc(&r)["notices"].to_string();
+    assert!(
+        notices.contains("whiteboard_delete") && notices.contains("wider than"),
+        "{r}"
     );
     rig.done().await;
 }

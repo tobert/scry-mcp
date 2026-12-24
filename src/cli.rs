@@ -104,7 +104,7 @@ pub struct ExecArgs {
     #[arg(long = "loadouts", value_name = "DIR")]
     pub loadout_dirs: Vec<PathBuf>,
     /// The loadout for a new notebook when a call names none (and for
-    /// every whiteboard board). It must be available.
+    /// every board `whiteboard_write` creates). It must be available.
     #[arg(long, value_name = "NAME", default_value = crate::loadout::DEFAULT_LOADOUT)]
     pub default_loadout: String,
 }

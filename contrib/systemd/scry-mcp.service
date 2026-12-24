@@ -1,6 +1,6 @@
 # scry-mcp as a systemd *user* service: MCP over Streamable HTTP at
 # http://localhost/mcp on the Unix socket $XDG_RUNTIME_DIR/scry/mcp.sock.
-# See README.md, "Running as a systemd user service".
+# See docs/serving.md, "Running as a systemd user service".
 #
 #   cp contrib/systemd/scry-mcp.service ~/.config/systemd/user/
 #   systemctl --user daemon-reload
@@ -34,12 +34,10 @@ NotifyAccess=main
 
 # The advisory sandbox stays ON here (scry's default): it stops a model's
 # mistakes, not an attacker, and Python runs with your full privileges
-# either way. Amy's zorak runs with --no-sandbox, so cells get open(), any
-# import, subprocesses and the network. To do the same, swap the ExecStart
-# lines, or override it with `systemctl --user edit scry-mcp` (a drop-in
-# needs an empty `ExecStart=` line before the new one).
+# either way. --no-sandbox gives cells open(), any import, subprocesses and
+# the network. To change the command, use `systemctl --user edit scry-mcp`
+# (a drop-in needs an empty `ExecStart=` line before the new one).
 ExecStart=%h/.cargo/bin/scry-mcp serve --socket %t/scry/mcp.sock
-#ExecStart=%h/.cargo/bin/scry-mcp serve --socket %t/scry/mcp.sock --no-sandbox
 
 # A clean stop (SIGTERM) exits 0 and is not restarted; a crash, SIGKILL
 # (e.g. the OOM killer) or a failed start is. After SIGKILL the next start

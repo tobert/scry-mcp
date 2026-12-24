@@ -15,7 +15,7 @@ use scry_mcp::archive::{
 use scry_mcp::board::AppState;
 use scry_mcp::exec::{WorkerConfig, WorkerExecutor};
 use scry_mcp::server::{ScryServer, ServerOptions};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -163,7 +163,7 @@ fn entry(notebook: &str, cell: u64) -> CellEntry {
         restart_reason: None,
         sandbox: true,
         loadout: Some("svg".into()),
-        tool: Some("whiteboard".into()),
+        tool: Some("whiteboard_write".into()),
         outputs: Vec::new(),
         started_at: now,
         finished_at: now,
@@ -796,14 +796,15 @@ async fn after_a_restart_the_namespace_is_new_and_the_result_points_at_the_archi
             .unwrap(),
     );
     let text = result_text(&list);
-    assert!(text.contains("Board: nb\nVersion: 1"), "{text}");
+    assert!(text.contains("nb | v1 |"), "{text}");
+    let view = tool(&client, "whiteboard_view", json!({"name": "nb"})).await;
     assert!(
-        list["content"]
+        view["content"]
             .as_array()
             .unwrap()
             .iter()
             .any(|c| c["type"] == "image"),
-        "{list}"
+        "{view}"
     );
 
     let r = call(&client, "nb", "print(x)").await;
@@ -1064,41 +1065,33 @@ async fn without_an_archive_ids_still_appear_and_notices_say_nothing_is_kept() {
         .await
         .unwrap()
         .into_iter()
-        .find(|t| t.name == "whiteboard")
+        .find(|t| t.name == "whiteboard_write")
         .unwrap();
-    assert!(wb.description.unwrap().contains("Archive: OFF"));
+    assert!(!wb.description.unwrap().contains("Archive"));
+    let instructions = client.peer_info().unwrap().instructions.clone().unwrap();
+    assert!(instructions.contains("Archive: OFF"), "{instructions}");
     client.cancel().await.expect("cancel");
 }
 
 // --- posture -------------------------------------------------------------------------
 
 #[tokio::test]
-async fn instructions_and_description_say_the_instance_archives_and_where() {
+async fn instructions_say_the_instance_archives_and_where() {
     let _wd = Watchdog::new(WATCHDOG);
     let tmp = private_dir();
     let dir = tmp.path().join("state");
     let (server, _archive) = archived_server(&dir, worker_config(), Duration::from_secs(10)).await;
     let client = client_for(server).await;
     let instructions = client.peer_info().unwrap().instructions.clone().unwrap();
-    let wb = client
-        .list_all_tools()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|t| t.name == "whiteboard")
-        .unwrap();
-    let desc = wb.description.unwrap().to_string();
-    for text in [&instructions, &desc] {
-        assert!(
-            text.contains(&format!("Archive: ON, in {}", dir.display())),
-            "{text}"
-        );
-        assert!(
-            text.contains("anything a cell prints is retained"),
-            "{text}"
-        );
-        assert!(text.contains("never restored"), "{text}");
-    }
+    assert!(
+        instructions.contains(&format!("Archive: ON, in {}", dir.display())),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("anything a cell prints is retained"),
+        "{instructions}"
+    );
+    assert!(instructions.contains("never restored"), "{instructions}");
     client.cancel().await.expect("cancel");
 }
 
@@ -1126,10 +1119,7 @@ async fn a_failed_version_write_fails_the_call_and_leaves_the_board_alone() {
             .await
             .unwrap(),
     ));
-    assert!(
-        list.contains("Version: 1"),
-        "the board kept version 1: {list}"
-    );
+    assert!(list.contains("| v1 |"), "the board kept version 1: {list}");
     let log = read_log(&dir, "ro");
     assert!(log[1]["archive_error"].is_string(), "{}", log[1]);
     assert!(log[1]["board_version"].is_null());
@@ -1367,7 +1357,7 @@ async fn a_restarted_server_shows_archived_boards_in_the_gallery() {
             .await
             .unwrap(),
     ));
-    assert!(list.contains("Board: kept board\nVersion: 2"), "{list}");
+    assert!(list.contains("kept board | v2 |"), "{list}");
     let r = call(&client, "kept board", &svg_with("v3")).await;
     assert_eq!(cell_id(&r), "kept board#3");
     assert!(result_text(&r).contains("Version: 3"), "{r}");
@@ -1420,7 +1410,7 @@ async fn kill_9_mid_run_leaves_a_consistent_archive() {
             .await
             .unwrap(),
     ));
-    assert!(list.contains("Board: dur\nVersion: 3"), "{list}");
+    assert!(list.contains("dur | v3 |"), "{list}");
     let r = call(&client, "dur", "print('after')").await;
     assert_eq!(cell_id(&r), "dur#4");
     assert!(result_text(&r).contains("Its 3 earlier cell(s)"), "{r}");
@@ -1461,7 +1451,7 @@ fn cell_logs_from_before_loadouts_still_load() {
     let log = read_log(&dir, "old");
     assert!(log[0].get("loadout").is_none());
     assert_eq!(log[1]["loadout"], "svg");
-    assert_eq!(log[1]["tool"], "whiteboard");
+    assert_eq!(log[1]["tool"], "whiteboard_write");
     assert!(
         log[1].get("outputs").is_none(),
         "empty outputs aren't written"
@@ -1516,4 +1506,316 @@ fn display_outputs_are_saved_under_the_notebook() {
     let _ = reopen(&dir);
     assert!(!out.join(".tmp.3-9.png.123").exists());
     assert!(out.join("3-1.png").exists());
+}
+
+// --- a board's size is its image's ---------------------------------------------------
+
+const SMALL_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100"/></svg>"#;
+
+#[tokio::test]
+async fn the_archived_size_is_the_published_images() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    let (server, archive) = archived_server(&dir, worker_config(), Duration::from_secs(10)).await;
+    let client = client_for(server).await;
+    let r = call(&client, "small", &format!("svg('{SMALL_SVG}')")).await;
+    assert!(!is_error(&r), "{r}");
+    let meta = archive
+        .reader()
+        .unwrap()
+        .meta("small", 1)
+        .unwrap()
+        .expect("version 1");
+    assert_eq!((meta.width, meta.height), (200, 100));
+    release(client, archive).await;
+}
+
+/// Older versions of scry recorded `whiteboard`'s canvas as the size. Such
+/// an archive still loads, reports the image's size, and isn't rewritten.
+#[test]
+fn a_version_that_recorded_the_canvas_loads_with_the_images_size() {
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    let (archive, _) = Archive::open(&dir).unwrap();
+    let png = scry_mcp::render::rasterize(SMALL_SVG).unwrap().png;
+    let saved = archive
+        .save_board_version(&NewVersion {
+            board: "old",
+            svg: SMALL_SVG,
+            png: &png,
+            alt: "",
+            width: 800,
+            height: 600,
+            board_created_at: chrono::Utc::now(),
+            published_at: chrono::Utc::now(),
+            notebook: "old",
+            cell: 1,
+        })
+        .unwrap();
+    let on_disk = std::fs::read(&saved.meta).unwrap();
+    drop(archive);
+    let (_archive, loaded) = reopen(&dir);
+    let b = &loaded.boards[0];
+    assert_eq!((b.width, b.height), (200, 100));
+    assert_eq!(std::fs::read(&saved.meta).unwrap(), on_disk);
+}
+
+// --- whiteboard_view and whiteboard_delete ----------------------------------
+
+async fn tool(client: &Client, name: &'static str, args: Value) -> Value {
+    let call = client.call_tool(tool_call(name, args));
+    to_json(
+        &tokio::time::timeout(Duration::from_secs(60), call)
+            .await
+            .unwrap_or_else(|_| panic!("{name} took over 60s"))
+            .expect("tools/call returns a result"),
+    )
+}
+
+async fn restart(dir: &Path) -> (Client, Arc<Archive>) {
+    let (server, archive) = archived_server(dir, worker_config(), Duration::from_secs(10)).await;
+    (client_for(server).await, archive)
+}
+
+#[tokio::test]
+async fn view_source_comes_back_after_a_restart() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    let (client, archive) = restart(&dir).await;
+    call(&client, "a", &svg_with("one")).await;
+    call(&client, "a", &svg_with("two")).await;
+    release(client, archive).await;
+
+    let (client, archive) = restart(&dir).await;
+    for (args, label, cell) in [
+        (json!({"name": "a", "source": true}), "two", 2),
+        (json!({"name": "a", "version": 1, "source": true}), "one", 1),
+    ] {
+        let r = tool(&client, "whiteboard_view", args).await;
+        assert!(!is_error(&r), "{r}");
+        let text = result_text(&r);
+        assert!(
+            text.contains(&format!(
+                "--- source (cell a#{cell}) ---\n{}",
+                svg_with(label)
+            )),
+            "{text}"
+        );
+    }
+    release(client, archive).await;
+
+    // Without the log there is no source, and the result says why.
+    std::fs::remove_file(dir.join("notebooks/a/cells.jsonl")).unwrap();
+    let (client, archive) = restart(&dir).await;
+    let r = tool(
+        &client,
+        "whiteboard_view",
+        json!({"name": "a", "source": true}),
+    )
+    .await;
+    assert!(!is_error(&r), "{r}");
+    let text = result_text(&r);
+    assert!(
+        text.contains("Source not available:") && text.contains("cell log"),
+        "{text}"
+    );
+    release(client, archive).await;
+}
+
+/// Versions older than what memory holds are read from disk.
+#[tokio::test]
+async fn view_reads_old_versions_from_disk_with_the_images_size() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    let png = {
+        let (client, archive) = restart(&dir).await;
+        call(&client, "src", &svg_with("x")).await;
+        release(client, archive).await;
+        std::fs::read(dir.join("boards/src/v000001.png")).unwrap()
+    };
+    {
+        let (archive, _) = reopen(&dir);
+        let now = chrono::Utc::now();
+        for _ in 0..MEMORY_HISTORY + 2 {
+            archive
+                .save_board_version(&NewVersion {
+                    board: "many",
+                    svg: "<svg/>",
+                    png: &png,
+                    alt: "",
+                    // What older scry recorded: the canvas, not the image.
+                    width: 800,
+                    height: 600,
+                    board_created_at: now,
+                    published_at: now,
+                    notebook: "many",
+                    cell: 1,
+                })
+                .unwrap();
+        }
+    }
+    let (client, archive) = restart(&dir).await;
+    let r = tool(
+        &client,
+        "whiteboard_view",
+        json!({"name": "many", "version": 1}),
+    )
+    .await;
+    assert!(!is_error(&r), "{r}");
+    let text = result_text(&r);
+    assert!(
+        text.contains("Version: 1") && text.contains("Size: 10x10"),
+        "{text}"
+    );
+    release(client, archive).await;
+}
+
+#[tokio::test]
+async fn a_deleted_board_stays_deleted_after_a_restart_and_keeps_its_archive() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    let (client, archive) = restart(&dir).await;
+    call(&client, "gone", &svg_with("one")).await;
+    call(&client, "gone", &svg_with("two")).await;
+    let r = tool(&client, "whiteboard_delete", json!({"name": "gone"})).await;
+    assert!(!is_error(&r), "{r}");
+    assert!(result_text(&r).contains("archive is kept"), "{r}");
+    release(client, archive).await;
+
+    let (client, archive) = restart(&dir).await;
+    let list = result_text(&tool(&client, "whiteboard_list", json!({})).await);
+    assert!(list.contains("No boards yet"), "{list}");
+    let r = tool(&client, "whiteboard_view", json!({"name": "gone"})).await;
+    assert!(
+        is_error(&r) && result_text(&r).contains("was deleted"),
+        "{r}"
+    );
+    let r = tool(
+        &client,
+        "whiteboard_view",
+        json!({"name": "gone", "version": 2, "source": true}),
+    )
+    .await;
+    assert!(!is_error(&r), "{r}");
+    assert!(result_text(&r).contains(&svg_with("two")), "{r}");
+    for f in ["v000001.svg", "v000001.json", "v000002.png", "v000002.json"] {
+        assert!(dir.join("boards/gone").join(f).exists(), "{f}");
+    }
+    assert!(dir.join("boards/gone/deleted").exists());
+    assert_eq!(read_log(&dir, "gone").len(), 2);
+    release(client, archive).await;
+}
+
+#[tokio::test]
+async fn a_rewritten_board_is_back_after_a_restart_with_versions_continuing() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    let (client, archive) = restart(&dir).await;
+    call(&client, "back", &svg_with("one")).await;
+    tool(&client, "whiteboard_delete", json!({"name": "back"})).await;
+    release(client, archive).await;
+
+    let (client, archive) = restart(&dir).await;
+    // A call that draws nothing leaves it deleted.
+    call(&client, "back", "x = 1").await;
+    let list = result_text(&tool(&client, "whiteboard_list", json!({})).await);
+    assert!(list.contains("No boards yet"), "{list}");
+    let r = call(&client, "back", &svg_with("two")).await;
+    assert!(result_text(&r).contains("Version: 2"), "{r}");
+    release(client, archive).await;
+
+    let (client, archive) = restart(&dir).await;
+    let list = result_text(&tool(&client, "whiteboard_list", json!({})).await);
+    assert!(list.contains("back | v2 |"), "{list}");
+    // Deleting again hides the new versions too.
+    tool(&client, "whiteboard_delete", json!({"name": "back"})).await;
+    release(client, archive).await;
+    let (_, loaded) = reopen(&dir);
+    assert!(loaded.boards.is_empty());
+}
+
+/// The marker covers every number reserved when it was written, including a
+/// version whose write failed: after a restart the board is still deleted.
+/// A newer committed version is a rewrite, however the process ended.
+#[test]
+fn the_deletion_marker_hides_only_versions_up_to_it() {
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    let now = chrono::Utc::now();
+    let version = |archive: &Archive| {
+        archive
+            .save_board_version(&NewVersion {
+                board: "b",
+                svg: "<svg/>",
+                png: b"png",
+                alt: "",
+                width: 1,
+                height: 1,
+                board_created_at: now,
+                published_at: now,
+                notebook: "b",
+                cell: 1,
+            })
+            .unwrap()
+            .version
+    };
+    {
+        let (archive, _) = reopen(&dir);
+        version(&archive);
+        archive.delete_board("b").unwrap();
+    }
+    {
+        let (archive, loaded) = reopen(&dir);
+        assert!(loaded.boards.is_empty());
+        assert_eq!(loaded.deleted.get("b"), Some(&1));
+        // A crash right after the commit: nothing else was done.
+        assert_eq!(version(&archive), 2);
+    }
+    let (_archive, loaded) = reopen(&dir);
+    assert_eq!(loaded.boards.len(), 1);
+    assert!(loaded.deleted.is_empty());
+}
+
+#[test]
+fn a_marker_keeps_numbers_from_being_reused_after_pruning() {
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    {
+        let (archive, _) = reopen(&dir);
+        archive.delete_board("never-saved").unwrap();
+    }
+    std::fs::write(
+        dir.join("boards/never-saved/deleted"),
+        r#"{"board":"never-saved","version":5,"deleted_at":"2026-01-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    let (archive, loaded) = reopen(&dir);
+    assert_eq!(loaded.deleted.get("never-saved"), Some(&5));
+    drop(archive);
+    std::fs::write(dir.join("boards/never-saved/deleted"), "junk").unwrap();
+    let err = reopen_err(&dir);
+    assert!(err.contains("boards/never-saved/deleted"), "{err}");
+}
+
+#[tokio::test]
+async fn a_delete_that_cannot_be_recorded_leaves_the_board() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    let (client, archive) = restart(&dir).await;
+    call(&client, "ro", &svg_with("first")).await;
+    let bdir = dir.join("boards/ro");
+    std::fs::set_permissions(&bdir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let r = tool(&client, "whiteboard_delete", json!({"name": "ro"})).await;
+    std::fs::set_permissions(&bdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(is_error(&r), "{r}");
+    assert!(result_text(&r).contains("NOT deleted"), "{r}");
+    let list = result_text(&tool(&client, "whiteboard_list", json!({})).await);
+    assert!(list.contains("ro | v1 |"), "{list}");
+    release(client, archive).await;
 }
