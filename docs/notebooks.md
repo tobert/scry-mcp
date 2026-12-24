@@ -168,6 +168,11 @@ shown or rendered. MIME types outside that list are dropped with a
 notice. `svg(markup)` publishes the notebook's board
 (named after the notebook, sized to the SVG's own width and height).
 
+**Guides.** `scry.guide()` returns the guide (`SKILL.md`) of the notebook's
+loadout as Markdown, and `scry.guide("plot")` another's. Each ends with the calls
+that show its examples and the other guides. It works in every client, including
+those that show models neither the server's instructions nor its skills.
+
 **Measuring.** Every notebook has `scry.measure(text, size=16,
 font="sans-serif", weight="normal")`, which returns `(width, height, ascent)` as
 scry will draw it, and `scry.inspect(markup)`, which lists each drawn element

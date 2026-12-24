@@ -353,6 +353,8 @@ pub struct ScryServer {
     options: ServerOptions,
     instructions: Arc<str>,
     skills: Arc<Skills>,
+    /// What `scry.guide` offers in every notebook.
+    guides: Arc<[(String, String)]>,
     /// Shared by every clone, so every client of the instance.
     board_ops: Arc<BoardOps>,
     /// Every tool call in progress that touches a notebook (shared by every
@@ -655,7 +657,7 @@ impl ScryServer {
                 "notebook_close",
                 "Close a notebook",
                 format!(
-                    "Stop a notebook's Python worker to free its slot. Its variables are lost; \
+                    "Stop a scry notebook's Python worker to free its slot. Its variables are lost; \
                      {close_keeps}."
                 ),
                 removes.clone(),
@@ -664,35 +666,36 @@ impl ScryServer {
                 "scry_cell",
                 "Run Python",
                 "Run Python in a persistent scry notebook; the last expression and display() output \
-                 come back, and only svg(markup) publishes to the board of the same name. A \
-                 notebook keeps its first loadout unless restart is true."
+                 come back, and only svg(markup) publishes to the board of the same name. \
+                 scry.guide() returns the loadout's guide."
                     .to_string(),
                 effects.clone(),
             ),
             (
                 "whiteboard_delete",
                 "Delete a board",
-                format!("Remove a board from the list and gallery. {delete_keeps}"),
+                format!("Remove a scry board from the list and gallery. {delete_keeps}"),
                 removes,
             ),
             (
                 "whiteboard_list",
                 "List boards",
-                "List boards, one line each, most recently updated first.".to_string(),
+                "List scry boards, one line each, most recently updated first.".to_string(),
                 reads.clone(),
             ),
             (
                 "whiteboard_view",
                 "View a board",
-                "Look at a board without running anything: its image, version, size and alt."
+                "Look at a scry board without running anything: its image, version, size and alt."
                     .to_string(),
                 reads,
             ),
             (
                 "whiteboard_write",
                 "Draw on a board",
-                "Run Python that calls svg(markup) to draw a board; returns the rendered PNG. \
-                 The board takes the SVG's own size, so put WIDTH and HEIGHT on its root."
+                "Draw a diagram, chart or picture on a scry whiteboard: Python that calls \
+                 svg(markup). Returns the rendered PNG. The board takes the SVG's own size, so put \
+                 WIDTH and HEIGHT on its root. For a guide, run scry.guide() with scry_cell."
                     .to_string(),
                 effects,
             ),
@@ -778,27 +781,26 @@ impl ScryServer {
         py.output_schema = Some(Arc::new(output));
 
         let skills = Skills::new(loadouts, sandboxed);
+        let guides = loadouts.guides(sandboxed).into();
         // Not offered if the default loadout can't run.
-        let guide = guide_uri(default);
-        let guide = match skills.read(&guide) {
-            Ok(_) => format!(
-                "Read the guide {guide} before your first drawing (as a skill or a resource); \
-                 other available loadouts have one too. "
-            ),
+        let uri = guide_uri(default);
+        let resource = match skills.read(&uri) {
+            Ok(_) => format!(", also served as the skill and resource {uri}"),
             Err(_) => String::new(),
         };
+        // Only what a model needs before its first call; the guides hold
+        // the rest. Clients may not show any of this, so the tool
+        // descriptions have to lead to the guides on their own.
         let instructions = format!(
-            "Scry is a whiteboard: `whiteboard_write` runs Python that calls svg(markup) and \
-             returns the rendered PNG; write again to revise. In a cell, scry.measure(text, size) \
-             gives the width, height and ascent text will have, and scry.inspect(markup) every \
-             drawn element's box. {guide}`whiteboard_view`, \
-             `whiteboard_list` and `whiteboard_delete` look after boards.\n\
-             `scry_cell` runs Python in a named, persistent namespace with its own worker process \
-             (a board is the notebook of the same name). The last expression is shown, \
-             display(obj) shows images, SVG, Markdown, LaTeX or JSON, and only svg(markup) \
-             publishes to the board. A result starts `Cell: <notebook>#<n>` once its cell has \
-             a number. `notebook_close` frees a worker. Cells are interrupted after {timeout}s \
-             (`scry_cell` takes timeout_s); one that ignores that is killed with its Python state.\n\
+            "Scry is a whiteboard and scratch space.\n\
+             - Draw: `whiteboard_write` runs Python that calls svg(markup) and returns the \
+             rendered PNG. Write to the same name to revise; `whiteboard_view` shows earlier \
+             versions.\n\
+             - Compute: `scry_cell` runs Python in a named notebook whose variables persist. A \
+             board is the notebook of the same name, so they share variables. Cells are \
+             interrupted after {timeout}s (`scry_cell` takes timeout_s).\n\
+             - Learn: scry.guide() in a `scry_cell` cell returns its loadout's guide{resource}. \
+             Read it before your first drawing: it covers sizing text and fixing layouts.\n\
              Loadouts: {}\n\n{}\n{}\n{}",
             loadout_list(loadouts, sandboxed, default),
             options.instance.posture(),
@@ -812,6 +814,7 @@ impl ScryServer {
             options,
             instructions: instructions.into(),
             skills: skills.into(),
+            guides,
             board_ops: Arc::default(),
             in_flight: TaskTracker::new(),
             notebooks: Arc::default(),
@@ -1348,6 +1351,8 @@ impl ScryServer {
                 .get(&loadout)
                 .expect("checked above")
                 .clone();
+            let mut spec = l.spec();
+            spec.guides = self.guides.to_vec();
             // Creation runs on its own (the executor detaches it), so a
             // cancelled call stops waiting for it but the notebook still
             // finishes starting and is used next time.
@@ -1358,7 +1363,7 @@ impl ScryServer {
                      worker. The cell did not run. The worker keeps starting and the next call \
                      to the {noun} uses it."
                 )),
-                r = self.executor.create_with(&name, Arc::new(l.spec())) => r,
+                r = self.executor.create_with(&name, Arc::new(spec)) => r,
             };
             if let Err(e) = created {
                 return error_result(e.to_string());

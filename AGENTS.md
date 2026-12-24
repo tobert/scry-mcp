@@ -94,6 +94,11 @@ Amy made these. Ask before changing one.
   `outputSchema`, use `//` unless a model needs the line.
 - `scry_cell` returns `structuredContent` matching its declared `outputSchema`
   (`server::PythonResult`).
+- Text for models comes in layers: tool descriptions (some clients show only
+  these, and tool search may match only them, so each says "scry"), the
+  instructions, then the guides, which `scry.guide()` shows in any client. Put
+  detail in the guides. The sandbox, sharing and archive posture stays in the
+  instructions.
 - Descriptions and instructions are computed from config in `ScryServer::new`.
   Sandbox, archive and sharing posture is stated once, in the instructions; on a
   shared instance (`server::Instance`) each tool description also carries one

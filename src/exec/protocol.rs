@@ -48,6 +48,8 @@ pub enum ToWorker {
         allow: Option<Vec<String>>,
         /// `(label, code)` run once after preloading.
         prelude: Option<(String, String)>,
+        /// `(name, text)` for `scry.guide`.
+        guides: Vec<(String, String)>,
     },
     /// Execute `code` in the notebook namespace after setting `globals`.
     Run {
@@ -278,6 +280,7 @@ mod tests {
                 preload: vec![("numpy".into(), Some("np".into()))],
                 allow: Some(vec!["numpy".into()]),
                 prelude: None,
+                guides: vec![("svg".into(), "# svg".into())],
             })
             .unwrap(),
         );

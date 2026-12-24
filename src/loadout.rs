@@ -246,11 +246,19 @@ impl Loadout {
 
     /// SKILL.md's frontmatter as `T`, every field included.
     pub fn frontmatter<T: serde::de::DeserializeOwned>(&self) -> anyhow::Result<T> {
-        let yaml = frontmatter(&self.skill_md).map_err(anyhow::Error::msg)?;
+        let (yaml, _) = split_skill(&self.skill_md).map_err(anyhow::Error::msg)?;
         Ok(serde_yaml_ng::from_str(yaml)?)
     }
 
-    /// What a worker needs to set up a notebook on this loadout.
+    /// SKILL.md without its frontmatter.
+    pub fn body(&self) -> &str {
+        split_skill(&self.skill_md)
+            .expect("checked when it was loaded")
+            .1
+    }
+
+    /// What a worker needs to set up a notebook on this loadout, without the
+    /// guides ([`LoadoutSet::guides`]), which cover every loadout.
     pub fn spec(&self) -> NotebookSpec {
         NotebookSpec {
             loadout: self.name.clone(),
@@ -266,6 +274,7 @@ impl Loadout {
                     p.code.clone(),
                 )
             }),
+            guides: Vec::new(),
             env: self
                 .env
                 .iter()
@@ -394,7 +403,7 @@ fn parse_preload(entry: &str) -> Result<Preload, String> {
 }
 
 /// Split SKILL.md into its YAML frontmatter and body.
-fn frontmatter(skill: &str) -> Result<&str, String> {
+fn split_skill(skill: &str) -> Result<(&str, &str), String> {
     let rest = skill
         .strip_prefix("---\n")
         .or_else(|| skill.strip_prefix("---\r\n"))
@@ -402,7 +411,7 @@ fn frontmatter(skill: &str) -> Result<&str, String> {
     let mut offset = 0;
     for line in rest.split_inclusive('\n') {
         if line.trim_end() == "---" {
-            return Ok(&rest[..offset]);
+            return Ok((&rest[..offset], &rest[offset + line.len()..]));
         }
         offset += line.len();
     }
@@ -417,7 +426,7 @@ fn parse(files: Files) -> anyhow::Result<Loadout> {
     let skill_path = format!("{where_}/{SKILL_FILE}");
     let toml_path = format!("{where_}/{LOADOUT_FILE}");
 
-    let yaml = frontmatter(&files.skill).map_err(|e| anyhow::anyhow!("{skill_path}: {e}"))?;
+    let (yaml, _) = split_skill(&files.skill).map_err(|e| anyhow::anyhow!("{skill_path}: {e}"))?;
     let fm: Frontmatter = serde_yaml_ng::from_str(yaml)
         .with_context(|| format!("{skill_path}: invalid frontmatter"))?;
     validate_name(&fm.name).map_err(|e| anyhow::anyhow!("{skill_path}: {e}"))?;
@@ -821,6 +830,41 @@ impl LoadoutSet {
             .filter(|n| self.status(n, sandbox).is_some_and(|s| s.usable()))
             .cloned()
             .collect()
+    }
+
+    /// What `scry.guide` offers: each usable loadout's guide, ending with
+    /// what to read next, and each example as `<loadout>/examples/<file>`.
+    pub fn guides(&self, sandbox: bool) -> Vec<(String, String)> {
+        let names = self.usable_names(sandbox);
+        let mut all = Vec::new();
+        for name in &names {
+            let l = &self.entries[name].loadout;
+            let call = |n: &str| format!("`scry.guide(\"{n}\")`");
+            let examples: Vec<String> = l
+                .examples
+                .iter()
+                .map(|e| format!("{name}/{}", e.path))
+                .collect();
+            let mut text = l.body().trim().to_string();
+            text.push_str("\n\n## Read next\n");
+            if !examples.is_empty() {
+                let calls: Vec<_> = examples.iter().map(|n| call(n)).collect();
+                text.push_str(&format!("\n- Examples: {}", calls.join(", ")));
+            }
+            let others: Vec<_> = names
+                .iter()
+                .filter(|n| *n != name)
+                .map(|n| call(n))
+                .collect();
+            if !others.is_empty() {
+                text.push_str(&format!("\n- Other loadouts: {}", others.join(", ")));
+            }
+            all.push((name.clone(), text));
+            for (n, e) in examples.into_iter().zip(&l.examples) {
+                all.push((n, format!("```python\n{}\n```", e.code.trim_end())));
+            }
+        }
+        all
     }
 
     /// Start one worker per loadout (in parallel, each bounded by the

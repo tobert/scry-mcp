@@ -26,6 +26,9 @@ pub struct Setup<'a> {
     /// The import allowlist under the sandbox; `None` only without it.
     pub allow: Option<&'a [String]>,
     pub prelude: Option<&'a (String, String)>,
+    pub loadout: &'a str,
+    /// `(name, text)` for `scry.guide`.
+    pub guides: &'a [(String, String)],
 }
 
 pub struct Notebook {
@@ -119,6 +122,10 @@ pub fn create_notebook(py: Python<'_>, setup: &Setup<'_>) -> Result<Notebook, St
         .add_function(wrap_pyfunction!(_measure, &support).map_err(|e| fail("adding measure", e))?)
         .and_then(|()| support.add_function(wrap_pyfunction!(_inspect, &support)?))
         .map_err(|e| fail("adding scry's drawing functions", e))?;
+    support
+        .getattr("set_guides")
+        .and_then(|f| f.call1((setup.loadout, setup.guides.to_vec())))
+        .map_err(|e| fail("adding scry's guides", e))?;
     let globals = PyDict::new(py);
     let builtins = match (setup.sandbox, setup.allow) {
         (true, Some(allow)) => support
