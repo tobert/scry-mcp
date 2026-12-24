@@ -554,6 +554,22 @@ fn read_utf8(path: &Path) -> anyhow::Result<String> {
     String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("{} is not UTF-8", path.display()))
 }
 
+/// The largest `SKILL.md` or example. Every worker is sent all of them, so one
+/// huge file would slow or stop every notebook, not just its own loadout's.
+const MAX_GUIDE_BYTES: usize = 256 << 10;
+
+fn read_guide(path: &Path) -> anyhow::Result<String> {
+    let text = read_utf8(path)?;
+    if text.len() > MAX_GUIDE_BYTES {
+        bail!(
+            "{} is {} bytes; guides and examples can be at most {MAX_GUIDE_BYTES}",
+            path.display(),
+            text.len()
+        );
+    }
+    Ok(text)
+}
+
 /// Read and validate the loadout in directory `dir`.
 pub fn load_dir(dir: &Path) -> anyhow::Result<Loadout> {
     let dir_name = dir
@@ -572,7 +588,7 @@ pub fn load_dir(dir: &Path) -> anyhow::Result<Loadout> {
             );
         }
     }
-    let skill = read_utf8(&skill_path)?;
+    let skill = read_guide(&skill_path)?;
     let toml_text = read_utf8(&toml_path)?;
     // Read the prelude the toml names (validated in `parse`).
     let prelude = match toml::from_str::<LoadoutToml>(&toml_text) {
@@ -618,7 +634,7 @@ pub fn load_dir(dir: &Path) -> anyhow::Result<Loadout> {
                 continue;
             }
             examples.push(LoadoutFile {
-                code: read_utf8(&examples_dir.join(&name))?,
+                code: read_guide(&examples_dir.join(&name))?,
                 path: format!("{EXAMPLES_DIR}/{name}"),
             });
         }
@@ -1152,5 +1168,28 @@ mod tests {
         let err =
             LoadoutSet::discover(None, None, &[tmp.path().join("nope")]).expect_err("missing dir");
         assert!(format!("{err:#}").contains("not a directory"), "{err:#}");
+    }
+
+    #[test]
+    fn an_oversized_guide_or_example_is_refused_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = write_loadout(tmp.path(), "big", "");
+        let example = dir.join(EXAMPLES_DIR).join("huge.py");
+        std::fs::write(&example, "#".repeat(MAX_GUIDE_BYTES)).unwrap();
+        load_dir(&dir).unwrap();
+        std::fs::write(&example, "#".repeat(MAX_GUIDE_BYTES + 1)).unwrap();
+        let e = load_dir(&dir).unwrap_err().to_string();
+        assert!(e.contains("huge.py") && e.contains("at most"), "{e}");
+    }
+
+    #[test]
+    fn a_guide_is_the_body_without_frontmatter_whatever_the_line_endings() {
+        let skill = "---\nname: x\ndescription: d\n---\n# Body\n\n---\nmore\n";
+        assert_eq!(split_skill(skill).unwrap().1, "# Body\n\n---\nmore\n");
+        let crlf = skill.replace('\n', "\r\n");
+        assert_eq!(
+            split_skill(&crlf).unwrap().1,
+            "# Body\r\n\r\n---\r\nmore\r\n"
+        );
     }
 }

@@ -779,6 +779,29 @@ async fn a_cell_can_read_the_guides() {
         .await;
     assert_eq!(sc(&r)["result"], "(True, True)", "{r}");
 
+    // A fresh worker has them too.
+    let r = rig
+        .py(json!({"notebook": "g", "code": "scry.guide()", "restart": true}))
+        .await;
+    assert!(result_text(&r).contains("# svg:"), "{r}");
+
+    // The quick start's code draws.
+    let guide = LoadoutSet::builtin().get("svg").unwrap().body().to_string();
+    let code: String = guide
+        .split("```python\n")
+        .nth(1)
+        .unwrap()
+        .split("```")
+        .next()
+        .unwrap()
+        .lines()
+        .map(|l| format!("{}\n", l.strip_prefix("   ").unwrap_or(l)))
+        .collect();
+    let r = rig
+        .py(json!({"notebook": "q", "code": format!("WIDTH, HEIGHT = 80, 60\n{code}")}))
+        .await;
+    assert!(!is_error(&r) && !sc(&r)["board"].is_null(), "{r}");
+
     let r = rig
         .py(json!({"notebook": "g", "code": "scry.guide('nope')"}))
         .await;

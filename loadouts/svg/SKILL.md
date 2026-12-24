@@ -9,7 +9,7 @@ Use this loadout to draw diagrams, generative art, charts you lay out
 yourself, icons and anything else you can describe as SVG markup. You write
 Python that builds an SVG string and call `svg(markup)`; scry checks that it
 is well-formed XML, renders it to PNG, and publishes it as the notebook's
-board (shown to you as an image and in the gallery).
+board (shown to you as an image, and in the gallery if there is one).
 
 ## Quick start
 

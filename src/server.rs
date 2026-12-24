@@ -800,7 +800,7 @@ impl ScryServer {
              board is the notebook of the same name, so they share variables. Cells are \
              interrupted after {timeout}s (`scry_cell` takes timeout_s).\n\
              - Learn: scry.guide() in a `scry_cell` cell returns its loadout's guide{resource}. \
-             Read it before your first drawing: it covers sizing text and fixing layouts.\n\
+             Read it before your first cell.\n\
              Loadouts: {}\n\n{}\n{}\n{}",
             loadout_list(loadouts, sandboxed, default),
             options.instance.posture(),
