@@ -1,0 +1,9 @@
+# The image needs only what cargo builds from.
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!README.md
+!src
+!loadouts
+!fonts

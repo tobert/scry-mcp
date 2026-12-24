@@ -6,7 +6,7 @@ the result. Judge a change by whether it makes drawing, looking and revising
 easier. The notebook runtime, loadouts and archive serve that.
 
 User documentation is in `README.md` and `docs/` (`notebooks.md`, `serving.md`,
-`gallery.md`, `archive.md`, `porting.md`). This file holds what you need to change
+`containers.md`, `gallery.md`, `archive.md`, `porting.md`). This file holds what you need to change
 the code without breaking a decision. When behavior changes, update the matching
 `docs/` page.
 
@@ -55,6 +55,7 @@ cargo clippy --all-targets
 | `src/gallery.rs`, `src/mcp_http.rs`, `src/http_serve.rs` | Gallery; MCP over HTTP; the accept loop both use |
 | `src/socket.rs`, `src/authority.rs` | Socket path rules; `Host` rules |
 | `src/sd_notify.rs`, `contrib/systemd/` | systemd readiness; the user unit |
+| `Containerfile`, `contrib/podman/` | The image; the Quadlet (`docs/containers.md`) |
 
 ## Decisions to keep
 

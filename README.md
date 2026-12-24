@@ -110,7 +110,8 @@ unavailable, with the reason. You can also
 
 - **The sandbox prevents mistakes, not attacks.** It is on by default, limits
   imports and disables `open()`, `exec()` and similar. Python still runs as your
-  user. Use a container or VM for isolation.
+  user. For isolation, [run scry in a container](docs/containers.md); a
+  `Containerfile` is included.
 - **`stdio` keeps nothing unless you ask.** Pass `--state-dir PATH` to archive
   every cell and board version. `serve` archives by default. Boards come back
   after a restart; Python variables don't.
@@ -137,6 +138,8 @@ links to archived versions: see
 
 - [Notebooks, loadouts and the `python` tool](docs/notebooks.md): display rules,
   result format, sandbox, timeouts, writing a loadout
+- [Containers](docs/containers.md): the image, a Podman service, what cells can
+  reach
 - [Serving](docs/serving.md): every flag, socket safety, protocol versions,
   shutdown
 - [Gallery](docs/gallery.md): hardening, permalinks, Tailscale
