@@ -1405,13 +1405,15 @@ async fn python_still_runs_a_cell_but_is_not_listed() {
         discover_client().await,
     ] {
         assert!(!tool_names(&client).await.contains(&"python".to_string()));
-        let mut old = python_call(json!({"notebook": "alias", "code": "x = 41"}));
+        let mut old = scry_cell_call(json!({"notebook": "alias", "code": "x = 41"}));
         old.name = "python".into();
         let r = client.call_tool(old).await.expect("the old name works");
         assert_ne!(r.is_error, Some(true), "{r:?}");
         // Same notebook under either name.
         let r = client
-            .call_tool(python_call(json!({"notebook": "alias", "code": "x + 1"})))
+            .call_tool(scry_cell_call(
+                json!({"notebook": "alias", "code": "x + 1"}),
+            ))
             .await
             .expect("scry_cell");
         let v = to_json(&r);

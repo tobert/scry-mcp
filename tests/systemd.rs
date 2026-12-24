@@ -196,7 +196,7 @@ async fn ready_comes_after_startup_and_stopping_on_sigterm() {
     let client = uds_client(&socket).await;
     let r = call(
         &client,
-        python_call(json!({
+        scry_cell_call(json!({
             "notebook": "env",
             "code": "import os\nprint('NOTIFY_SOCKET =', os.environ.get('NOTIFY_SOCKET'))",
         })),
@@ -333,7 +333,7 @@ async fn after_sigkill_a_restart_on_the_unit_paths_serves_the_archive() {
     );
     let r = call(
         &client,
-        python_call(json!({ "notebook": "nb", "code": "x = 41" })),
+        scry_cell_call(json!({ "notebook": "nb", "code": "x = 41" })),
     )
     .await;
     assert_eq!(cell_id(&r), "nb#1");
@@ -368,7 +368,7 @@ async fn after_sigkill_a_restart_on_the_unit_paths_serves_the_archive() {
     assert!(list.contains("kept | v1 |"), "{list}");
     let r = call(
         &client,
-        python_call(json!({ "notebook": "nb", "code": "print('x' in globals())" })),
+        scry_cell_call(json!({ "notebook": "nb", "code": "print('x' in globals())" })),
     )
     .await;
     assert!(!is_error(&r), "{r}");

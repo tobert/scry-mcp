@@ -55,7 +55,7 @@ impl Rig {
         let python = tools
             .iter()
             .find(|t| t.name == "scry_cell")
-            .expect("python tool");
+            .expect("scry_cell tool");
         let schema = Value::Object(
             python
                 .output_schema
@@ -80,11 +80,11 @@ impl Rig {
 
     /// Call `scry_cell` and check its structuredContent against the schema.
     async fn py(&self, args: Value) -> Value {
-        let call = self.client.call_tool(python_call(args.clone()));
+        let call = self.client.call_tool(scry_cell_call(args.clone()));
         let result = to_json(
             &tokio::time::timeout(Duration::from_secs(90), call)
                 .await
-                .unwrap_or_else(|_| panic!("python {args} took over 90s"))
+                .unwrap_or_else(|_| panic!("scry_cell {args} took over 90s"))
                 .expect("tools/call returns a result"),
         );
         if let Some(sc) = result.get("structuredContent") {
@@ -255,7 +255,7 @@ async fn probed(dir: &Path, config: &WorkerConfig) -> LoadoutSet {
     set
 }
 
-// --- the python tool ----------------------------------------------------------
+// --- the scry_cell tool ----------------------------------------------------------
 
 #[tokio::test]
 async fn python_displays_the_last_expression_like_jupyter() {

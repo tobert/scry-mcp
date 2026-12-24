@@ -1,4 +1,4 @@
-# Notebooks, loadouts and the python tool
+# Notebooks, loadouts and the scry_cell tool
 
 Each notebook (every board is one) is a persistent Python
 namespace running in **its own worker process** (`scry-mcp worker`, an

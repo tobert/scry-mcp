@@ -1105,7 +1105,7 @@ async fn refused_requests_never_reach_a_tool() {
     }
 }
 
-// --- the python tool and loadouts, end to end --------------------------------------
+// --- the scry_cell tool and loadouts, end to end --------------------------------------
 
 /// A loadout directory holding one loadout, `name`, that preloads `preload`.
 fn write_loadout(root: &Path, name: &str, preload: &str) {
@@ -1123,7 +1123,7 @@ fn write_loadout(root: &Path, name: &str, preload: &str) {
 /// `$XDG_CONFIG_HOME/scry/loadouts` overridden by `--loadouts`, with
 /// `--default-loadout`; and the same notebook from kaijutsu's rmcp.
 #[tokio::test]
-async fn python_round_trip_over_the_socket_with_user_loadouts() {
+async fn scry_cell_round_trip_over_the_socket_with_user_loadouts() {
     let _wd = Watchdog::new(WATCHDOG);
     let dir = private_dir();
     let socket = dir.path().join("mcp.sock");
@@ -1184,15 +1184,28 @@ async fn python_round_trip_over_the_socket_with_user_loadouts() {
                 rmcp_311::model::CallToolRequestParams::new("scry_cell").with_arguments(args),
             )
             .await
-            .expect("python from rmcp 3.11");
+            .expect("scry_cell from rmcp 3.11");
         let r = serde_json::to_value(&r).unwrap();
         assert_eq!(r["structuredContent"]["cell"]["id"], "uds#2", "{r}");
         assert_eq!(r["structuredContent"]["result"], "'2'", "{r}");
+
+        // The old name works from both. On 2026-07-28, HTTP names the tool in
+        // a header too (`Mcp-Name`), which rmcp checks before we rename it.
+        let Value::Object(args) = json!({"notebook": "uds", "code": "3"}) else {
+            unreachable!()
+        };
+        let old = rmcp::model::CallToolRequestParams::new("python").with_arguments(args.clone());
+        let r = to_json(&client.call_tool(old).await.expect("the old name"));
+        assert_eq!(r["structuredContent"]["cell"]["id"], "uds#3", "{r}");
+        let old = rmcp_311::model::CallToolRequestParams::new("python").with_arguments(args);
+        let r = c.call_tool(old).await.expect("the old name from rmcp 3.11");
+        let r = serde_json::to_value(&r).unwrap();
+        assert_eq!(r["structuredContent"]["cell"]["id"], "uds#4", "{r}");
         c.cancel().await.expect("cancel");
     };
     tokio::time::timeout(SERVE_DEADLINE, run)
         .await
-        .expect("python round trip timed out");
+        .expect("scry_cell round trip timed out");
     client.cancel().await.expect("cancel");
     let log = serve.stderr();
     assert!(

@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The loadout `whiteboard_write` and `python` use for a new notebook when none
+/// The loadout `whiteboard_write` and `scry_cell` use for a new notebook when none
 /// is named, unless `--default-loadout` says otherwise.
 pub const DEFAULT_LOADOUT: &str = "svg";
 
