@@ -167,6 +167,49 @@ client's SIGKILL can still land before steps 2–4 finish; the workers die
 with scry anyway, and a `unix:` gallery's socket is left behind until the
 next start removes it as stale.
 
+## Running as a systemd user service
+
+[`contrib/systemd/scry-mcp.service`](../contrib/systemd/scry-mcp.service) runs
+`scry-mcp serve --socket %t/scry/mcp.sock` (that is,
+`$XDG_RUNTIME_DIR/scry/mcp.sock`) from `~/.cargo/bin` as a user service:
+
+```sh
+cargo install --path . --locked
+cp contrib/systemd/scry-mcp.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now scry-mcp.service
+journalctl --user -u scry-mcp -f      # scry logs to stderr
+```
+
+To change the command line (another binary path, `--no-sandbox`, a gallery), use
+a drop-in from `systemctl --user edit scry-mcp`. It needs an empty `ExecStart=`
+line before the new one:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=%h/bin/scry-mcp serve --socket %t/scry/mcp.sock --gallery tcp:127.0.0.1:3333
+```
+
+The unit's comments explain each setting. In short:
+
+- `Type=notify`: scry sends `READY=1` once the socket is serving and every
+  loadout has been probed, so a unit ordered `After=scry-mcp.service` starts when
+  scry can answer. It sends `STOPPING=1` when shutdown begins. A `NOTIFY_SOCKET`
+  scry can't use stops startup. A notification that can't be sent is logged as an
+  error and scry keeps serving. Python workers never see `NOTIFY_SOCKET`.
+- `KillMode=mixed` with `TimeoutStopSec=30`: SIGTERM reaches only scry, which
+  stops its own workers (see [Shutdown](#shutdown)). The SIGKILL to the whole
+  cgroup that follows catches anything a cell started that escaped its process
+  group.
+- `Restart=on-failure`: after a crash or SIGKILL, the next start replaces the
+  stale socket and reopens the same archive. Every notebook starts again with an
+  empty namespace, and its first result says so.
+- `TimeoutStartSec=120` covers the loadout probes plus reading the archive, which
+  grows with use. If startup ever times out on a large archive, raise it in the
+  drop-in.
+- No socket activation: scry checks the socket path and holds its lock itself.
+
 ## Workers and process groups
 
 `--max-workers` (default 16) caps the number of notebooks. Creating one more
@@ -178,5 +221,6 @@ Killing a worker means SIGKILL to the worker itself and to its process group.
 **A process group is not containment**: a subprocess that starts its own
 session or group (`setsid`, `start_new_session=True`, most daemons) escapes
 that kill, and subprocesses also outlive a server that dies abruptly. Run
-scry in a container or a systemd scope (a cgroup) if every descendant must
-go when scry does.
+scry in a container or a systemd unit or scope (a cgroup) if every descendant
+must go when scry does; the [user service](#running-as-a-systemd-user-service)
+does this.

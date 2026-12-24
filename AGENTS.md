@@ -54,6 +54,7 @@ cargo clippy --all-targets
 | `src/board.rs`, `src/archive.rs` | Board store; on-disk archive |
 | `src/gallery.rs`, `src/mcp_http.rs`, `src/http_serve.rs` | Gallery; MCP over HTTP; the accept loop both use |
 | `src/socket.rs`, `src/authority.rs` | Socket path rules; `Host` rules |
+| `src/sd_notify.rs`, `contrib/systemd/` | systemd readiness; the user unit |
 
 ## Decisions to keep
 
@@ -248,6 +249,11 @@ Amy made these. Ask before changing one.
   gallery and `Executor::shutdown` concurrently, then in-flight tool calls. Keep them
   concurrent so Python doesn't wait out the gallery's grace. Keep `?` out of the span
   between `Runtime::start` and it.
+- `main` takes `NOTIFY_SOCKET` out of the environment before any thread or worker
+  exists, so workers never inherit it. `READY=1` goes out after `Runtime::start`,
+  once the accept loop is spawned. An unusable value stops startup; a failed send is only
+  logged. `common::scry_command()` also removes it, so test servers never notify a
+  real service manager.
 
 ## Gallery
 

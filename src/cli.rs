@@ -13,6 +13,7 @@ use crate::gallery::{
 use crate::http_serve::{self, HttpServer};
 use crate::loadout::{LoadoutSet, Status};
 use crate::mcp_http;
+use crate::sd_notify::Notifier;
 use crate::server::{Instance, ScryServer, ServerOptions};
 use crate::socket;
 use anyhow::Context;
@@ -488,8 +489,10 @@ const DRAIN: Duration = Duration::from_secs(5);
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 
 /// Run the `serve` verb: MCP over Streamable HTTP on a private Unix socket
-/// until SIGINT or SIGTERM.
-pub async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
+/// until SIGINT or SIGTERM. With a `notifier` (systemd's `NOTIFY_SOCKET`),
+/// `READY=1` is sent once the socket is serving and the runtime has
+/// started, and `STOPPING=1` when shutdown begins.
+pub async fn run_serve(args: ServeArgs, notifier: Option<Notifier>) -> anyhow::Result<()> {
     // Before the socket exists, so a signal sent as soon as it appears is
     // handled (and the socket removed) rather than killing us.
     let mut signals = Signals::install()?;
@@ -530,6 +533,17 @@ pub async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
         mcp_http::MCP_PATH,
         socket_path.display()
     );
+    // The listener has been listening since before the runtime started
+    // (connections wait in its backlog), its accept loop is spawned, and
+    // the archive, executor and loadout probes are done.
+    if let Some(n) = &notifier {
+        // A newline in the path would start another assignment.
+        let shown = socket_path.display().to_string().replace('\n', "\\n");
+        n.notify(&format!(
+            "READY=1\nSTATUS=Serving MCP at http://localhost{} on unix socket {shown}",
+            mcp_http::MCP_PATH,
+        ));
+    }
 
     let outcome = tokio::select! {
         sig = signals.recv() => {
@@ -541,6 +555,9 @@ pub async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
             Err(anyhow::anyhow!("the MCP listener on {}: {msg}", socket_path.display()))
         }
     };
+    if let Some(n) = &notifier {
+        n.notify("STOPPING=1\nSTATUS=Shutting down");
+    }
     // Stop accepting, and let in-flight requests finish for DRAIN. Only then
     // cancel the rmcp token, which cancels whatever is still running (its
     // cells are interrupted) so the clients get an answer. Then close what
