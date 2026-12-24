@@ -39,7 +39,7 @@ With an archive, every version has a permalink:
 never change, so they are what to share; the board page
 (`/gallery/board/NAME`) always shows the latest version and links to its
 permalink. Tool results that publish an archived version carry it (a
-`Permalink:` line, and `board.permalink` in the `python` tool's
+`Permalink:` line, and `board.permalink` in the `scry_cell` tool's
 `structuredContent`). A name is looked up only through the archive's own name
 encoding, never as a path, and only versions whose metadata is written are
 served; anything else is 404, as are all permalinks when there is no archive.

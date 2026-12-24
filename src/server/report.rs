@@ -1,5 +1,5 @@
 //! Tool results for cells: the text the model reads, the image blocks, and
-//! the `python` tool's `structuredContent` (whose schema is the tool's
+//! the `scry_cell` tool's `structuredContent` (whose schema is the tool's
 //! `outputSchema`).
 
 use crate::archive::{Archive, CellStatus, OutputRef};
@@ -11,7 +11,7 @@ use rmcp::model::{CallToolResult, ContentBlock};
 use schemars::JsonSchema;
 use serde::Serialize;
 
-// `structuredContent` of every `python` result for a cell that got a
+// `structuredContent` of every `scry_cell` result for a cell that got a
 // number. The tool's `outputSchema` is generated from this type, so `///`
 // comments on these types are schema descriptions every client pays for:
 // use `//` unless a model needs the line.
@@ -431,7 +431,7 @@ impl CellReport<'_> {
         CallToolResult::error(blocks)
     }
 
-    /// `python` layout: one text block (id, notice, `lead`, stdout/stderr,
+    /// `scry_cell` layout: one text block (id, notice, `lead`, stdout/stderr,
     /// displays, `trailer`, notices, then `error` last), then the images in
     /// order (`board` first, if any).
     pub fn python(

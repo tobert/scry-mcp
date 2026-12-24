@@ -357,8 +357,8 @@ pub struct CellEntry {
     /// cells ran on the stdlib set the `svg` loadout has now.)
     #[serde(default)]
     pub loadout: Option<String>,
-    /// The tool that ran the cell (`python`, `whiteboard_write`; older
-    /// logs say `whiteboard`).
+    /// The tool that ran the cell (`scry_cell`, `whiteboard_write`; older
+    /// logs say `python` or `whiteboard`).
     #[serde(default)]
     pub tool: Option<String>,
     /// What the cell displayed.

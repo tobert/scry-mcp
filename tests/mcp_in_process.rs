@@ -175,7 +175,7 @@ async fn discover_raw_json_rpc_without_initialize() {
         names,
         [
             "notebook_close",
-            "python",
+            "scry_cell",
             "whiteboard_delete",
             "whiteboard_list",
             "whiteboard_view",
@@ -195,7 +195,7 @@ async fn tools_list_is_deterministic() {
     let b = discover_client().await;
     let expected = [
         "notebook_close",
-        "python",
+        "scry_cell",
         "whiteboard_delete",
         "whiteboard_list",
         "whiteboard_view",
@@ -385,9 +385,9 @@ async fn tool_description_and_instructions_state_the_sandbox_posture() {
             assert!(text.contains("unrestricted"), "{text}");
         }
         assert!(text.contains("7s"), "states the cell timeout: {text}");
-        // The whiteboard comes first, then python.
+        // The whiteboard comes first, then the notebook.
         assert!(
-            text.find("whiteboard_write").unwrap() < text.find("`python`").unwrap(),
+            text.find("whiteboard_write").unwrap() < text.find("`scry_cell`").unwrap(),
             "{text}"
         );
         client.cancel().await.expect("cancel");
@@ -943,9 +943,9 @@ async fn a_substituted_font_is_named_in_the_result() {
     };
     let r = to_json(
         &client
-            .call_tool(rmcp::model::CallToolRequestParams::new("python").with_arguments(args))
+            .call_tool(rmcp::model::CallToolRequestParams::new("scry_cell").with_arguments(args))
             .await
-            .expect("python"),
+            .expect("scry_cell"),
     );
     assert!(result_text(&r).contains(told), "{r}");
     let notices = r["structuredContent"]["notices"].to_string();
@@ -1393,6 +1393,41 @@ fn resource_text(r: &rmcp::model::ReadResourceResult) -> (String, String) {
         c["text"].as_str().expect("text contents").to_string(),
         c["mimeType"].as_str().expect("a MIME type").to_string(),
     )
+}
+
+/// `python` is `scry_cell`'s old name. It isn't listed, so models don't mix it
+/// up with a host interpreter, but clients that know it can still call it.
+#[tokio::test]
+async fn python_still_runs_a_cell_but_is_not_listed() {
+    let _wd = Watchdog::new(WATCHDOG);
+    for client in [
+        initialize_client(ProtocolVersion::V_2025_11_25).await,
+        discover_client().await,
+    ] {
+        assert!(!tool_names(&client).await.contains(&"python".to_string()));
+        let mut old = scry_cell_call(json!({"notebook": "alias", "code": "x = 41"}));
+        old.name = "python".into();
+        let r = client.call_tool(old).await.expect("the old name works");
+        assert_ne!(r.is_error, Some(true), "{r:?}");
+        // Same notebook under either name.
+        let r = client
+            .call_tool(scry_cell_call(
+                json!({"notebook": "alias", "code": "x + 1"}),
+            ))
+            .await
+            .expect("scry_cell");
+        let v = to_json(&r);
+        assert_eq!(
+            v["structuredContent"]["cell"]["id"],
+            json!("alias#2"),
+            "{v}"
+        );
+        assert!(
+            v["content"][0]["text"].as_str().unwrap().contains("42"),
+            "{v}"
+        );
+        client.cancel().await.expect("cancel");
+    }
 }
 
 /// Every loadout that can run here is a skill, on both protocol versions,

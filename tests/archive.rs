@@ -1429,6 +1429,23 @@ async fn kill_9_mid_run_leaves_a_consistent_archive() {
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
+/// Logs from when `scry_cell` was called `python` still load.
+#[test]
+fn cell_logs_naming_the_old_tool_still_load() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let tmp = private_dir();
+    let dir = tmp.path().join("state");
+    drop(Archive::open(&dir).unwrap());
+    let nb = dir.join("notebooks").join(encode_name("old"));
+    std::fs::create_dir_all(&nb).unwrap();
+    let mut old = serde_json::to_value(entry("old", 1)).unwrap();
+    old["tool"] = "python".into();
+    std::fs::write(nb.join("cells.jsonl"), format!("{old}\n")).unwrap();
+    let (_archive, loaded) = reopen(&dir);
+    let h = loaded.notebooks["old"];
+    assert_eq!((h.cells, h.last_cell), (1, 1));
+}
+
 /// Cell logs written before loadouts (phase 2b: no `loadout`, `tool` or
 /// `outputs`) still load, and new entries carry them.
 #[test]

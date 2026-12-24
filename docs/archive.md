@@ -59,8 +59,8 @@ and continuing across restarts), the code, stdout and stderr as captured
 `cancelled`), the error or traceback, any SVG or archive error, the board
 version it published (or wrote without a final sync), whether it was the first cell to run in its namespace
 (and why the previous worker died, if that namespace replaced one), the sandbox setting, start and
-finish times, and duration, plus the tool (`python` or `whiteboard_write`;
-older logs say `whiteboard`), the notebook's loadout, and a reference for every display output (index, kind
+finish times, and duration, plus the tool (`scry_cell` or `whiteboard_write`;
+older logs say `python` or `whiteboard`), the notebook's loadout, and a reference for every display output (index, kind
 `display` or `result`, MIME type, file under `outputs/`, size, image
 dimensions, and up to 4 KiB of the plain-text form). A cancelled cell's
 output isn't captured. Entries written before loadouts (without those

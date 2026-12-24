@@ -1264,7 +1264,7 @@ async fn serve_results_link_through_the_gallery_url() {
         }
         let result = to_json(
             &client
-                .call_tool(python_call(serde_json::json!({
+                .call_tool(scry_cell_call(serde_json::json!({
                     "notebook": "u",
                     "code": VALID_SVG_CODE,
                 })))
