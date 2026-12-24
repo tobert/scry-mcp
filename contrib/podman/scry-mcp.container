@@ -1,0 +1,69 @@
+# scry-mcp as a rootless Podman container under systemd (a Quadlet):
+# unrestricted Python that can't see your home directory. See
+# docs/containers.md.
+#
+#   podman build -t scry-mcp .
+#   cp contrib/podman/scry-mcp.container ~/.config/containers/systemd/
+#   systemctl --user daemon-reload
+#   systemctl --user start scry-mcp
+#
+# It replaces contrib/systemd/scry-mcp.service: same unit name, socket and
+# archive. Remove that unit first, or it hides this one.
+
+[Unit]
+Description=Scry MCP: Python notebooks and SVG boards, in a container
+Documentation=https://github.com/tobert/scry-mcp
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Container]
+Image=localhost/scry-mcp:latest
+Pull=never
+ContainerName=scry-mcp
+
+# scry admits only its own uid on the socket. keep-id makes the image's user
+# and you the same uid, so your MCP clients get in.
+UserNS=keep-id:uid=1000,gid=1000
+
+# The same paths inside and out, so clients find the socket where a plain
+# `scry-mcp serve` puts it and the file paths in results open on the host.
+Volume=%t/scry:%t/scry
+Volume=%S/scry:%S/scry
+Environment=XDG_RUNTIME_DIR=%t
+Environment=XDG_STATE_HOME=%S
+
+# The scratch home: files cells write and packages they pip install. It
+# survives restarts; `podman volume rm scry-home` empties it.
+Volume=scry-home:/home/scry
+
+# The gallery listens on all of the container's interfaces and is published on
+# the host's loopback only.
+Exec=serve --no-sandbox --gallery tcp:0.0.0.0:3333 --gallery-url http://localhost:3333/
+PublishPort=127.0.0.1:3333:3333
+
+# Cells reach the internet, your LAN and your tailnet. Network=none cuts all
+# of it, and the published gallery port with it.
+#Network=none
+
+ReadOnly=true
+DropCapability=all
+NoNewPrivileges=true
+RunInit=true
+PodmanArgs=--memory=4g --pids-limit=1024
+# scry sends READY=1 when it can answer.
+Notify=true
+# scry takes up to 19 s to stop; see docs/serving.md.
+StopTimeout=30
+
+[Service]
+RuntimeDirectory=scry
+RuntimeDirectoryMode=0700
+StateDirectory=scry
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=2
+TimeoutStartSec=120
+TimeoutStopSec=45
+
+[Install]
+WantedBy=default.target
