@@ -95,7 +95,7 @@ and draw again.
 Build the markup as a list of strings and join it:
 
 ```python
-parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}">']
+parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}">']
 parts.append('<rect width="100%" height="100%" fill="#111"/>')
 for i in range(10):
     parts.append(f'<circle cx="{40 + i * 50}" cy="100" r="20" fill="hsl({i * 36},70%,60%)"/>')

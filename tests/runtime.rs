@@ -785,22 +785,31 @@ async fn a_cell_can_read_the_guides() {
         .await;
     assert!(result_text(&r).contains("# svg:"), "{r}");
 
-    // The quick start's code draws.
+    // The quick start and the pattern draw as written.
     let guide = LoadoutSet::builtin().get("svg").unwrap().body().to_string();
-    let code: String = guide
+    let blocks: Vec<&str> = guide
         .split("```python\n")
-        .nth(1)
-        .unwrap()
-        .split("```")
-        .next()
-        .unwrap()
-        .lines()
-        .map(|l| format!("{}\n", l.strip_prefix("   ").unwrap_or(l)))
+        .skip(1)
+        .map(|b| b.split("```").next().unwrap())
         .collect();
-    let r = rig
-        .py(json!({"notebook": "q", "code": format!("WIDTH, HEIGHT = 80, 60\n{code}")}))
-        .await;
-    assert!(!is_error(&r) && !sc(&r)["board"].is_null(), "{r}");
+    for block in [blocks[0], blocks[blocks.len() - 1]] {
+        let code: String = block
+            .lines()
+            .map(|l| {
+                format!(
+                    "{}\n",
+                    l.strip_prefix("   ")
+                        .filter(|_| block == blocks[0])
+                        .unwrap_or(l)
+                )
+            })
+            .collect();
+        let r = rig
+            .py(json!({"notebook": "q", "restart": true,
+                "code": format!("WIDTH, HEIGHT = 80, 60\n{code}")}))
+            .await;
+        assert!(!is_error(&r) && !sc(&r)["board"].is_null(), "{code}: {r}");
+    }
 
     let r = rig
         .py(json!({"notebook": "g", "code": "scry.guide('nope')"}))
