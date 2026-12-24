@@ -98,12 +98,12 @@ pub fn tool_call(tool: &'static str, args: Value) -> CallToolRequestParams {
     CallToolRequestParams::new(tool).with_arguments(args)
 }
 
-/// Build a `tools/call` for `python` from a JSON object of arguments.
+/// Build a `tools/call` for `scry_cell` from a JSON object of arguments.
 pub fn python_call(args: Value) -> CallToolRequestParams {
     let Value::Object(args) = args else {
         panic!("python arguments must be a JSON object: {args}");
     };
-    CallToolRequestParams::new("python").with_arguments(args)
+    CallToolRequestParams::new("scry_cell").with_arguments(args)
 }
 
 /// Build a `tools/call` for `notebook_close`.

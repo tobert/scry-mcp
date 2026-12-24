@@ -1,4 +1,4 @@
-//! The MCP tools: `python` (a cell in a notebook), `whiteboard_write` (a
+//! The MCP tools: `scry_cell` (a cell in a notebook), `whiteboard_write` (a
 //! cell that publishes an SVG board), `notebook_close`, and in [`boards`]
 //! `whiteboard_view`, `whiteboard_list` and `whiteboard_delete`.
 //!
@@ -32,13 +32,13 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
 use futures_core::future::BoxFuture;
 use report::{CellReport, Reset, error_result, failure_summary, namespace_notice};
-use rmcp::handler::server::tool::ToolRouter;
+use rmcp::handler::server::tool::{ToolCallContext, ToolRouter};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, GetSkillRequestParams, GetSkillResult, Implementation,
-    ListResourcesResult, ListSkillsResult, MetaObject, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
-    ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetSkillRequestParams,
+    GetSkillResult, Implementation, ListResourcesResult, ListSkillsResult, MetaObject,
+    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities,
+    ServerConfig, ToolAnnotations,
 };
 use rmcp::schemars;
 use rmcp::service::RequestContext;
@@ -54,7 +54,7 @@ use tokio_util::task::TaskTracker;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct WhiteboardParams {
-    /// Board name; also its notebook, so `python` shares its variables.
+    /// Board name; also its notebook, so `scry_cell` shares its variables.
     pub name: String,
     // Its description is set in `ScryServer::new`.
     pub code: String,
@@ -85,13 +85,13 @@ pub struct NotebookCloseParams {
     pub notebook: String,
 }
 
-/// Longest `timeout_s` a `python` call may ask for.
+/// Longest `timeout_s` a `scry_cell` call may ask for.
 pub const MAX_TIMEOUT_S: u64 = 3600;
 
 /// Server settings that aren't part of the board store or the executor.
 #[derive(Clone)]
 pub struct ServerOptions {
-    /// Deadline for each cell (`python` may ask for another).
+    /// Deadline for each cell (`scry_cell` may ask for another).
     pub exec_timeout: Duration,
     /// Who else uses this instance; stated to models before they use it.
     pub instance: Instance,
@@ -549,6 +549,10 @@ async fn archive_write<T: Send + 'static>(
     }
 }
 
+/// What `scry_cell` used to be called. Still accepted, but not listed: in a
+/// shell that runs MCP tools as commands it names the host's interpreter.
+const OLD_CELL_TOOL: &str = "python";
+
 /// Which tool a cell came from: shapes the response and the board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tool {
@@ -560,7 +564,7 @@ impl Tool {
     fn name(self) -> &'static str {
         match self {
             Tool::Whiteboard => "whiteboard_write",
-            Tool::Python => "python",
+            Tool::Python => "scry_cell",
         }
     }
 
@@ -657,9 +661,9 @@ impl ScryServer {
                 removes.clone(),
             ),
             (
-                "python",
+                "scry_cell",
                 "Run Python",
-                "Run Python in a persistent notebook; the last expression and display() output \
+                "Run Python in a persistent scry notebook; the last expression and display() output \
                  come back, and only svg(markup) publishes to the board of the same name. A \
                  notebook keeps its first loadout unless restart is true."
                     .to_string(),
@@ -742,7 +746,7 @@ impl ScryServer {
             .join(", ");
         set_property(
             &mut tool_router,
-            "python",
+            "scry_cell",
             "loadout",
             serde_json::json!({
                 "type": "string",
@@ -754,7 +758,7 @@ impl ScryServer {
         );
         set_property(
             &mut tool_router,
-            "python",
+            "scry_cell",
             "timeout_s",
             serde_json::json!({
                 "type": "integer",
@@ -765,8 +769,8 @@ impl ScryServer {
         );
         let py = &mut tool_router
             .map
-            .get_mut("python")
-            .expect("python tool is registered")
+            .get_mut("scry_cell")
+            .expect("the scry_cell tool is registered")
             .attr;
         let mut output =
             (*rmcp::handler::server::common::schema_for_output::<PythonResult>()).clone();
@@ -789,12 +793,12 @@ impl ScryServer {
              gives the width, height and ascent text will have, and scry.inspect(markup) every \
              drawn element's box. {guide}`whiteboard_view`, \
              `whiteboard_list` and `whiteboard_delete` look after boards.\n\
-             `python` runs a cell in a named, persistent namespace with its own worker process \
+             `scry_cell` runs Python in a named, persistent namespace with its own worker process \
              (a board is the notebook of the same name). The last expression is shown, \
              display(obj) shows images, SVG, Markdown, LaTeX or JSON, and only svg(markup) \
              publishes to the board. A result starts `Cell: <notebook>#<n>` once its cell has \
              a number. `notebook_close` frees a worker. Cells are interrupted after {timeout}s \
-             (`python` takes timeout_s); one that ignores that is killed with its Python state.\n\
+             (`scry_cell` takes timeout_s); one that ignores that is killed with its Python state.\n\
              Loadouts: {}\n\n{}\n{}\n{}",
             loadout_list(loadouts, sandboxed, default),
             options.instance.posture(),
@@ -1256,7 +1260,7 @@ impl ScryServer {
         }
     }
 
-    /// Run one cell for `whiteboard_write` or `python`. See the module docs.
+    /// Run one cell for `whiteboard_write` or `scry_cell`. See the module docs.
     async fn execute(&self, call: CellCall, ct: &CancellationToken) -> CallToolResult {
         let _in_flight = self.in_flight.token();
         let tool = call.tool;
@@ -1925,8 +1929,8 @@ impl ScryServer {
         Ok(self.execute(call, &context.ct).await)
     }
 
-    #[tool(name = "python")]
-    async fn python(
+    #[tool(name = "scry_cell")]
+    async fn scry_cell(
         &self,
         Parameters(params): Parameters<PythonParams>,
         context: RequestContext<RoleServer>,
@@ -2040,6 +2044,18 @@ impl ScryServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for ScryServer {
+    async fn call_tool(
+        &self,
+        mut request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        if request.name == OLD_CELL_TOOL {
+            request.name = Tool::Python.name().into();
+        }
+        let call = ToolCallContext::new(self, request, context);
+        self.tool_router.call(call).await
+    }
+
     fn get_info(&self) -> ServerConfig {
         let server_info = Implementation::new("scry-mcp", env!("CARGO_PKG_VERSION"))
             .with_title("Scry — Computational Scrying Glass")
@@ -2137,7 +2153,7 @@ enum BoardFailure {
 }
 
 /// The response for a numbered cell that produced no output: an error
-/// with `text`, plus `structuredContent` for `python`.
+/// with `text`, plus `structuredContent` for `scry_cell`.
 fn unrun(tool: Tool, entry: &CellEntry, text: &str) -> CallToolResult {
     let mut r = error_result(text);
     if tool == Tool::Python {
@@ -2179,7 +2195,7 @@ fn check_code(code: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The `--- board ---` section of a `python` result.
+/// The `--- board ---` section of a `scry_cell` result.
 fn board_text(b: &BoardInfo) -> String {
     let mut s = format!(
         "--- board ---\nBoard: {}\nVersion: {}\nSize: {}x{}",

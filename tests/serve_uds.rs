@@ -74,7 +74,7 @@ async fn round_trip_316(client: Client316, board: &str) {
             names,
             [
                 "notebook_close",
-                "python",
+                "scry_cell",
                 "whiteboard_delete",
                 "whiteboard_list",
                 "whiteboard_view",
@@ -185,7 +185,7 @@ mod rmcp311 {
                 names,
                 [
                     "notebook_close",
-                    "python",
+                    "scry_cell",
                     "whiteboard_delete",
                     "whiteboard_list",
                     "whiteboard_view",
@@ -1119,7 +1119,7 @@ fn write_loadout(root: &Path, name: &str, preload: &str) {
     std::fs::write(dir.join("loadout.toml"), format!("preload = [{preload}]\n")).unwrap();
 }
 
-/// `python` over the unix socket, on a user loadout from
+/// `scry_cell` over the unix socket, on a user loadout from
 /// `$XDG_CONFIG_HOME/scry/loadouts` overridden by `--loadouts`, with
 /// `--default-loadout`; and the same notebook from kaijutsu's rmcp.
 #[tokio::test]
@@ -1153,7 +1153,7 @@ async fn python_round_trip_over_the_socket_with_user_loadouts() {
             "{instructions}"
         );
         let tools = client.list_all_tools().await.expect("tools/list");
-        let py = tools.iter().find(|t| t.name == "python").unwrap();
+        let py = tools.iter().find(|t| t.name == "scry_cell").unwrap();
         assert_eq!(
             py.input_schema["properties"]["loadout"]["enum"],
             json!(["plot", "science", "svg", "tiny", "xdgonly"])
@@ -1164,9 +1164,11 @@ async fn python_round_trip_over_the_socket_with_user_loadouts() {
         };
         let r = to_json(
             &client
-                .call_tool(rmcp::model::CallToolRequestParams::new("python").with_arguments(args))
+                .call_tool(
+                    rmcp::model::CallToolRequestParams::new("scry_cell").with_arguments(args),
+                )
                 .await
-                .expect("python"),
+                .expect("scry_cell"),
         );
         assert!(!is_error(&r), "--loadouts replaced the XDG 'tiny': {r}");
         assert_eq!(r["structuredContent"]["cell"]["loadout"], "tiny");
@@ -1178,7 +1180,9 @@ async fn python_round_trip_over_the_socket_with_user_loadouts() {
             unreachable!()
         };
         let r = c
-            .call_tool(rmcp_311::model::CallToolRequestParams::new("python").with_arguments(args))
+            .call_tool(
+                rmcp_311::model::CallToolRequestParams::new("scry_cell").with_arguments(args),
+            )
             .await
             .expect("python from rmcp 3.11");
         let r = serde_json::to_value(&r).unwrap();

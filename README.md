@@ -81,11 +81,11 @@ which refreshes itself as boards change.
 | `whiteboard_view` `{name, version?, source?}` | Look at a board without running anything: its image and details, an older version if asked, and with `source` the Python that drew it. |
 | `whiteboard_list` | One line per board, most recently updated first. |
 | `whiteboard_delete` `{name}` | Hide a board from the list and gallery. With an archive its versions and permalinks are kept, and drawing on the name brings it back; without one its images are lost. |
-| `python` `{notebook, code, loadout?, timeout_s?, restart?}` | Run a cell, Jupyter-style: the last expression is shown, `display(obj)` shows rich output, and `svg(markup)` publishes the notebook's board. Returns structured content too. |
+| `scry_cell` `{notebook, code, loadout?, timeout_s?, restart?}` | Run a cell, Jupyter-style: the last expression is shown, `display(obj)` shows rich output, and `svg(markup)` publishes the notebook's board. Returns structured content too. |
 | `notebook_close` `{notebook}` | Stop a notebook's Python worker and free its slot. Its board and archive stay. |
 
 A board and a notebook with the same name share one Python namespace, so a model
-can compute with `python` and draw with `whiteboard_write`.
+can compute with `scry_cell` and draw with `whiteboard_write`.
 
 Only `svg()` publishes to a board. A matplotlib figure comes back as an image in
 the tool result, and doesn't appear in the gallery.
@@ -136,7 +136,7 @@ links to archived versions: see
 
 ## More
 
-- [Notebooks, loadouts and the `python` tool](docs/notebooks.md): display rules,
+- [Notebooks, loadouts and the `scry_cell` tool](docs/notebooks.md): display rules,
   result format, sandbox, timeouts, writing a loadout
 - [Containers](docs/containers.md): the image, a Podman service, what cells can
   reach

@@ -48,7 +48,7 @@ Each has a `SKILL.md` written for models and runnable `examples/`
 parallel, runs its preload and prelude, and stops it. A loadout whose
 modules don't import (or whose prelude fails) stays listed, marked
 UNAVAILABLE with the error in the server instructions, and marked in the
-`python` tool's `loadout` parameter; using it is an error that repeats the reason. The `loadout`
+`scry_cell` tool's `loadout` parameter; using it is an error that repeats the reason. The `loadout`
 parameter's schema lists only the loadouts usable here. An unknown or
 unavailable `--default-loadout` stops startup. Probing costs one worker
 start per loadout at startup (on our machine, in parallel: about 25 ms for
@@ -134,15 +134,19 @@ Four tools work on boards.
   [archive.md](archive.md)); without one the images are gone. Writing to the
   name again continues from the next version number.
 
-## The python tool
+## The scry_cell tool
 
-A `python` call runs `code` in notebook `notebook` (created on first use,
+A `scry_cell` call runs `code` in notebook `notebook` (created on first use,
 on `loadout` or the default). Like a Jupyter cell, if the last statement is
 an expression its value is displayed (and stored in `_`); end it with `;` to
 hide it. `None` is not displayed. `timeout_s` (1-3600) replaces
 `--exec-timeout` for this cell. `restart: true` stops the notebook's worker
 first and runs the cell in a fresh namespace (the archive is kept, and the
 result says the namespace is new and why).
+
+This tool used to be called `python`. A call by that name still works, but it
+is no longer listed: in a shell that offers MCP tools as commands, `python`
+runs the host's interpreter instead.
 
 **Display protocol.** `display(*objs)` shows objects in order. Each object
 is rendered through, in order:
@@ -243,7 +247,7 @@ container for real isolation.
   module can be imported, and files, network, and subprocesses are
   available.
 
-Either way the `python` and `whiteboard_write` tools are annotated
+Either way the `scry_cell` and `whiteboard_write` tools are annotated
 `destructiveHint` and `openWorldHint`: the sandbox doesn't stop a cell from
 changing files or contacting other systems.
 

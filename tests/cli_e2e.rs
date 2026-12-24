@@ -44,7 +44,7 @@ async fn stdio_verb_serves_mcp() {
             names,
             [
                 "notebook_close",
-                "python",
+                "scry_cell",
                 "whiteboard_delete",
                 "whiteboard_list",
                 "whiteboard_view",

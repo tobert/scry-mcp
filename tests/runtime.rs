@@ -1,8 +1,8 @@
-//! Phase 3, the runtime: loadouts, the `python` notebook tool with its
+//! Phase 3, the runtime: loadouts, the `scry_cell` notebook tool with its
 //! display protocol and structured output, `notebook_close`, and
 //! `whiteboard` as a cell on a loadout.
 //!
-//! Every `python` result's `structuredContent` is checked against the
+//! Every `scry_cell` result's `structuredContent` is checked against the
 //! `outputSchema` the tool declares ([`Rig::py`]).
 //!
 //! Tests that need matplotlib, scipy, ... first check that their loadout
@@ -54,7 +54,7 @@ impl Rig {
         let tools = client.list_all_tools().await.expect("tools/list");
         let python = tools
             .iter()
-            .find(|t| t.name == "python")
+            .find(|t| t.name == "scry_cell")
             .expect("python tool");
         let schema = Value::Object(
             python
@@ -78,7 +78,7 @@ impl Rig {
         }
     }
 
-    /// Call `python` and check its structuredContent against the schema.
+    /// Call `scry_cell` and check its structuredContent against the schema.
     async fn py(&self, args: Value) -> Value {
         let call = self.client.call_tool(python_call(args.clone()));
         let result = to_json(
@@ -728,7 +728,7 @@ async fn unavailable_loadouts_are_listed_with_the_reason_and_refused() {
             .any(|r| r.uri == scry_mcp::skills::guide_uri(name))
     };
     assert!(has("mini") && !has("broken"), "{guides:?}");
-    let enum_ = &rig.tool("python").input_schema["properties"]["loadout"]["enum"];
+    let enum_ = &rig.tool("scry_cell").input_schema["properties"]["loadout"]["enum"];
     assert!(
         !enum_.as_array().unwrap().iter().any(|v| v == "broken"),
         "{enum_}"
@@ -1072,7 +1072,7 @@ async fn display_outputs_are_archived_and_logged() {
     )
     .unwrap();
     assert_eq!(entry["loadout"], "svg");
-    assert_eq!(entry["tool"], "python");
+    assert_eq!(entry["tool"], "scry_cell");
     assert_eq!(entry["outputs"][0]["file"], "outputs/1-1.png");
     assert_eq!(entry["outputs"][0]["width"], 12);
     assert_eq!(entry["outputs"][2]["kind"], "result");
@@ -1331,14 +1331,14 @@ async fn tools_carry_annotations_titles_and_the_loadout_enum() {
             names,
             [
                 "notebook_close",
-                "python",
+                "scry_cell",
                 "whiteboard_delete",
                 "whiteboard_list",
                 "whiteboard_view",
                 "whiteboard_write",
             ]
         );
-        for cell_tool in ["python", "whiteboard_write"] {
+        for cell_tool in ["scry_cell", "whiteboard_write"] {
             let t = rig.tool(cell_tool);
             let a = t.annotations.as_ref().unwrap();
             assert!(t.title.is_some(), "{cell_tool}");
@@ -1381,7 +1381,7 @@ async fn tools_carry_annotations_titles_and_the_loadout_enum() {
             (Some(false), Some(true))
         );
 
-        let py = rig.tool("python");
+        let py = rig.tool("scry_cell");
         let loadout = &py.input_schema["properties"]["loadout"];
         let expected: Vec<&str> = if sandbox {
             vec!["plot", "science", "svg"]

@@ -77,10 +77,13 @@ Amy made these. Ask before changing one.
 
 ## Tools and results
 
-- `tools/list` order: `notebook_close`, `python`, `whiteboard_delete`,
+- `tools/list` order: `notebook_close`, `scry_cell`, `whiteboard_delete`,
   `whiteboard_list`, `whiteboard_view`, `whiteboard_write`.
+- `scry_cell` was called `python`, which collides with the host's interpreter in
+  shells that run MCP tools as commands. `call_tool` still accepts the old name;
+  don't list it (a second copy of the schema would break the budget below).
 - `whiteboard_write` is a cell on notebook `name` through the same path as
-  `python` (`ScryServer::execute`). `alt` is embedded as `<desc>` in the SVG and as
+  `scry_cell` (`ScryServer::execute`). `alt` is embedded as `<desc>` in the SVG and as
   an iTXt Description chunk in the PNG. Its result doesn't repeat the SVG.
 - `whiteboard_view` and `whiteboard_list` (`src/server/boards.rs`) only read. They
   take no lease and never start a worker, so they can't wait behind a cell; disk
@@ -89,13 +92,13 @@ Amy made these. Ask before changing one.
   stdio server stays under 6 KB (`tools_list_fits_the_prose_budget`). A
   description is one to three plain sentences. In the types behind the
   `outputSchema`, use `//` unless a model needs the line.
-- `python` returns `structuredContent` matching its declared `outputSchema`
+- `scry_cell` returns `structuredContent` matching its declared `outputSchema`
   (`server::PythonResult`).
 - Descriptions and instructions are computed from config in `ScryServer::new`.
   Sandbox, archive and sharing posture is stated once, in the instructions; on a
   shared instance (`server::Instance`) each tool description also carries one
   short warning. Never tell a model something the config makes untrue.
-- `python` and `whiteboard_write` are annotated destructive and open-world whatever the
+- `scry_cell` and `whiteboard_write` are annotated destructive and open-world whatever the
   sandbox says, because allowed libraries can write files and use the network.
 - SVG is checked as well-formed XML before rendering, so an unescaped `&` or a `--`
   in a comment gets a clear parse error. Entity declarations are refused in the
