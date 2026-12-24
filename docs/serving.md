@@ -205,6 +205,9 @@ The unit's comments explain each setting. In short:
 - `Restart=on-failure`: after a crash or SIGKILL, the next start replaces the
   stale socket and reopens the same archive. Every notebook starts again with an
   empty namespace, and its first result says so.
+- `TimeoutStartSec=120` covers the loadout probes plus reading the archive, which
+  grows with use. If startup ever times out on a large archive, raise it in the
+  drop-in.
 - No socket activation: scry checks the socket path and holds its lock itself.
 
 ## Workers and process groups

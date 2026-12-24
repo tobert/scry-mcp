@@ -251,7 +251,7 @@ Amy made these. Ask before changing one.
   between `Runtime::start` and it.
 - `main` takes `NOTIFY_SOCKET` out of the environment before any thread or worker
   exists, so workers never inherit it. `READY=1` goes out after `Runtime::start`,
-  once the accept loop runs. An unusable value stops startup; a failed send is only
+  once the accept loop is spawned. An unusable value stops startup; a failed send is only
   logged. `common::scry_command()` also removes it, so test servers never notify a
   real service manager.
 
