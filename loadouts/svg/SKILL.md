@@ -9,7 +9,28 @@ Use this loadout to draw diagrams, generative art, charts you lay out
 yourself, icons and anything else you can describe as SVG markup. You write
 Python that builds an SVG string and call `svg(markup)`; scry checks that it
 is well-formed XML, renders it to PNG, and publishes it as the notebook's
-board (shown to you as an image and in the gallery).
+board (shown to you as an image, and in the gallery if there is one).
+
+## Quick start
+
+1. Draw: call `whiteboard_write` with a distinctive `name`, an `alt` text and
+   this as `code`:
+
+   ```python
+   svg(f'''<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}">
+     <rect width="100%" height="100%" fill="#fff"/>
+     <circle cx="{WIDTH / 2}" cy="{HEIGHT / 2}" r="80" fill="#48c"/>
+   </svg>''')
+   ```
+
+2. Look at the PNG that comes back, with any notes about text that doesn't fit.
+3. Revise: write to the same `name`. Variables from earlier calls are still there.
+4. Look back: `whiteboard_view` with `version: 1` shows the first drawing.
+5. Finish: `notebook_close` frees the Python worker and keeps the board. Close
+   only notebooks you started.
+
+If the tool descriptions say this instance is shared, others see and can change
+everything here, so keep secrets out.
 
 ## Preloaded
 
@@ -29,9 +50,8 @@ sandbox on, these are also the only modules `import` accepts.
 - Escape text you put in markup: `&` must be `&amp;`, `<` must be `&lt;`.
   `--` is not allowed inside `<!-- comments -->`. Malformed XML is
   rejected with the parser's line and column.
-- `whiteboard_view` shows a board again without running anything, and with
-  `source: true` returns the code that drew it, so you can pick a drawing up
-  after a restart. `whiteboard_list` lists boards; `whiteboard_delete` removes one.
+- `whiteboard_view` with `source: true` returns the code that drew a board, so
+  you can pick a drawing up after a restart. `whiteboard_list` lists boards; `whiteboard_delete` removes one.
 - Variables persist between calls to the same notebook, so build helpers
   once (a palette, a `rect()` function) and reuse them.
 - `display(obj)` and a bare expression on the last line show values as
@@ -75,7 +95,7 @@ and draw again.
 Build the markup as a list of strings and join it:
 
 ```python
-parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}">']
+parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}">']
 parts.append('<rect width="100%" height="100%" fill="#111"/>')
 for i in range(10):
     parts.append(f'<circle cx="{40 + i * 50}" cy="100" r="20" fill="hsl({i * 36},70%,60%)"/>')

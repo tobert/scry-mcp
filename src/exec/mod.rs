@@ -84,6 +84,9 @@ pub struct NotebookSpec {
     /// `(label, code)` run in the namespace after preloading, before the
     /// first cell, like a cell. The label names it in tracebacks.
     pub prelude: Option<(String, String)>,
+    /// `(name, text)`: what `scry.guide(name)` shows. `scry.guide()` shows
+    /// the one named after the loadout.
+    pub guides: Vec<(String, String)>,
     /// Set in the worker's environment (before Python starts).
     pub env: Vec<(String, String)>,
     pub rlimits: Rlimits,
@@ -101,6 +104,7 @@ impl NotebookSpec {
             preload: SAFE_MODULES.iter().map(|m| (m.to_string(), None)).collect(),
             allow: Some(allow),
             prelude: None,
+            guides: Vec::new(),
             env: Vec::new(),
             rlimits: Rlimits::default(),
         }

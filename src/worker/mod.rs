@@ -263,6 +263,7 @@ fn serve(input: UnixStream, writer: &FrameWriter) -> Result<(), String> {
         preload,
         allow,
         prelude,
+        guides,
     } = init
     else {
         unreachable!("matched Init above");
@@ -276,6 +277,8 @@ fn serve(input: UnixStream, writer: &FrameWriter) -> Result<(), String> {
         preload: &preload,
         allow: allow.as_deref(),
         prelude: prelude.as_ref(),
+        loadout: &loadout,
+        guides: &guides,
     };
     let nb = Python::attach(|py| {
         python::init_interpreter(py).map_err(|e| format!("initializing the interpreter: {e}"))?;

@@ -746,6 +746,101 @@ async fn unavailable_loadouts_are_listed_with_the_reason_and_refused() {
     rig.done().await;
 }
 
+/// `scry.guide()` reaches the guides from any client, with or without skills.
+#[tokio::test]
+async fn a_cell_can_read_the_guides() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let rig = Rig::new(worker_config(), options()).await;
+    let r = rig
+        .py(json!({"notebook": "g", "code": "scry.guide()"}))
+        .await;
+    assert!(!is_error(&r), "{r}");
+    let text = result_text(&r);
+    assert!(text.contains("# svg:"), "the notebook's loadout: {text}");
+    assert!(!text.contains("description: "), "no frontmatter: {text}");
+    // What to read next, by the call that shows it.
+    for next in [
+        r#"scry.guide("svg/examples/labelled_boxes.py")"#,
+        r#"scry.guide("science")"#,
+    ] {
+        assert!(text.contains(next), "{next}: {text}");
+    }
+    assert!(
+        !text.contains(r#"scry.guide("open")"#),
+        "the sandbox refuses open: {text}"
+    );
+    assert_eq!(sc(&r)["result"], "<scry guide svg>", "not sent twice");
+
+    // Every guide and example the footer names can be read.
+    let r = rig
+        .py(json!({"notebook": "g", "code":
+            "import re\nnames = re.findall(r'scry\\.guide\\(\"(.+?)\"\\)', scry.guide())\n\
+             all(len(scry.guide(n)) > 50 for n in names), len(names) >= 4"}))
+        .await;
+    assert_eq!(sc(&r)["result"], "(True, True)", "{r}");
+
+    // A fresh worker has them too.
+    let r = rig
+        .py(json!({"notebook": "g", "code": "scry.guide()", "restart": true}))
+        .await;
+    assert!(result_text(&r).contains("# svg:"), "{r}");
+
+    // The quick start and the pattern draw as written.
+    let guide = LoadoutSet::builtin().get("svg").unwrap().body().to_string();
+    let blocks: Vec<&str> = guide
+        .split("```python\n")
+        .skip(1)
+        .map(|b| b.split("```").next().unwrap())
+        .collect();
+    for block in [blocks[0], blocks[blocks.len() - 1]] {
+        let code: String = block
+            .lines()
+            .map(|l| {
+                format!(
+                    "{}\n",
+                    l.strip_prefix("   ")
+                        .filter(|_| block == blocks[0])
+                        .unwrap_or(l)
+                )
+            })
+            .collect();
+        let r = rig
+            .py(json!({"notebook": "q", "restart": true,
+                "code": format!("WIDTH, HEIGHT = 80, 60\n{code}")}))
+            .await;
+        assert!(!is_error(&r) && !sc(&r)["board"].is_null(), "{code}: {r}");
+    }
+
+    let r = rig
+        .py(json!({"notebook": "g", "code": "scry.guide('nope')"}))
+        .await;
+    assert!(is_error(&r), "{r}");
+    let text = result_text(&r);
+    assert!(
+        text.contains("no guide 'nope'") && text.contains("svg"),
+        "{text}"
+    );
+    rig.done().await;
+}
+
+/// Clients that show only tool descriptions still learn what scry is, find
+/// it by name and by task, and get to the guide.
+#[tokio::test]
+async fn tool_descriptions_alone_lead_to_the_guide() {
+    let _wd = Watchdog::new(WATCHDOG);
+    let rig = Rig::new(worker_config(), options()).await;
+    for t in &rig.tools {
+        let d = t.description.as_deref().unwrap().to_lowercase();
+        assert!(d.contains("scry"), "{}: {d}", t.name);
+    }
+    let draw = rig.tool("whiteboard_write").description.clone().unwrap();
+    for word in ["diagram", "chart", "scry.guide()", "scry_cell"] {
+        assert!(draw.contains(word), "{word}: {draw}");
+    }
+    assert!(rig.instructions.contains("scry.guide()"));
+    rig.done().await;
+}
+
 #[tokio::test]
 async fn open_imports_are_refused_under_the_sandbox() {
     let _wd = Watchdog::new(WATCHDOG);

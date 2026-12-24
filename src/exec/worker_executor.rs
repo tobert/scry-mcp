@@ -1310,6 +1310,7 @@ async fn spawn_worker_for(
         preload: spec.preload.clone(),
         allow: spec.allow.clone(),
         prelude: spec.prelude.clone(),
+        guides: spec.guides.clone(),
     })
     .map_err(|e| io_err("encoding init", e))?;
     // Protocol: a socketpair; the worker gets its end as fd 0.

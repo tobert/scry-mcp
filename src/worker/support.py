@@ -259,9 +259,44 @@ def svg(content):
 Size = collections.namedtuple("Size", "width height ascent")
 
 
+class Guide(str):
+    """A guide's text. As a cell's value it shows as Markdown."""
+
+    __slots__ = ("_name",)
+
+    def __new__(cls, name, text):
+        self = super().__new__(cls, text)
+        self._name = name
+        return self
+
+    def _repr_markdown_(self):
+        return str(self)
+
+    def __repr__(self):
+        return f"<scry guide {self._name}>"
+
+
+_guides = {}
+_loadout = None
+
+
+def set_guides(loadout, guides):
+    global _loadout
+    _loadout = loadout
+    _guides.update(guides)
+
+
 class Scry:
-    """Drawing helpers (measure, inspect), and ones for loadout preludes
-    (register_formatter, displayed, notice)."""
+    """Guides (guide), drawing helpers (measure, inspect), and helpers for
+    loadout preludes (register_formatter, displayed, notice)."""
+
+    def guide(self, name=None):
+        """The guide to this notebook's loadout, or the guide or example
+        called `name`. Each guide ends by naming the others."""
+        name = _loadout if name is None else name
+        if name not in _guides:
+            raise ValueError(f"no guide {name!r}; there are: {', '.join(sorted(_guides))}")
+        return Guide(name, _guides[name])
 
     def measure(self, text, size=16, font="sans-serif", weight="normal"):
         """The Size(width, height, ascent) of `text` as scry will draw it, in
@@ -296,7 +331,7 @@ class Scry:
 
     def __repr__(self):
         return (
-            "<scry helpers: measure(text, size, font, weight), inspect(markup), "
+            "<scry helpers: guide(name), measure(text, size, font, weight), inspect(markup), "
             "register_formatter(cls, fn), displayed(obj), notice(text)>"
         )
 

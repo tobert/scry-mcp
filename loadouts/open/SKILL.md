@@ -27,7 +27,7 @@ installed can be imported.
   cell is interrupted and doesn't stop, but processes that start their own
   session (daemons) survive it. Don't leave things running.
 - Notebooks may be shared with other clients of this scry instance, and
-  every cell is archived. Don't put secrets in code or output.
+  cells may be archived. Don't put secrets in code or output.
 
 ## Pattern
 

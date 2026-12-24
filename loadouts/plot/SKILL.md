@@ -7,8 +7,8 @@ description: Charts with matplotlib (Agg backend) and numpy. Figures a cell crea
 
 Use this loadout for line, bar, scatter and histogram charts, heatmaps,
 subplot grids, and anything else matplotlib draws. Every figure a cell
-leaves open is shown to you as a PNG when the cell ends (and archived as
-SVG and PNG), then closed, so the next cell starts with no open figures.
+leaves open is shown to you as a PNG when the cell ends (and saved as
+SVG and PNG if scry has an archive), then closed, so the next cell starts with no open figures.
 
 ## Preloaded
 
@@ -32,7 +32,7 @@ the sandbox on, `import` accepts these plus `io`, `math`, `random`,
   Big images are downscaled for the inline result; the archive keeps the
   originals.
 - `fig.savefig(path)` writes a real file on the server's machine, with the
-  sandbox on or off. You rarely need it: figures are shown and archived anyway.
+  sandbox on or off. You rarely need it: figures are shown anyway.
 - Variables persist between calls, so load or compute data once and
   re-plot it in later cells.
 - `svg(markup)` still publishes hand-written SVG as the notebook's board.
